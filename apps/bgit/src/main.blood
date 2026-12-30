@@ -32,6 +32,13 @@ priv fn cmd_help() -> u8 needs { std.sys.Stdio } {
           reflog [show] [ref]           Show reference logs
           repack / gc                   Pack reachable objects into delta Packfile v2 + .idx
 
+        Native Network Commands (Local, HTTP, HTTPS, SSH):
+          ls-remote [--heads|--tags]    List references in a remote repository
+          clone [--bare] [--depth N]    Clone a repository into a new directory
+          fetch [--tags|--prune]        Download objects and refs from a remote
+          pull [--ff-only|--squash]     Fetch from and merge with a remote branch
+          push [-u|-f|--tags|--delete]  Update remote refs & upload delta packfile
+
         Plumbing Commands:
           hash-object [-w] <file>       Compute object ID and optionally write blob
           cat-file -t|-s|-p|-e <obj>    Show object type, size, contents, or existence
@@ -41,7 +48,7 @@ priv fn cmd_help() -> u8 needs { std.sys.Stdio } {
           rev-parse [flags] <rev>       Resolve revisions (HEAD~N, short SHA, rev:path)
           help, --help, --version       Show usage or version
 
-        Network & exotic commands (clone, fetch, pull, push, rebase, cherry-pick, ...)
+        Exotic commands (rebase, cherry-pick, submodule, worktree, bisect, ...)
         transparently fall back to /usr/bin/git unless BGIT_NO_FALLBACK=1 is set.
         """
     if write_stdout_str("${msg}\n") { 0u8 } else { 1u8 }
@@ -491,8 +498,7 @@ priv fn cmd_rev_parse(ctx: CliCtx, args: [str]) -> u8 needs { std.sys.Fs, std.sy
 /// Returns true if `cmd` is a known real-Git command that we transparently delegate to `/usr/bin/git`
 /// (network/SSH/remote transport, interactive tools, submodules, worktrees, etc.).
 priv fn is_passthrough_git_cmd(cmd: str) -> bool {
-    cmd == "clone" || cmd == "fetch" || cmd == "pull" || cmd == "push"
-        || cmd == "rebase" || cmd == "cherry-pick" || cmd == "revert"
+    cmd == "rebase" || cmd == "cherry-pick" || cmd == "revert"
         || cmd == "submodule" || cmd == "worktree" || cmd == "bisect"
         || cmd == "am" || cmd == "apply" || cmd == "format-patch"
         || cmd == "archive" || cmd == "bundle" || cmd == "notes"
@@ -500,7 +506,7 @@ priv fn is_passthrough_git_cmd(cmd: str) -> bool {
         || cmd == "fsck" || cmd == "prune" || cmd == "gc" || cmd == "filter-branch"
         || cmd == "credential" || cmd == "difftool" || cmd == "mergetool"
         || cmd == "lfs" || cmd == "rev-list" || cmd == "for-each-ref"
-        || cmd == "ls-remote" || cmd == "update-index" || cmd == "update-ref"
+        || cmd == "update-index" || cmd == "update-ref"
         || cmd == "symbolic-ref" || cmd == "pack-objects" || cmd == "index-pack"
         || cmd == "verify-pack" || cmd == "mktree" || cmd == "write-tree"
         || cmd == "commit-tree" || cmd == "read-tree" || cmd == "merge-base"
@@ -583,6 +589,20 @@ priv fn needs_git_fallback(cmd: str, rest: [str]) -> bool {
             }
         }
     }
+    if cmd == "pull" {
+        for i in 0..rest.len() {
+            if rest[i] == "--rebase" || rest[i] == "-r" {
+                return true
+            }
+        }
+    }
+    if cmd == "clone" {
+        for i in 0..rest.len() {
+            if rest[i] == "--recurse-submodules" || rest[i] == "--recursive" || rest[i] == "--mirror" || rest[i].starts_with("--filter") {
+                return true
+            }
+        }
+    }
     false
 }
 
@@ -590,7 +610,7 @@ priv fn dispatch_native(ctx: CliCtx, cmd: str, rest: [str]) -> Option<u8> needs 
     if cmd == "help" || cmd == "--help" || cmd == "-h" {
         .Some(cmd_help())
     } else if cmd == "version" || cmd == "--version" || cmd == "-v" {
-        let ok = write_stdout_str("bgit version 2.0.0 (BloodGit pure-Blood engine, .git compatible)\n")
+        let ok = write_stdout_str("bgit version 2.1.0 (BloodGit pure-Blood engine, .git compatible, native network transports)\n")
         .Some(if ok { 0u8 } else { 1u8 })
     } else if cmd == "init" {
         .Some(cmd_init(ctx, rest))
@@ -710,12 +730,38 @@ pub fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     1u8
 }
 
+priv fn dispatch_network(
+    ctx: CliCtx,
+    cmd: str,
+    rest: [str],
+    token_env: Option<str>,
+) -> Option<u8> needs { std.sys.Fs, std.sys.Stdio, std.sys.Dns, std.sys.Net, std.sys.Process } {
+    if cmd == "ls-remote" {
+        .Some(cmd_ls_remote(ctx, rest, token_env))
+    } else if cmd == "fetch" {
+        .Some(cmd_fetch(ctx, rest, token_env))
+    } else if cmd == "clone" {
+        .Some(cmd_clone(ctx, rest, token_env))
+    } else if cmd == "pull" {
+        .Some(cmd_pull(ctx, rest, token_env))
+    } else if cmd == "push" {
+        .Some(cmd_push(ctx, rest, token_env))
+    } else {
+        .None
+    }
+}
+
 /// Full host CLI entry point: uses real wall clock, `$HOME`, `GIT_*` env vars,
-/// and transparent `/usr/bin/git` passthrough for network/exotic commands & flags.
-pub fn run_cli_host(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Process } {
+/// native Local/HTTP/HTTPS/SSH network commands, and transparent `/usr/bin/git` passthrough.
+pub fn run_cli_host(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Dns, std.sys.Net } {
     let now_ns = std.sys.Clock.wall().ns
     let now_sec = if now_ns > 0 { now_ns / 1_000_000_000i64 } else { 0i64 }
     let no_fb = std.sys.Env.var("BGIT_NO_FALLBACK") == .Some("1")
+    let token_env: Option<str> = if std.sys.Env.var("GITHUB_TOKEN") is .Some(t) {
+        .Some(t)
+    } else {
+        std.sys.Env.var("BGIT_TOKEN")
+    }
     let ctx = CliCtx {
         repo_dir: ".".clone(),
         git_dir_override: std.sys.Env.var("GIT_DIR"),
@@ -743,6 +789,9 @@ pub fn run_cli_host(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sy
     }
 
     if dispatch_native(ctx, cmd, rest) is .Some(code) {
+        return code
+    }
+    if dispatch_network(ctx, cmd, rest, token_env) is .Some(code) {
         return code
     }
 

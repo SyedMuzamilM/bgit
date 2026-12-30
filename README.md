@@ -1,6 +1,6 @@
 # BloodGit (`bgit`) — Pure-Blood Git Engine & CLI
 
-**Release:** `v2.0.0` (`bgit version 2.0.0`)
+**Release:** `v2.1.0` (`bgit version 2.1.0`)
 **Toolchain:** Pure Blood `std` only (`blood 0.0.19`) — zero `unsafe`, zero C files, zero external dependencies.
 
 > [!WARNING]
@@ -21,9 +21,18 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for package contracts and engineering law
 
 ---
 
-## Release Notes — `v2.0.0`
+## Release Notes
 
-### Highlights
+### `v2.1.0` — Native Network Commands (`ls-remote`, `clone`, `fetch`, `pull`, `push`)
+- **Native Git Wire Client (`packages/git-wire`)**: Added pure-Blood client-side ref advertisement parser (Smart HTTP & raw SSH streams), `git-upload-pack` request/response codec with `side-band-64k` demultiplexing and `--depth` shallow negotiation, `git-receive-pack` request/report-status parser, and multi-scheme remote URL parser.
+- **Four Native Transports (`apps/bgit/src/transport.blood`)**:
+  - **Local / `file://`**: Direct local ODB pack exchange with zero network overhead.
+  - **Plain Smart HTTP (`http://`)**: 100% pure-Blood TCP HTTP/1.1 client over `std.sys.Dns` + `std.sys.Net` (chunked transfer decoding, Basic Auth, zero subprocesses).
+  - **HTTPS Smart HTTP (`https://`)**: Pure-Blood `git.wire` framing + packfile codec over system TLS (`/usr/bin/curl`), supporting redirects and `GITHUB_TOKEN` / `BGIT_TOKEN` / URL Basic Auth.
+  - **SSH (`git@host:path` & `ssh://...`)**: Pure-Blood `git.wire` pkt-line protocol directly over `/usr/bin/ssh` bidirectional pipes (verified live against GitHub).
+- **Five New Native CLI Commands**: `ls-remote`, `clone` (`--bare`, `--depth N`, `-b`), `fetch` (`--tags`, `--prune`, `--depth N`), `pull` (`--ff-only`, `--no-ff`, `--squash`), and `push` (`-u`/`--set-upstream`, `-f`/`--force`, `--tags`, `--delete`/`-d`, fast-forward enforcement).
+
+### `v2.0.0` — Full `.git` Engine & 10x–1,000x Performance Overhaul
 - **Real `.git` Compatibility**: Added native binary `.git/index` (v2/v3/v4 read, canonical v2 write), `.gitignore` (wildcards, negation `!`, dir-only `/`, anchored `/`, `**/`), `.git/config` + `~/.gitconfig` INI parsing/writing, parent-directory repo discovery, `gitdir:` pointer files, shallow clone (`.git/shallow`) support, reflogs (`.git/logs/*`), and standard `refs/stash`.
 - **Full Daily Porcelain CLI**: Added `status`, `add`, `rm`, `mv`, `commit`, `diff` (working tree, `--staged`, `A..B`, `--stat`, `--name-only`, `--name-status`), `show`, `branch`, `checkout`, `switch`, `restore`, `reset`, `merge` (fast-forward + line-level 3-way merge with conflict markers), `tag` (lightweight + annotated), `stash`, `blame`, `grep`, `config`, `remote`, `clean`, `reflog`, `repack`, `ls-files`, and full revision parsing (`HEAD~N`, `HEAD^`, `rev:path`, short SHAs).
 - **10x–1,000x Architecture Speedups**:
@@ -65,12 +74,13 @@ Measured with `BGIT_NO_FALLBACK=1` (release build `--release --opt=3 --lto=thin`
 | **History & Diff** | `commit [-m\|-a\|--amend\|--allow-empty]`, `diff [--staged\|A..B\|--stat\|--name-only\|--name-status]`, `log [-n\|--oneline\|--stat\|-p\|A..B]`, `show`, `blame`, `grep [-n\|-l]`, `reflog` | Native |
 | **Branching & Merging** | `branch [-d\|-D\|-m\|-a\|-r\|--show-current]`, `checkout [-b\|-- <files>]`, `switch [-c\|-d]`, `restore [--staged\|--source]`, `reset [--soft\|--mixed\|--hard]`, `merge [--ff-only\|--no-ff\|--squash\|--abort]` | Native |
 | **Tags, Stash & Packing** | `tag [-a -m\|-d]`, `stash [push\|list\|pop\|apply\|drop]`, `repack` | Native |
+| **Network & Remotes** | `ls-remote [--heads\|--tags]`, `clone [--bare\|--depth\|-b]`, `fetch [--tags\|--prune\|--depth]`, `pull [--ff-only\|--no-ff\|--squash]`, `push [-u\|-f\|--tags\|--delete]` (Local, `http://`, `https://`, SSH) | Native |
 | **Plumbing** | `hash-object [-w\|--stdin]`, `cat-file -t\|-s\|-p\|-e`, `ls-tree [-r\|--name-only]`, `ls-files [-s\|-m\|-o]`, `show-ref [--heads\|--tags]`, `rev-parse [--short\|--abbrev-ref\|--show-toplevel\|--git-dir\|--verify]` | Native |
 
 ### What Is Missing (Currently Delegated to `/usr/bin/git`)
 Unless `BGIT_NO_FALLBACK=1` is set, `bgit` automatically delegates the following unsupported features to `/usr/bin/git`:
-- **Remote / Network Transport**: `clone`, `fetch`, `pull`, `push`, `ls-remote` (SSH transport, HTTPS credential helpers, Smart HTTP v2 client negotiation, auth tokens).
-- **History Rewriting & Patch Workflows**: `rebase` (including `-i`), `cherry-pick`, `revert`, `am`, `apply`, `format-patch`, `bisect`, `range-diff`, `filter-branch`.
+- **Protocol v2 / Credential Helpers / Partial Clones**: Git wire protocol v2 (`--filter=blob:none`, partial/promisor clones), interactive OS credential helpers (for private HTTPS without `GITHUB_TOKEN`/`BGIT_TOKEN` or SSH keys), and `clone --recurse-submodules` / `--mirror`.
+- **History Rewriting & Patch Workflows**: `rebase` (including `-i`, `pull --rebase`), `cherry-pick`, `revert`, `am`, `apply`, `format-patch`, `bisect`, `range-diff`, `filter-branch`.
 - **Advanced Repo Features**: `submodule`, `worktree`, `sparse-checkout`, `notes`, `archive`, `bundle`, `lfs`, `gc` / `fsck` / `prune`.
 - **Interactive & Editor Flows**: `commit` without `-m` (launching `$EDITOR`), `add -p` / `add -i`, `checkout -p`, `difftool`, `mergetool`.
 - **Advanced Flags & Extensions**:

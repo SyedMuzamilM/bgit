@@ -1,0 +1,683 @@
+/// Native pure-Blood Git network commands:
+/// `ls-remote`, `fetch`, `clone`, `pull`, and `push`.
+namespace bgit
+
+priv fn resolve_remote_url_str(repo: git.odb.Repo, remote_or_url: str) -> Option<str> needs { std.sys.Fs } {
+    let cfg = repo.read_config()
+    if cfg.get("remote.${remote_or_url}.url") is .Some(u) {
+        return .Some(u)
+    }
+    // If it looks like a URL or local path, accept directly.
+    if remote_or_url.contains("://") || remote_or_url.contains(":") || remote_or_url.starts_with("/") || remote_or_url.starts_with(".") {
+        return .Some(remote_or_url.clone())
+    }
+    .None
+}
+
+priv fn derive_clone_dir(url_str: str) -> str {
+    let trimmed = url_str.trim()
+    let end = trimmed.len()
+    while end > 0 && trimmed.byte(end - 1) == '/' {
+        end -= 1
+    }
+    let s = trimmed[0..end]
+    let last_sep: u64 = 0
+    let has_sep = false
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '/' || b == ':' {
+            last_sep = i
+            has_sep = true
+        }
+    }
+    let leaf = if has_sep { s[(last_sep + 1)..s.len()] } else { s }
+    if leaf.ends_with(".git") && leaf.len() > 4 {
+        leaf[0..(leaf.len() - 4)].clone()
+    } else if leaf.is_empty() {
+        "repo"
+    } else {
+        leaf.clone()
+    }
+}
+
+priv fn collect_local_haves(repo: git.odb.Repo) -> Vec<git.core.Oid> needs { std.sys.Fs } {
+    let seen: Set<git.core.Oid> = Set.new()
+    let out: Vec<git.core.Oid> = []
+    if repo.resolve_ref("HEAD") is .Some(h) {
+        if seen.insert(h) { out.push(h) }
+    }
+    let refs = repo.list_all_refs()
+    for i in 0..refs.len() {
+        if seen.insert(refs[i].oid) {
+            out.push(refs[i].oid)
+        }
+    }
+    out
+}
+
+pub fn cmd_ls_remote(
+    ctx: CliCtx,
+    args: [str],
+    token_env: Option<str>,
+) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Dns, std.sys.Net, std.sys.Process } {
+    let heads_only = false
+    let tags_only = false
+    let target_opt: Option<str> = .None
+    for i in 0..args.len() {
+        let a = args[i]
+        if a == "--heads" || a == "-h" {
+            heads_only = true
+        } else if a == "--tags" || a == "-t" {
+            tags_only = true
+        } else if a.starts_with("-") {
+            std.sys.Stdio.eprintln("bgit ls-remote: unknown option: ${a}")
+            return 1u8
+        } else if target_opt.is_none() {
+            target_opt = .Some(a.clone())
+        }
+    }
+
+    let url_str: str = if target_opt is .Some(t) {
+        // Check if `t` is a configured remote name when inside a repo.
+        let from_cfg: Option<str> = if (try git.odb.Repo.discover(ctx.repo_dir)).ok() is .Some(r) {
+            r.read_config().get("remote.${t}.url")
+        } else {
+            .None
+        }
+        from_cfg ?? t
+    } else {
+        let .Some(repo) = open_repo_ctx(ctx) else { return 1u8 }
+        let .Some(u) = repo.read_config().get("remote.origin.url") else {
+            std.sys.Stdio.eprintln("bgit ls-remote: no remote 'origin' configured")
+            return 1u8
+        }
+        u
+    }
+
+    let parsed_url = git.wire.parse_remote_url(url_str)
+    let adv_opt: Option<git.wire.ParsedAdvertisement> = try {
+        .Some(transport_list_refs(parsed_url, "git-upload-pack", token_env)?)
+    } catch {
+        TransportError { message } => {
+            std.sys.Stdio.eprintln("fatal: ${message}")
+            .None
+        },
+    }
+    let .Some(adv) = adv_opt else { return 1u8 }
+
+    let out = std.bytes.Bytes.new()
+    if !heads_only && !tags_only {
+        if adv.head_oid is .Some(hoid) {
+            out.push_str("${hoid.to_hex()}\tHEAD\n")
+        }
+    }
+    for i in 0..adv.refs.len() {
+        let r = adv.refs[i]
+        if heads_only && !r.name.starts_with("refs/heads/") { continue }
+        if tags_only && !r.name.starts_with("refs/tags/") { continue }
+        out.push_str("${r.oid.to_hex()}\t${r.name}\n")
+    }
+    if write_stdout_bytes(out.view_of()) { 0u8 } else { 1u8 }
+}
+
+priv fn do_fetch_into(
+    repo: git.odb.Repo,
+    remote_name: str,
+    url_str: str,
+    filter_ref: Option<str>,
+    fetch_tags: bool,
+    prune: bool,
+    depth: Option<u64>,
+    token_env: Option<str>,
+) -> Option<git.wire.ParsedAdvertisement> needs { std.sys.Fs, std.sys.Stdio, std.sys.Dns, std.sys.Net, std.sys.Process } {
+    let parsed_url = git.wire.parse_remote_url(url_str)
+    let haves = collect_local_haves(repo)
+    let ex_opt: Option<FetchExchangeResult> = try {
+        .Some(transport_fetch_pack(parsed_url, repo, haves.view_of(), filter_ref, depth, token_env)?)
+    } catch {
+        TransportError { message } => {
+            std.sys.Stdio.eprintln("fatal: ${message}")
+            .None
+        },
+    }
+    let .Some(ex) = ex_opt else { return .None }
+
+    if ex.pack_bytes.len() > 0 {
+        let ingested = try {
+            let _ = repo.ingest_pack(ex.pack_bytes.view_of())?
+            true
+        } catch {
+            std.sys.IoError { path, .. } => {
+                std.sys.Stdio.eprintln("fatal: failed to write fetched objects: ${path}")
+                false
+            },
+            std.Malformed { .. } => {
+                std.sys.Stdio.eprintln("fatal: received corrupt packfile from ${url_str}")
+                false
+            },
+        }
+        if !ingested { return .None }
+    }
+
+    // Write `.git/shallow` if shallow OIDs were negotiated.
+    if ex.shallow_oids.len() > 0 {
+        let sb = std.bytes.Bytes.new()
+        for i in 0..ex.shallow_oids.len() {
+            sb.push_str(ex.shallow_oids[i].to_hex())
+            sb.push_byte('\n')
+        }
+        let _ = (try std.sys.Fs.write_atomic(std.path.join(repo.git_dir, "shallow"), sb.view_of())).ok()
+    }
+
+    // Update remote-tracking refs (`refs/remotes/<remote>/*`) and tags, and write `FETCH_HEAD`.
+    let remote_heads: Set<str> = Set.new()
+    let fetch_head = std.bytes.Bytes.new()
+    let printed_hdr = false
+
+    for i in 0..ex.adv.refs.len() {
+        let r = ex.adv.refs[i]
+        if r.name.ends_with("^{}") { continue }
+        if filter_ref is .Some(f) {
+            if r.name != f && r.name != "refs/heads/${f}" && r.name != "refs/tags/${f}" {
+                continue
+            }
+        }
+        if r.name.starts_with("refs/heads/") {
+            let br = r.name[11..r.name.len()]
+            let local_ref = "refs/remotes/${remote_name}/${br}"
+            remote_heads.insert(local_ref.clone())
+            let prev = repo.resolve_ref(local_ref)
+            if prev != .Some(r.oid) {
+                let _ = (try repo.update_ref(local_ref, r.oid)).ok()
+                if !printed_hdr {
+                    std.sys.Stdio.eprintln("From ${url_str}")
+                    printed_hdr = true
+                }
+                if prev is .Some(po) {
+                    std.sys.Stdio.eprintln("   ${po.short_hex()}..${r.oid.short_hex()}  ${br} -> ${remote_name}/${br}")
+                } else {
+                    std.sys.Stdio.eprintln(" * [new branch]      ${br} -> ${remote_name}/${br}")
+                }
+            }
+            fetch_head.push_str("${r.oid.to_hex()}\t\tbranch '${br}' of ${url_str}\n")
+        } else if r.name.starts_with("refs/tags/") && (fetch_tags || filter_ref.is_none()) {
+            let tag = r.name[10..r.name.len()]
+            if repo.has_object(r.oid) {
+                let prev = repo.resolve_ref(r.name)
+                if prev != .Some(r.oid) {
+                    let _ = (try repo.update_ref(r.name, r.oid)).ok()
+                    if !printed_hdr {
+                        std.sys.Stdio.eprintln("From ${url_str}")
+                        printed_hdr = true
+                    }
+                    std.sys.Stdio.eprintln(" * [new tag]         ${tag} -> ${tag}")
+                }
+            }
+        }
+    }
+
+    if fetch_head.len() > 0 {
+        let _ = (try std.sys.Fs.write_atomic(std.path.join(repo.git_dir, "FETCH_HEAD"), fetch_head.view_of())).ok()
+    }
+
+    // Prune stale remote-tracking branches if `--prune` was requested.
+    if prune && filter_ref.is_none() {
+        let prefix = "refs/remotes/${remote_name}/"
+        let all_local = repo.list_all_refs()
+        for i in 0..all_local.len() {
+            let lr = all_local[i]
+            if lr.name.starts_with(prefix) && lr.name != "${prefix}HEAD" && !remote_heads.contains(lr.name) {
+                let _ = (try repo.delete_ref(lr.name)).ok()
+                let short_b = lr.name[prefix.len()..lr.name.len()]
+                std.sys.Stdio.eprintln(" - [deleted]         (none) -> ${remote_name}/${short_b}")
+            }
+        }
+    }
+
+    .Some(ex.adv)
+}
+
+pub fn cmd_fetch(
+    ctx: CliCtx,
+    args: [str],
+    token_env: Option<str>,
+) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Dns, std.sys.Net, std.sys.Process } {
+    let fetch_tags = false
+    let prune = false
+    let depth: Option<u64> = .None
+    let positional: Vec<str> = []
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--tags" || a == "-t" {
+            fetch_tags = true
+            i += 1
+        } else if a == "--prune" || a == "-p" {
+            prune = true
+            i += 1
+        } else if a == "--all" {
+            i += 1
+        } else if a == "--depth" && i + 1 < args.len() {
+            depth = (try std.num.parse_u64(args[i + 1])).ok()
+            i += 2
+        } else if a.starts_with("--depth=") {
+            depth = (try std.num.parse_u64(a[8..a.len()])).ok()
+            i += 1
+        } else if a.starts_with("-") {
+            std.sys.Stdio.eprintln("bgit fetch: unknown option: ${a}")
+            return 1u8
+        } else {
+            positional.push(a.clone())
+            i += 1
+        }
+    }
+
+    let .Some(repo) = open_repo_ctx(ctx) else { return 1u8 }
+    let remote_name = if positional.len() >= 1 { positional[0].clone() } else { "origin" }
+    let filter_ref: Option<str> = if positional.len() >= 2 { .Some(positional[1].clone()) } else { .None }
+    let .Some(url_str) = resolve_remote_url_str(repo, remote_name) else {
+        std.sys.Stdio.eprintln("fatal: '${remote_name}' does not appear to be a git repository")
+        return 1u8
+    }
+
+    if do_fetch_into(repo, remote_name, url_str, filter_ref, fetch_tags, prune, depth, token_env).is_some() {
+        0u8
+    } else {
+        1u8
+    }
+}
+
+pub fn cmd_clone(
+    ctx: CliCtx,
+    args: [str],
+    token_env: Option<str>,
+) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Dns, std.sys.Net, std.sys.Process } {
+    let bare = false
+    let branch_opt: Option<str> = .None
+    let depth: Option<u64> = .None
+    let positional: Vec<str> = []
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--bare" {
+            bare = true
+            i += 1
+        } else if (a == "-b" || a == "--branch") && i + 1 < args.len() {
+            branch_opt = .Some(args[i + 1].clone())
+            i += 2
+        } else if a == "--depth" && i + 1 < args.len() {
+            depth = (try std.num.parse_u64(args[i + 1])).ok()
+            i += 2
+        } else if a.starts_with("--depth=") {
+            depth = (try std.num.parse_u64(a[8..a.len()])).ok()
+            i += 1
+        } else if a.starts_with("-") {
+            std.sys.Stdio.eprintln("bgit clone: unknown option: ${a}")
+            return 1u8
+        } else {
+            positional.push(a.clone())
+            i += 1
+        }
+    }
+    if positional.is_empty() {
+        std.sys.Stdio.eprintln("usage: bgit clone [--bare] [--depth N] [-b <branch>] <url> [<directory>]")
+        return 1u8
+    }
+    let url_str = positional[0]
+    let dest_raw = if positional.len() >= 2 {
+        positional[1].clone()
+    } else {
+        let base = derive_clone_dir(url_str)
+        if bare && !base.ends_with(".git") { "${base}.git" } else { base }
+    }
+    let dest_path = if !dest_raw.starts_with("/") && ctx.repo_dir != "." {
+        std.path.join(ctx.repo_dir, dest_raw)
+    } else {
+        dest_raw
+    }
+
+    std.sys.Stdio.eprintln("Cloning into '${dest_path}'...")
+    let repo_opt: Option<git.odb.Repo> = try {
+        let r = if bare {
+            git.odb.Repo.init_bare(dest_path)?
+        } else {
+            git.odb.Repo.init(dest_path)?
+        }
+        .Some(r)
+    } catch {
+        std.sys.IoError { path, .. } => {
+            std.sys.Stdio.eprintln("fatal: could not create repo at ${path}")
+            .None
+        },
+    }
+    let .Some(repo) = repo_opt else { return 1u8 }
+
+    // Configure `[remote "origin"]`
+    let cfg = repo.read_config()
+    let _ = cfg.set("remote.origin.url", url_str)
+    let _ = cfg.set("remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*")
+    let _ = (try repo.write_config(cfg)).ok()
+
+    let .Some(adv) = do_fetch_into(repo, "origin", url_str, .None, true, false, depth, token_env) else {
+        return 1u8
+    }
+
+    // Determine default branch to check out.
+    let chosen_branch: Option<str> = if branch_opt is .Some(b) {
+        .Some(b)
+    } else if adv.head_symref is .Some(sym) {
+        if sym.starts_with("refs/heads/") { .Some(sym[11..sym.len()].clone()) } else { .None }
+    } else if adv.head_oid is .Some(hoid) {
+        let found: Option<str> = .None
+        for k in 0..adv.refs.len() {
+            if adv.refs[k].name.starts_with("refs/heads/") && adv.refs[k].oid == hoid {
+                found = .Some(adv.refs[k].name[11..adv.refs[k].name.len()].clone())
+                break
+            }
+        }
+        found
+    } else {
+        .None
+    }
+
+    // If bare clone, mirror all remote heads directly into `refs/heads/*` as well.
+    if bare {
+        for k in 0..adv.refs.len() {
+            let r = adv.refs[k]
+            if r.name.starts_with("refs/heads/") {
+                let _ = (try repo.update_ref(r.name, r.oid)).ok()
+            }
+        }
+        if chosen_branch is .Some(br) {
+            let _ = (try repo.set_head_symref("refs/heads/${br}")).ok()
+        }
+        return 0u8
+    }
+
+    let .Some(br) = chosen_branch else {
+        std.sys.Stdio.eprintln("warning: You appear to have cloned an empty repository.")
+        return 0u8
+    }
+    let .Some(br_oid) = repo.resolve_ref("refs/remotes/origin/${br}") else {
+        std.sys.Stdio.eprintln("fatal: Remote branch '${br}' not found")
+        return 1u8
+    }
+
+    let _ = (try repo.update_ref("refs/heads/${br}", br_oid)).ok()
+    let _ = (try repo.set_head_symref("refs/heads/${br}")).ok()
+    let cfg2 = repo.read_config()
+    let _ = cfg2.set("branch.${br}.remote", "origin")
+    let _ = cfg2.set("branch.${br}.merge", "refs/heads/${br}")
+    let _ = (try repo.write_config(cfg2)).ok()
+
+    // Checkout working tree and write `.git/index`!
+    let sess = git.odb.OdbSession.open(repo)
+    defer git.odb.OdbSession.close(move sess)
+    if sess.peel_to_tree(br_oid) is .Some(tree_oid) {
+        let _ = (try sess.checkout_tree(tree_oid, true)).ok()
+    }
+    let sig = resolve_signature(repo, ctx)
+    repo.append_reflog("HEAD", git.core.Oid.zero(), br_oid, sig, "clone: from ${url_str}")
+    0u8
+}
+
+pub fn cmd_pull(
+    ctx: CliCtx,
+    args: [str],
+    token_env: Option<str>,
+) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Dns, std.sys.Net, std.sys.Process } {
+    let merge_flags: Vec<str> = []
+    let positional: Vec<str> = []
+    for i in 0..args.len() {
+        let a = args[i]
+        if a == "--ff-only" || a == "--no-ff" || a == "--squash" {
+            merge_flags.push(a.clone())
+        } else if a.starts_with("-") {
+            std.sys.Stdio.eprintln("bgit pull: unknown option: ${a}")
+            return 1u8
+        } else {
+            positional.push(a.clone())
+        }
+    }
+
+    let .Some(repo) = open_repo_ctx(ctx) else { return 1u8 }
+    let cur_branch = repo.current_branch()
+    let cfg = repo.read_config()
+
+    let remote_name: str = if positional.len() >= 1 {
+        positional[0].clone()
+    } else if cur_branch is .Some(cb) {
+        cfg.get("branch.${cb}.remote") ?? "origin"
+    } else {
+        "origin"
+    }
+
+    let remote_branch: str = if positional.len() >= 2 {
+        positional[1].clone()
+    } else if cur_branch is .Some(cb) {
+        let m = cfg.get("branch.${cb}.merge") ?? "refs/heads/${cb}"
+        if m.starts_with("refs/heads/") { m[11..m.len()].clone() } else { m }
+    } else {
+        "main"
+    }
+
+    let .Some(url_str) = resolve_remote_url_str(repo, remote_name) else {
+        std.sys.Stdio.eprintln("fatal: no remote '${remote_name}' configured")
+        return 1u8
+    }
+
+    if do_fetch_into(repo, remote_name, url_str, .Some(remote_branch.clone()), false, false, .None, token_env).is_none() {
+        return 1u8
+    }
+
+    let target_ref = "refs/remotes/${remote_name}/${remote_branch}"
+    if repo.resolve_ref(target_ref).is_none() {
+        std.sys.Stdio.eprintln("fatal: couldn't find remote ref ${remote_branch}")
+        return 1u8
+    }
+
+    merge_flags.push(target_ref)
+    cmd_merge(ctx, merge_flags.view_of())
+}
+
+pub fn cmd_push(
+    ctx: CliCtx,
+    args: [str],
+    token_env: Option<str>,
+) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Dns, std.sys.Net, std.sys.Process } {
+    let set_upstream = false
+    let force = false
+    let push_tags = false
+    let delete_mode = false
+    let positional: Vec<str> = []
+
+    for i in 0..args.len() {
+        let a = args[i]
+        if a == "-u" || a == "--set-upstream" {
+            set_upstream = true
+        } else if a == "-f" || a == "--force" || a == "--force-with-lease" {
+            force = true
+        } else if a == "--tags" {
+            push_tags = true
+        } else if a == "--delete" || a == "-d" {
+            delete_mode = true
+        } else if a.starts_with("-") {
+            std.sys.Stdio.eprintln("bgit push: unknown option: ${a}")
+            return 1u8
+        } else {
+            positional.push(a.clone())
+        }
+    }
+
+    let .Some(repo) = open_repo_ctx(ctx) else { return 1u8 }
+    let cfg = repo.read_config()
+    let cur_branch = repo.current_branch()
+
+    let remote_name: str = if positional.len() >= 1 {
+        positional[0].clone()
+    } else if cur_branch is .Some(cb) {
+        cfg.get("branch.${cb}.remote") ?? "origin"
+    } else {
+        "origin"
+    }
+
+    let .Some(url_str) = resolve_remote_url_str(repo, remote_name) else {
+        std.sys.Stdio.eprintln("fatal: '${remote_name}' does not appear to be a git repository")
+        return 1u8
+    }
+
+    let sess = git.odb.OdbSession.open(repo)
+    defer git.odb.OdbSession.close(move sess)
+
+    let specs: Vec<(str, git.core.Oid, bool)> = []
+    let upstream_branch_opt: Option<str> = .None
+
+    if positional.len() >= 2 {
+        for i in 1..positional.len() {
+            let raw_spec = positional[i]
+            let spec_force = force
+            let clean_spec = if raw_spec.starts_with("+") {
+                spec_force = true
+                raw_spec[1..raw_spec.len()]
+            } else {
+                raw_spec
+            }
+            if delete_mode {
+                let dst = if clean_spec.starts_with("refs/") {
+                    clean_spec.clone()
+                } else {
+                    "refs/heads/${clean_spec}"
+                }
+                specs.push((dst, git.core.Oid.zero(), true))
+                continue
+            }
+            let colon_opt: Option<u64> = try { .Some(clean_spec.find(":")?) } catch { NotFound { .. } => .None }
+            if colon_opt is .Some(col) {
+                let src = clean_spec[0..col]
+                let dst_raw = clean_spec[(col + 1)..clean_spec.len()]
+                let dst = if dst_raw.starts_with("refs/") { dst_raw.clone() } else { "refs/heads/${dst_raw}" }
+                if src.is_empty() {
+                    specs.push((dst, git.core.Oid.zero(), true))
+                } else {
+                    let .Some(oid) = sess.resolve_rev(src) else {
+                        std.sys.Stdio.eprintln("error: src refspec ${src} does not match any")
+                        return 1u8
+                    }
+                    specs.push((dst, oid, spec_force))
+                }
+            } else {
+                // Single ref name (branch or tag).
+                if repo.resolve_ref("refs/heads/${clean_spec}") is .Some(oid) {
+                    specs.push(("refs/heads/${clean_spec}", oid, spec_force))
+                    upstream_branch_opt = .Some(clean_spec.clone())
+                } else if repo.resolve_ref("refs/tags/${clean_spec}") is .Some(oid) {
+                    specs.push(("refs/tags/${clean_spec}", oid, spec_force))
+                } else if clean_spec.starts_with("refs/") {
+                    let .Some(oid) = repo.resolve_ref(clean_spec) else {
+                        std.sys.Stdio.eprintln("error: src refspec ${clean_spec} does not match any")
+                        return 1u8
+                    }
+                    specs.push((clean_spec.clone(), oid, spec_force))
+                } else {
+                    std.sys.Stdio.eprintln("error: src refspec ${clean_spec} does not match any")
+                    return 1u8
+                }
+            }
+        }
+    } else if !push_tags {
+        let .Some(cb) = cur_branch else {
+            std.sys.Stdio.eprintln("fatal: You are not currently on a branch.")
+            return 1u8
+        }
+        let .Some(oid) = repo.resolve_ref("refs/heads/${cb}") else {
+            std.sys.Stdio.eprintln("error: current branch '${cb}' has no commits yet")
+            return 1u8
+        }
+        specs.push(("refs/heads/${cb}", oid, force))
+        upstream_branch_opt = .Some(cb)
+    }
+
+    if push_tags {
+        let all_refs = repo.list_refs()
+        for i in 0..all_refs.len() {
+            if all_refs[i].name.starts_with("refs/tags/") {
+                specs.push((all_refs[i].name.clone(), all_refs[i].oid, force))
+            }
+        }
+    }
+
+    if specs.is_empty() {
+        std.sys.Stdio.eprintln("Everything up-to-date")
+        return 0u8
+    }
+
+    let parsed_url = git.wire.parse_remote_url(url_str)
+    let push_res: Option<(Vec<git.wire.RefUpdateCmd>, git.wire.ReceivePackResp)> = try {
+        .Some(transport_push_pack(parsed_url, repo, specs.view_of(), token_env)?)
+    } catch {
+        TransportError { message } => {
+            std.sys.Stdio.eprintln("fatal: ${message}")
+            .None
+        },
+    }
+    let .Some((cmds, resp)) = push_res else { return 1u8 }
+
+    if cmds.is_empty() {
+        std.sys.Stdio.eprintln("Everything up-to-date")
+        return 0u8
+    }
+
+    if resp.error is .Some(err) {
+        std.sys.Stdio.eprintln("error: remote unpack/push failed: ${err}")
+        return 1u8
+    }
+
+    std.sys.Stdio.eprintln("To ${url_str}")
+    let any_failed = !resp.unpack_ok
+    let res_map: Map<str, Option<str>> = Map.new()
+    for i in 0..resp.results.len() {
+        res_map.insert(resp.results[i].refname.clone(), resp.results[i].error.clone())
+    }
+
+    for i in 0..cmds.len() {
+        let c = cmds[i]
+        let err_opt = res_map.lookup(c.refname) ?? .None
+        if err_opt is .Some(reason) {
+            std.sys.Stdio.eprintln(" ! [remote rejected] ${c.refname} (${reason})")
+            any_failed = true
+        } else {
+            if c.new_oid.is_zero() {
+                std.sys.Stdio.eprintln(" - [deleted]         ${c.refname}")
+                if c.refname.starts_with("refs/heads/") {
+                    let br = c.refname[11..c.refname.len()]
+                    let _ = (try repo.delete_ref("refs/remotes/${remote_name}/${br}")).ok()
+                }
+            } else if c.old_oid.is_zero() {
+                let kind_label = if c.refname.starts_with("refs/tags/") { "[new tag]        " } else { "[new branch]     " }
+                std.sys.Stdio.eprintln(" * ${kind_label} ${c.refname}")
+                if c.refname.starts_with("refs/heads/") {
+                    let br = c.refname[11..c.refname.len()]
+                    let _ = (try repo.update_ref("refs/remotes/${remote_name}/${br}", c.new_oid)).ok()
+                }
+            } else {
+                std.sys.Stdio.eprintln("   ${c.old_oid.short_hex()}..${c.new_oid.short_hex()}  ${c.refname}")
+                if c.refname.starts_with("refs/heads/") {
+                    let br = c.refname[11..c.refname.len()]
+                    let _ = (try repo.update_ref("refs/remotes/${remote_name}/${br}", c.new_oid)).ok()
+                }
+            }
+        }
+    }
+
+    if !any_failed && set_upstream {
+        if upstream_branch_opt is .Some(ub) {
+            let cfg2 = repo.read_config()
+            let _ = cfg2.set("branch.${ub}.remote", remote_name)
+            let _ = cfg2.set("branch.${ub}.merge", "refs/heads/${ub}")
+            let _ = (try repo.write_config(cfg2)).ok()
+            std.sys.Stdio.eprintln("branch '${ub}' set up to track '${remote_name}/${ub}'.")
+        }
+    }
+
+    if any_failed { 1u8 } else { 0u8 }
+}

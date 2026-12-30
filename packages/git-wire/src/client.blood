@@ -1,0 +1,524 @@
+/// Pure-Blood Git wire protocol client codecs (ref advertisement parser,
+/// upload-pack request/response with side-band-64k demux, receive-pack
+/// request/response parser, and remote URL parser).
+namespace git.wire
+
+@derive(Eq, Show)
+pub struct RemoteRef {
+    pub name: str,
+    pub oid: git.core.Oid,
+}
+
+pub struct ParsedAdvertisement {
+    pub head_symref: Option<str>,
+    pub head_oid: Option<git.core.Oid>,
+    pub refs: Vec<RemoteRef>,
+    pub caps: Vec<str>,
+}
+
+pub struct UploadPackResp {
+    pub pack_bytes: Vec<u8>,
+    pub progress: str,
+    pub error: Option<str>,
+    pub shallow_oids: Vec<git.core.Oid>,
+}
+
+pub struct ReceivePackResp {
+    pub unpack_ok: bool,
+    pub unpack_msg: str,
+    pub results: Vec<RefUpdateResult>,
+    pub error: Option<str>,
+}
+
+@derive(Eq, Show)
+pub enum RemoteUrl {
+    Local { path: str },
+    Http {
+        https: bool,
+        host: str,
+        port: u16,
+        path: str,
+        auth: Option<str>,
+        raw_url: str,
+    },
+    Ssh {
+        user: Option<str>,
+        host: str,
+        port: Option<u16>,
+        path: str,
+    },
+}
+
+priv fn trim_lf_cr(bs: [u8]) -> u64 {
+    let end = bs.len()
+    while end > 0 && (bs[end - 1] == '\n' || bs[end - 1] == '\r') {
+        end -= 1
+    }
+    end
+}
+
+pub fn ParsedAdvertisement.has_cap(adv: ParsedAdvertisement, cap: str) -> bool {
+    for i in 0..adv.caps.len() {
+        if adv.caps[i] == cap {
+            return true
+        }
+    }
+    false
+}
+
+/// Parses a Git v1 ref advertisement from either Smart HTTP (`# service=...` preamble + flush)
+/// or raw SSH/git-daemon stream (direct ref lines + flush).
+pub fn parse_ref_advertisement(data: [u8]) -> ParsedAdvertisement fails { std.Malformed } {
+    let (items, _) = parse_pkt_lines(data)?
+    let head_symref: Option<str> = .None
+    let head_oid: Option<git.core.Oid> = .None
+    let refs: Vec<RemoteRef> = []
+    let caps: Vec<str> = []
+
+    let parsed_caps = false
+    for i in 0..items.len() {
+        let item = items[i]
+        match item {
+            .Flush => {
+                // Skip preamble flush after `# service=...`; stop after ref list flush.
+                if parsed_caps || refs.len() > 0 || head_oid.is_some() {
+                    break
+                }
+            },
+            .Delim => {},
+            .Data(raw) => {
+                let bs = raw.view_of()
+                let end = trim_lf_cr(bs)
+                let line = bs[0..end]
+                if line.len() == 0 || line[0] == '#' {
+                    continue
+                }
+                if line.len() < 42 || line[40] != ' ' {
+                    continue
+                }
+                let oid = parse_oid_bytes(line, 0)?
+                let nul_pos = line.len()
+                let found_nul = false
+                for j in 41..line.len() {
+                    if line[j] == 0u8 {
+                        nul_pos = j
+                        found_nul = true
+                        break
+                    }
+                }
+                let refname = std.text.from_utf8_slice(line[41..nul_pos])?
+                if found_nul && !parsed_caps {
+                    parsed_caps = true
+                    let cap_str = std.text.from_utf8_slice(line[(nul_pos + 1)..line.len()])?
+                    let toks = cap_str.split(" ")
+                    for k in 0..toks.len() {
+                        let tok = toks[k].trim()
+                        if tok.is_empty() {
+                            continue
+                        }
+                        if tok.starts_with("symref=HEAD:") {
+                            head_symref = .Some(tok[12..tok.len()].clone())
+                        }
+                        caps.push(tok.clone())
+                    }
+                }
+                if refname == "capabilities^{}" {
+                    // Empty repository advertisement.
+                    continue
+                }
+                if refname == "HEAD" {
+                    head_oid = .Some(oid)
+                } else {
+                    refs.push(RemoteRef { name: refname, oid })
+                }
+            },
+        }
+    }
+
+    ParsedAdvertisement {
+        head_symref,
+        head_oid,
+        refs,
+        caps,
+    }
+}
+
+/// Encodes a Git v1 `git-upload-pack` request (`want`s + optional `deepen` + `0000` + `have`s + `done`).
+pub fn encode_upload_pack_req(
+    wants: [git.core.Oid],
+    haves: [git.core.Oid],
+    use_sideband_64k: bool,
+    use_ofs_delta: bool,
+    depth: Option<u64>,
+) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    if wants.len() == 0 {
+        pkt_flush(mut out)
+        return std.bytes.Bytes.into_vec(move out)
+    }
+
+    let caps = std.bytes.Bytes.new()
+    if use_sideband_64k {
+        caps.push_str("side-band-64k ")
+    }
+    if use_ofs_delta {
+        caps.push_str("ofs-delta ")
+    }
+    caps.push_str("agent=bloodgit/2.0")
+    let caps_str = caps.to_str() catch { std.Malformed { .. } => "agent=bloodgit/2.0" }
+
+    for i in 0..wants.len() {
+        let hex = wants[i].to_hex()
+        if i == 0 {
+            pkt_str("want ${hex} ${caps_str}\n", mut out)
+        } else {
+            pkt_str("want ${hex}\n", mut out)
+        }
+    }
+
+    if depth is .Some(d) {
+        if d > 0 {
+            pkt_str("deepen ${d}\n", mut out)
+        }
+    }
+
+    pkt_flush(mut out)
+
+    let have_limit = std.num.min<u64>(haves.len(), 64)
+    for i in 0..have_limit {
+        let hex = haves[i].to_hex()
+        pkt_str("have ${hex}\n", mut out)
+    }
+    pkt_str("done\n", mut out)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Parses a `git-upload-pack` response, handling `NAK`, `ACK`, `shallow`, raw `PACK`,
+/// and `side-band` / `side-band-64k` demultiplexing.
+pub fn parse_upload_pack_resp(data: [u8]) -> UploadPackResp fails { std.Malformed } {
+    let pack = std.bytes.Bytes.new()
+    let progress = std.bytes.Bytes.new()
+    let err_opt: Option<str> = .None
+    let shallow_oids: Vec<git.core.Oid> = []
+
+    let pos: u64 = 0
+    let n = data.len()
+    while pos < n {
+        // Raw (non-sideband) PACK stream begins immediately after NAK/ACK.
+        if pos + 4 <= n && data[pos] == 'P' && data[pos + 1] == 'A' && data[pos + 2] == 'C' && data[pos + 3] == 'K' {
+            pack.push_bytes(data[pos..n])
+            break
+        }
+        if pos + 4 > n {
+            break
+        }
+        let pkt_len = parse_pkt_header(data, pos)?
+        if pkt_len == 0 || pkt_len == 1 {
+            pos += 4
+            continue
+        }
+        if pkt_len < 4 || pkt_len > 65520 || pos + pkt_len > n {
+            fail std.Malformed { at: pos }
+        }
+        let payload = data[(pos + 4)..(pos + pkt_len)]
+        pos += pkt_len
+        if payload.len() == 0 {
+            continue
+        }
+        let ch = payload[0]
+        if ch == 1u8 {
+            // Side-band channel 1: packfile data
+            if payload.len() > 1 {
+                pack.push_bytes(payload[1..payload.len()])
+            }
+        } else if ch == 2u8 {
+            // Side-band channel 2: progress messages
+            if payload.len() > 1 {
+                progress.push_bytes(payload[1..payload.len()])
+            }
+        } else if ch == 3u8 {
+            // Side-band channel 3: fatal remote error
+            let msg = if payload.len() > 1 {
+                std.text.from_utf8_slice(payload[1..payload.len()]) catch { std.Malformed { .. } => "remote error" }
+            } else {
+                "remote error"
+            }
+            err_opt = .Some(msg.trim().clone())
+        } else {
+            // Control line: NAK, ACK, shallow, unshallow, ERR
+            let end = trim_lf_cr(payload)
+            let line = payload[0..end]
+            if bytes_starts_with(line, "shallow ") && line.len() >= 48 {
+                if (try parse_oid_bytes(line, 8)).ok() is .Some(soid) {
+                    shallow_oids.push(soid)
+                }
+            } else if bytes_starts_with(line, "ERR ") {
+                let msg = std.text.from_utf8_slice(line[4..line.len()]) catch { std.Malformed { .. } => "remote error" }
+                err_opt = .Some(msg.trim().clone())
+            }
+        }
+    }
+
+    let prog_str = progress.to_str() catch { std.Malformed { .. } => "" }
+    UploadPackResp {
+        pack_bytes: std.bytes.Bytes.into_vec(move pack),
+        progress: prog_str,
+        error: err_opt,
+        shallow_oids,
+    }
+}
+
+/// Encodes a Git v1 `git-receive-pack` request (ref update commands + flush + packfile).
+pub fn encode_receive_pack_req(
+    commands: [RefUpdateCmd],
+    pack_bytes: [u8],
+    report_status: bool,
+    use_sideband_64k: bool,
+) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    if commands.len() == 0 {
+        pkt_flush(mut out)
+        return std.bytes.Bytes.into_vec(move out)
+    }
+
+    let caps = std.bytes.Bytes.new()
+    if report_status {
+        caps.push_str("report-status ")
+    }
+    if use_sideband_64k {
+        caps.push_str("side-band-64k ")
+    }
+    caps.push_str("ofs-delta agent=bloodgit/2.0")
+    let caps_str = caps.to_str() catch { std.Malformed { .. } => "report-status" }
+
+    for i in 0..commands.len() {
+        let c = commands[i]
+        let line = std.bytes.Bytes.new()
+        line.push_str(c.old_oid.to_hex())
+        line.push_byte(' ')
+        line.push_str(c.new_oid.to_hex())
+        line.push_byte(' ')
+        line.push_str(c.refname)
+        if i == 0 {
+            line.push_byte(0u8)
+            line.push_str(caps_str)
+        }
+        line.push_byte('\n')
+        pkt_line(line.view_of(), mut out)
+    }
+    pkt_flush(mut out)
+    if pack_bytes.len() > 0 {
+        out.push_bytes(pack_bytes)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn parse_report_status_inner(data: [u8]) -> ReceivePackResp fails { std.Malformed } {
+    let (items, _) = parse_pkt_lines(data)?
+    let unpack_ok = false
+    let unpack_msg = ""
+    let results: Vec<RefUpdateResult> = []
+    let err_opt: Option<str> = .None
+
+    for i in 0..items.len() {
+        match items[i] {
+            .Flush => {},
+            .Delim => {},
+            .Data(raw) => {
+                let bs = raw.view_of()
+                let end = trim_lf_cr(bs)
+                let text = std.text.from_utf8_slice(bs[0..end]) catch { std.Malformed { .. } => continue }
+                if text.starts_with("unpack ") {
+                    let rest = text[7..text.len()].trim()
+                    unpack_msg = rest.clone()
+                    if rest == "ok" {
+                        unpack_ok = true
+                    } else {
+                        err_opt = .Some("unpack failed: ${rest}")
+                    }
+                } else if text.starts_with("ok ") {
+                    let refname = text[3..text.len()].trim().clone()
+                    results.push(RefUpdateResult { refname, error: .None })
+                } else if text.starts_with("ng ") {
+                    let rest = text[3..text.len()]
+                    let sp_opt: Option<u64> = try { .Some(rest.find(" ")?) } catch { NotFound { .. } => .None }
+                    if sp_opt is .Some(sp) {
+                        let refname = rest[0..sp].clone()
+                        let reason = rest[(sp + 1)..rest.len()].trim().clone()
+                        results.push(RefUpdateResult { refname, error: .Some(reason) })
+                    } else {
+                        results.push(RefUpdateResult { refname: rest.clone(), error: .Some("rejected") })
+                    }
+                }
+            },
+        }
+    }
+
+    ReceivePackResp {
+        unpack_ok,
+        unpack_msg,
+        results,
+        error: err_opt,
+    }
+}
+
+/// Parses a `git-receive-pack` response (handles both raw report-status and side-band-64k framing).
+pub fn parse_receive_pack_resp(data: [u8]) -> ReceivePackResp fails { std.Malformed } {
+    if data.len() == 0 {
+        return ReceivePackResp {
+            unpack_ok: true,
+            unpack_msg: "ok",
+            results: [],
+            error: .None,
+        }
+    }
+    // Check if outer stream is side-band framed (channel byte 1/2/3 in first data packet).
+    let (items, _) = parse_pkt_lines(data)?
+    let is_sideband = false
+    for i in 0..items.len() {
+        if items[i] is .Data(raw) {
+            if raw.len() > 0 && (raw[0] == 1u8 || raw[0] == 2u8 || raw[0] == 3u8) {
+                is_sideband = true
+            }
+            break
+        }
+    }
+    if !is_sideband {
+        return parse_report_status_inner(data)?
+    }
+
+    let inner = std.bytes.Bytes.new()
+    let sb_err: Option<str> = .None
+    for i in 0..items.len() {
+        if items[i] is .Data(raw) {
+            let bs = raw.view_of()
+            if bs.len() == 0 { continue }
+            if bs[0] == 1u8 && bs.len() > 1 {
+                inner.push_bytes(bs[1..bs.len()])
+            } else if bs[0] == 3u8 && bs.len() > 1 {
+                let msg = std.text.from_utf8_slice(bs[1..bs.len()]) catch { std.Malformed { .. } => "remote error" }
+                sb_err = .Some(msg.trim().clone())
+            }
+        }
+    }
+    if inner.len() == 0 {
+        return ReceivePackResp {
+            unpack_ok: sb_err.is_none(),
+            unpack_msg: if sb_err.is_none() { "ok" } else { "error" },
+            results: [],
+            error: sb_err,
+        }
+    }
+    let parsed = parse_report_status_inner(inner.view_of())?
+    if parsed.error.is_none() && sb_err.is_some() {
+        ReceivePackResp {
+            unpack_ok: parsed.unpack_ok,
+            unpack_msg: parsed.unpack_msg,
+            results: parsed.results,
+            error: sb_err,
+        }
+    } else {
+        parsed
+    }
+}
+
+/// Parses a Git remote URL into `Local`, `Http`, or `Ssh`.
+/// Supports:
+/// - `http://[user:pass@]host[:port]/path` and `https://...`
+/// - `ssh://[user@]host[:port]/path`
+/// - SCP-style `git@github.com:owner/repo.git`
+/// - `file:///path/to/repo` and local filesystem paths (`/path`, `./repo`, `../repo`)
+pub fn parse_remote_url(raw: str) -> RemoteUrl {
+    let url = raw.trim()
+    if url.starts_with("http://") || url.starts_with("https://") {
+        let https = url.starts_with("https://")
+        let scheme_len: u64 = if https { 8 } else { 7 }
+        let rest = url[scheme_len..url.len()]
+        let slash_opt: Option<u64> = try { .Some(rest.find("/")?) } catch { NotFound { .. } => .None }
+        let (authority, path_raw) = if slash_opt is .Some(sl) {
+            (rest[0..sl].clone(), rest[sl..rest.len()].clone())
+        } else {
+            (rest.clone(), "/".clone())
+        }
+        let at_opt: Option<u64> = try { .Some(authority.find("@")?) } catch { NotFound { .. } => .None }
+        let (auth, hostport): (Option<str>, str) = if at_opt is .Some(at) {
+            (.Some(authority[0..at].clone()), authority[(at + 1)..authority.len()].clone())
+        } else {
+            (.None, authority.clone())
+        }
+        let default_port: u16 = if https { 443u16 } else { 80u16 }
+        let colon_opt: Option<u64> = try { .Some(hostport.find(":")?) } catch { NotFound { .. } => .None }
+        let (host, port) = if colon_opt is .Some(col) {
+            let p = std.num.parse_u64(hostport[(col + 1)..hostport.len()]) catch { _ => default_port.to_u64() }
+            (hostport[0..col].clone(), p.to_u16())
+        } else {
+            (hostport.clone(), default_port)
+        }
+        // Strip trailing slash from path (except root "/")
+        let pend = path_raw.len()
+        while pend > 1 && path_raw.byte(pend - 1) == '/' {
+            pend -= 1
+        }
+        return .Http {
+            https,
+            host,
+            port,
+            path: path_raw[0..pend].clone(),
+            auth,
+            raw_url: url.clone(),
+        }
+    }
+
+    if url.starts_with("ssh://") {
+        let rest = url[6..url.len()]
+        let slash_opt: Option<u64> = try { .Some(rest.find("/")?) } catch { NotFound { .. } => .None }
+        let (authority, path_part) = if slash_opt is .Some(sl) {
+            (rest[0..sl].clone(), rest[sl..rest.len()].clone())
+        } else {
+            (rest.clone(), "/".clone())
+        }
+        let at_opt: Option<u64> = try { .Some(authority.find("@")?) } catch { NotFound { .. } => .None }
+        let (user, hostport): (Option<str>, str) = if at_opt is .Some(at) {
+            (.Some(authority[0..at].clone()), authority[(at + 1)..authority.len()].clone())
+        } else {
+            (.None, authority.clone())
+        }
+        let colon_opt: Option<u64> = try { .Some(hostport.find(":")?) } catch { NotFound { .. } => .None }
+        let (host, port): (str, Option<u16>) = if colon_opt is .Some(col) {
+            let p = std.num.parse_u64(hostport[(col + 1)..hostport.len()]) catch { _ => 22 }
+            (hostport[0..col].clone(), .Some(p.to_u16()))
+        } else {
+            (hostport.clone(), .None)
+        }
+        let clean_path = if path_part.starts_with("/~") {
+            path_part[1..path_part.len()].clone()
+        } else {
+            path_part.clone()
+        }
+        return .Ssh { user, host, port, path: clean_path }
+    }
+
+    if url.starts_with("file://") {
+        return .Local { path: url[7..url.len()].clone() }
+    }
+
+    // SCP-style SSH: `[user@]host:path` (only when ':' appears before any '/' and not Windows drive).
+    let colon_opt: Option<u64> = try { .Some(url.find(":")?) } catch { NotFound { .. } => .None }
+    if colon_opt is .Some(col) {
+        if col > 1 {
+            let before = url[0..col]
+            if !before.contains("/") {
+                let path = url[(col + 1)..url.len()].clone()
+                let at_opt: Option<u64> = try { .Some(before.find("@")?) } catch { NotFound { .. } => .None }
+                let (user, host): (Option<str>, str) = if at_opt is .Some(at) {
+                    (.Some(before[0..at].clone()), before[(at + 1)..before.len()].clone())
+                } else {
+                    (.None, before.clone())
+                }
+                return .Ssh { user, host, port: .None, path }
+            }
+        }
+    }
+
+    .Local { path: url.clone() }
+}

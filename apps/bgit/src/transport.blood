@@ -1,0 +1,834 @@
+/// Native Git network & local transport layer for `bgit`:
+/// - Local / `file://` direct ODB transport (zero network)
+/// - Pure-Blood TCP HTTP/1.1 Smart HTTP (`http://`) via `std.sys.Dns` + `std.sys.Net`
+/// - HTTPS Smart HTTP (`https://`) with pure-Blood `git.wire` framing over system TLS
+/// - Native SSH (`git@host:path` / `ssh://...`) speaking pure-Blood `git.wire` over `ssh` pipes
+namespace bgit
+
+pub struct TransportError {
+    pub message: str,
+}
+
+priv fn hex_val4(bs: [u8], off: u64) -> Option<u64> {
+    if off + 4 > bs.len() {
+        return .None
+    }
+    let v: u64 = 0
+    for i in 0..4 {
+        let b = bs[off + i]
+        let d: u64 = if b >= '0' && b <= '9' {
+            (b - '0').to_u64()
+        } else if b >= 'a' && b <= 'f' {
+            (b - 'a').to_u64() + 10
+        } else if b >= 'A' && b <= 'F' {
+            (b - 'A').to_u64() + 10
+        } else {
+            return .None
+        }
+        v = (v << 4) | d
+    }
+    .Some(v)
+}
+
+priv fn shell_single_quote(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 2)
+    out.push_byte('\'')
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '\'' {
+            out.push_str("'\\''")
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte('\'')
+    out.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
+priv fn decode_chunked_body(raw: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let pos: u64 = 0
+    let n = raw.len()
+    while pos < n {
+        let line_end = pos
+        while line_end < n && raw[line_end] != '\n' {
+            line_end += 1
+        }
+        if line_end >= n {
+            break
+        }
+        let sz_end = if line_end > pos && raw[line_end - 1] == '\r' { line_end - 1 } else { line_end }
+        let chunk_sz: u64 = 0
+        for i in pos..sz_end {
+            let b = raw[i]
+            if b == ';' || b == ' ' { break }
+            let d: u64 = if b >= '0' && b <= '9' {
+                (b - '0').to_u64()
+            } else if b >= 'a' && b <= 'f' {
+                (b - 'a').to_u64() + 10
+            } else if b >= 'A' && b <= 'F' {
+                (b - 'A').to_u64() + 10
+            } else {
+                break
+            }
+            chunk_sz = (chunk_sz << 4) | d
+        }
+        pos = line_end + 1
+        if chunk_sz == 0 {
+            break
+        }
+        let take = std.num.min<u64>(chunk_sz, n - pos)
+        out.push_bytes(raw[pos..(pos + take)])
+        pos += take
+        if pos < n && raw[pos] == '\r' { pos += 1 }
+        if pos < n && raw[pos] == '\n' { pos += 1 }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn find_header_end(buf: [u8]) -> Option<u64> {
+    if buf.len() < 4 { return .None }
+    for i in 0..(buf.len() - 3) {
+        if buf[i] == '\r' && buf[i + 1] == '\n' && buf[i + 2] == '\r' && buf[i + 3] == '\n' {
+            return .Some(i + 4)
+        }
+    }
+    .None
+}
+
+priv fn parse_http_status_code(hdr_text: str) -> u64 {
+    let lines = hdr_text.lines()
+    if lines.is_empty() { return 0 }
+    let first = lines[0]
+    let sp = first.find(" ") catch { NotFound { .. } => return 0 }
+    let rest = first[(sp + 1)..first.len()].trim()
+    let end: u64 = 0
+    while end < rest.len() && rest.byte(end) >= '0' && rest.byte(end) <= '9' {
+        end += 1
+    }
+    std.num.parse_u64(rest[0..end]) catch { _ => 0 }
+}
+
+priv fn ascii_lower_hdr(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' { out.push_byte(b + 32u8) } else { out.push_byte(b) }
+    }
+    out.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
+priv fn build_auth_header(auth_opt: Option<str>, token_env: Option<str>) -> Option<str> {
+    if auth_opt is .Some(userpass) {
+        let raw = std.bytes.of_str(userpass)
+        let b64 = std.enc.base64_str(raw.view_of(), std.enc.Base64.Standard)
+        return .Some("Basic ${b64}")
+    }
+    if token_env is .Some(tok) {
+        if !tok.is_empty() {
+            let raw = std.bytes.of_str("x-access-token:${tok}")
+            let b64 = std.enc.base64_str(raw.view_of(), std.enc.Base64.Standard)
+            return .Some("Basic ${b64}")
+        }
+    }
+    .None
+}
+
+/// Pure-Blood TCP HTTP/1.1 client for `http://` Smart HTTP endpoints (zero subprocesses).
+priv fn http_plain_request(
+    host: str,
+    port: u16,
+    method: str,
+    req_path: str,
+    content_type: Option<str>,
+    auth_header: Option<str>,
+    body: [u8],
+) -> (u64, Vec<u8>) needs { std.sys.Dns, std.sys.Net } fails { TransportError } {
+    let ips = std.sys.Dns.resolve(host) catch {
+        _ => fail TransportError { message: "DNS resolution failed for ${host}" }
+    }
+    let addrs = std.sys.SocketAddr.from_dns(ips, port) catch {
+        _ => fail TransportError { message: "invalid address for ${host}:${port}" }
+    }
+    if addrs.is_empty() {
+        fail TransportError { message: "no addresses resolved for ${host}" }
+    }
+    let fd = std.sys.Net.connect(addrs[0], .None) catch {
+        std.sys.IoError { path, .. } => fail TransportError { message: "TCP connect failed: ${path}" }
+    }
+    defer std.sys.Net.close_quiet(move fd)
+
+    let req = std.bytes.Bytes.with_capacity(256 + body.len())
+    req.push_str("${method} ${req_path} HTTP/1.1\r\n")
+    if port == 80u16 {
+        req.push_str("Host: ${host}\r\n")
+    } else {
+        req.push_str("Host: ${host}:${port}\r\n")
+    }
+    req.push_str("User-Agent: git/bloodgit-2.0\r\n")
+    req.push_str("Accept: */*\r\n")
+    req.push_str("Connection: close\r\n")
+    if content_type is .Some(ct) {
+        req.push_str("Content-Type: ${ct}\r\n")
+    }
+    if auth_header is .Some(ah) {
+        req.push_str("Authorization: ${ah}\r\n")
+    }
+    if method == "POST" {
+        req.push_str("Content-Length: ")
+        req.push_u64(body.len())
+        req.push_str("\r\n")
+    }
+    req.push_str("\r\n")
+    if body.len() > 0 {
+        req.push_bytes(body)
+    }
+
+    std.sys.Net.send(fd, req.view_of()) catch {
+        _ => fail TransportError { message: "HTTP send failed to ${host}:${port}" }
+    }
+
+    let resp = std.bytes.Bytes.with_capacity(8192)
+    while true {
+        let got = std.sys.Net.recv_upto(fd, mut resp, 65536u64) catch {
+            _ => fail TransportError { message: "HTTP recv failed from ${host}:${port}" }
+        }
+        if got == 0 {
+            break
+        }
+    }
+
+    let raw = resp.view_of()
+    let .Some(body_start) = find_header_end(raw) else {
+        fail TransportError { message: "malformed HTTP response from ${host}" }
+    }
+    let hdr_text = std.text.from_utf8_slice(raw[0..body_start]) catch {
+        std.Malformed { .. } => fail TransportError { message: "invalid HTTP header bytes" }
+    }
+    let status = parse_http_status_code(hdr_text)
+    let is_chunked = ascii_lower_hdr(hdr_text).contains("transfer-encoding: chunked")
+    let raw_body = raw[body_start..raw.len()]
+    let decoded = if is_chunked {
+        decode_chunked_body(raw_body)
+    } else {
+        let out = std.bytes.Bytes.with_capacity(raw_body.len())
+        out.push_bytes(raw_body)
+        std.bytes.Bytes.into_vec(move out)
+    }
+    (status, decoded)
+}
+
+/// HTTPS Smart HTTP transport using system `/usr/bin/curl` for TLS 1.3 + redirects,
+/// while 100% of Git pkt-line & packfile encoding/decoding stays in pure Blood.
+priv fn https_request(
+    full_url: str,
+    method: str,
+    content_type: Option<str>,
+    auth_header: Option<str>,
+    body: [u8],
+) -> (u64, Vec<u8>) needs { std.sys.Process } fails { TransportError } {
+    let cmd = std.sys.command("/usr/bin/curl")
+    std.sys.arg(mut cmd, "-sSL")
+    std.sys.arg(mut cmd, "--http1.1")
+    std.sys.arg(mut cmd, "-A")
+    std.sys.arg(mut cmd, "git/bloodgit-2.0")
+    std.sys.arg(mut cmd, "-X")
+    std.sys.arg(mut cmd, method)
+    if content_type is .Some(ct) {
+        std.sys.arg(mut cmd, "-H")
+        std.sys.arg(mut cmd, "Content-Type: ${ct}")
+    }
+    if auth_header is .Some(ah) {
+        std.sys.arg(mut cmd, "-H")
+        std.sys.arg(mut cmd, "Authorization: ${ah}")
+    }
+    if method == "POST" {
+        std.sys.arg(mut cmd, "--data-binary")
+        std.sys.arg(mut cmd, "@-")
+    }
+    std.sys.arg(mut cmd, "-w")
+    std.sys.arg(mut cmd, "\n__BGIT_HTTP_STATUS__:%{http_code}")
+    std.sys.arg(mut cmd, full_url)
+
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped()) catch {
+        std.sys.IoError { path, .. } => fail TransportError { message: "failed to spawn curl for HTTPS: ${path}" }
+    }
+    if method == "POST" && body.len() > 0 {
+        child.write_all(body) catch {
+            _ => {
+                std.sys.IoChild.abort(move child)
+                fail TransportError { message: "failed writing HTTPS POST body" }
+            }
+        }
+    }
+    child.close_stdin()
+
+    let out_buf = std.bytes.Bytes.with_capacity(8192)
+    while true {
+        let got = child.read_stdout_some(mut out_buf) catch { _ => 0u64 }
+        if got == 0 { break }
+    }
+    let err_buf = std.bytes.Bytes.new()
+    while true {
+        let got = child.read_stderr_some(mut err_buf) catch { _ => 0u64 }
+        if got == 0 { break }
+    }
+    let exit = std.sys.IoChild.wait(move child) catch {
+        _ => fail TransportError { message: "curl wait failed" }
+    }
+    let exit_ok = match exit { .Code { code } => code == 0u8, _ => false }
+    if !exit_ok {
+        let err_s = err_buf.to_str() catch { std.Malformed { .. } => "" }
+        fail TransportError { message: "HTTPS request failed: ${err_s.trim()}" }
+    }
+
+    let marker = "\n__BGIT_HTTP_STATUS__:"
+    let raw = out_buf.view_of()
+    let mlen = marker.len()
+    if raw.len() < mlen + 3 {
+        fail TransportError { message: "incomplete HTTPS response" }
+    }
+    // Find marker near the end of raw.
+    let search_start = if raw.len() > mlen + 12 { raw.len() - (mlen + 12) } else { 0u64 }
+    let found_pos = raw.len()
+    for i in search_start..(raw.len() - mlen + 1) {
+        let ok = true
+        for j in 0..mlen {
+            if raw[i + j] != marker.byte(j) {
+                ok = false
+                break
+            }
+        }
+        if ok {
+            found_pos = i
+            break
+        }
+    }
+    if found_pos == raw.len() {
+        fail TransportError { message: "missing HTTPS status marker" }
+    }
+    let code_str = std.text.from_utf8_slice(raw[(found_pos + mlen)..raw.len()]) catch { std.Malformed { .. } => "0" }
+    let status = std.num.parse_u64(code_str.trim()) catch { _ => 0u64 }
+    let body_out = std.bytes.Bytes.with_capacity(found_pos)
+    body_out.push_bytes(raw[0..found_pos])
+    (status, std.bytes.Bytes.into_vec(move body_out))
+}
+
+priv fn smart_http_request(
+    https: bool,
+    host: str,
+    port: u16,
+    base_path: str,
+    raw_url: str,
+    auth: Option<str>,
+    token_env: Option<str>,
+    method: str,
+    suffix: str,
+    content_type: Option<str>,
+    body: [u8],
+) -> Vec<u8> needs { std.sys.Dns, std.sys.Net, std.sys.Process } fails { TransportError } {
+    let auth_hdr = build_auth_header(auth, token_env)
+    let (status, resp_body) = if https {
+        let trimmed = raw_url.trim()
+        let end = trimmed.len()
+        while end > 0 && trimmed.byte(end - 1) == '/' { end -= 1 }
+        let full = "${trimmed[0..end]}${suffix}"
+        https_request(full, method, content_type, auth_hdr, body)?
+    } else {
+        let req_path = "${base_path}${suffix}"
+        http_plain_request(host, port, method, req_path, content_type, auth_hdr, body)?
+    }
+    if status < 200 || status >= 300 {
+        fail TransportError { message: "HTTP ${status} from ${host}${suffix}" }
+    }
+    resp_body
+}
+
+priv fn spawn_ssh_service(
+    user: Option<str>,
+    host: str,
+    port: Option<u16>,
+    path: str,
+    service: str,
+) -> std.sys.IoChild needs { std.sys.Process } fails { TransportError } {
+    let cmd = std.sys.command("/usr/bin/ssh")
+    if port is .Some(p) {
+        std.sys.arg(mut cmd, "-p")
+        std.sys.arg(mut cmd, "${p}")
+    }
+    let target = if user is .Some(u) { "${u}@${host}" } else { host.clone() }
+    std.sys.arg(mut cmd, target)
+    let qpath = shell_single_quote(path)
+    std.sys.arg(mut cmd, "${service} ${qpath}")
+
+    std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped()) catch {
+        std.sys.IoError { path: ep, .. } => fail TransportError { message: "failed to spawn ssh: ${ep}" }
+    }
+}
+
+/// Reads pkt-lines from `child` stdout until the first `0000` flush packet (ref advertisement).
+/// Returns `(advertisement_bytes, any_extra_buffered_bytes)`.
+priv fn ssh_read_until_flush(mut child: std.sys.IoChild) -> (Vec<u8>, Vec<u8>) fails { TransportError } {
+    let buf = std.bytes.Bytes.with_capacity(4096)
+    let pos: u64 = 0
+    while true {
+        while buf.len() - pos < 4 {
+            let got = child.read_stdout_some(mut buf) catch {
+                _ => fail TransportError { message: "SSH read failed during ref advertisement" }
+            }
+            if got == 0 {
+                // EOF reached before flush (e.g. error or empty response).
+                return (std.bytes.Bytes.into_vec(move buf), [])
+            }
+        }
+        let .Some(pkt_len) = hex_val4(buf.view_of(), pos) else {
+            fail TransportError { message: "invalid pkt-line header from SSH remote" }
+        }
+        if pkt_len == 0 {
+            let end_pos = pos + 4
+            let adv = std.bytes.Bytes.with_capacity(end_pos)
+            adv.push_bytes(buf.view_of()[0..end_pos])
+            let rem_len = buf.len() - end_pos
+            let extra = std.bytes.Bytes.with_capacity(rem_len)
+            if rem_len > 0 {
+                extra.push_bytes(buf.view_of()[end_pos..buf.len()])
+            }
+            return (std.bytes.Bytes.into_vec(move adv), std.bytes.Bytes.into_vec(move extra))
+        }
+        if pkt_len < 4 || pkt_len > 65520 {
+            fail TransportError { message: "out-of-range pkt-line length from SSH remote" }
+        }
+        while buf.len() - pos < pkt_len {
+            let got = child.read_stdout_some(mut buf) catch {
+                _ => fail TransportError { message: "SSH read failed mid-packet" }
+            }
+            if got == 0 {
+                fail TransportError { message: "unexpected EOF from SSH remote" }
+            }
+        }
+        pos += pkt_len
+    }
+    ([], [])
+}
+
+priv fn drain_child_stdout(mut child: std.sys.IoChild, initial: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(initial.len() + 65536)
+    if initial.len() > 0 {
+        out.push_bytes(initial)
+    }
+    while true {
+        let got = child.read_stdout_some(mut out) catch { _ => 0u64 }
+        if got == 0 { break }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn drain_child_stderr(mut child: std.sys.IoChild) -> str {
+    let err_buf = std.bytes.Bytes.new()
+    while true {
+        let got = child.read_stderr_some(mut err_buf) catch { _ => 0u64 }
+        if got == 0 { break }
+    }
+    err_buf.to_str() catch { std.Malformed { .. } => "" }
+}
+
+priv fn local_advertise_refs(local_path: str) -> git.wire.ParsedAdvertisement needs { std.sys.Fs } fails { TransportError } {
+    let remote_repo = git.odb.Repo.open(local_path) catch {
+        std.sys.IoError { path, .. } => fail TransportError { message: "cannot open local repository: ${path}" }
+    }
+    let head_oid = remote_repo.resolve_ref("HEAD")
+    let head_sym = remote_repo.head_ref() catch { std.sys.IoError { .. } => "" }
+    let head_symref: Option<str> = if head_sym.starts_with("refs/") { .Some(head_sym) } else { .None }
+    let all_refs = remote_repo.list_refs()
+    let refs: Vec<git.wire.RemoteRef> = Vec.with_capacity(all_refs.len())
+    for i in 0..all_refs.len() {
+        refs.push(git.wire.RemoteRef { name: all_refs[i].name.clone(), oid: all_refs[i].oid })
+    }
+    git.wire.ParsedAdvertisement {
+        head_symref,
+        head_oid,
+        refs,
+        caps: ["side-band-64k", "ofs-delta", "report-status", "delete-refs"],
+    }
+}
+
+/// Fetches the remote ref advertisement (`ls-remote`) across Local, HTTP, HTTPS, and SSH transports!
+pub fn transport_list_refs(
+    url: git.wire.RemoteUrl,
+    service: str,
+    token_env: Option<str>,
+) -> git.wire.ParsedAdvertisement needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Process } fails { TransportError } {
+    match url {
+        .Local { path } => local_advertise_refs(path)?,
+        .Http { https, host, port, path, auth, raw_url } => {
+            let body = smart_http_request(
+                https, host, port, path, raw_url, auth, token_env,
+                "GET", "/info/refs?service=${service}", .None, [],
+            )?
+            git.wire.parse_ref_advertisement(body.view_of()) catch {
+                std.Malformed { .. } => fail TransportError { message: "malformed ref advertisement from ${host}" }
+            }
+        },
+        .Ssh { user, host, port, path } => {
+            let child = spawn_ssh_service(user, host, port, path, service)?
+            let (adv_bytes, _) = ssh_read_until_flush(mut child) catch {
+                e => {
+                    std.sys.IoChild.abort(move child)
+                    fail e
+                }
+            }
+            // Send flush to gracefully terminate session without requesting a pack.
+            let _ = (try child.write_all(std.bytes.of_str("0000").view_of())).ok()
+            child.close_stdin()
+            let err_text = drain_child_stderr(mut child)
+            let _ = (try std.sys.IoChild.wait(move child)).ok()
+            if adv_bytes.is_empty() {
+                fail TransportError { message: "SSH remote closed without ref advertisement: ${err_text.trim()}" }
+            }
+            git.wire.parse_ref_advertisement(adv_bytes.view_of()) catch {
+                std.Malformed { .. } => fail TransportError { message: "malformed SSH ref advertisement: ${err_text.trim()}" }
+            }
+        },
+    }
+}
+
+/// Result of a fetch pack exchange: `(advertisement, pack_bytes, shallow_oids)`.
+pub struct FetchExchangeResult {
+    pub adv: git.wire.ParsedAdvertisement,
+    pub pack_bytes: Vec<u8>,
+    pub shallow_oids: Vec<git.core.Oid>,
+}
+
+/// Performs a full `git-upload-pack` exchange (advertise -> compute wants/haves -> receive packfile)
+/// across Local, HTTP, HTTPS, and SSH transports!
+pub fn transport_fetch_pack(
+    url: git.wire.RemoteUrl,
+    local_repo: git.odb.Repo,
+    haves: [git.core.Oid],
+    filter_ref: Option<str>,
+    depth: Option<u64>,
+    token_env: Option<str>,
+) -> FetchExchangeResult needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Process, std.sys.Stdio } fails { TransportError } {
+    match url {
+        .Local { path } => {
+            let adv = local_advertise_refs(path)?
+            let wants = compute_fetch_wants(local_repo, adv, filter_ref)
+            if wants.is_empty() {
+                return FetchExchangeResult { adv, pack_bytes: [], shallow_oids: [] }
+            }
+            let remote_repo = git.odb.Repo.open(path) catch {
+                std.sys.IoError { path: ep, .. } => fail TransportError { message: "cannot open local remote: ${ep}" }
+            }
+            let entries = remote_repo.collect_reachable(wants.view_of(), haves) catch {
+                _ => fail TransportError { message: "failed to collect objects from ${path}" }
+            }
+            let (pack_bytes, _) = git.core.build_packfile_delta(entries.view_of())
+            FetchExchangeResult { adv, pack_bytes, shallow_oids: [] }
+        },
+        .Http { https, host, port, path, auth, raw_url } => {
+            let adv_raw = smart_http_request(
+                https, host.clone(), port, path.clone(), raw_url.clone(), auth.clone(), token_env.clone(),
+                "GET", "/info/refs?service=git-upload-pack", .None, [],
+            )?
+            let adv = git.wire.parse_ref_advertisement(adv_raw.view_of()) catch {
+                std.Malformed { .. } => fail TransportError { message: "malformed upload-pack advertisement" }
+            }
+            let wants = compute_fetch_wants(local_repo, adv, filter_ref)
+            if wants.is_empty() {
+                return FetchExchangeResult { adv, pack_bytes: [], shallow_oids: [] }
+            }
+            let use_sb = adv.has_cap("side-band-64k")
+            let use_ofs = adv.has_cap("ofs-delta")
+            let req_body = git.wire.encode_upload_pack_req(wants.view_of(), haves, use_sb, use_ofs, depth)
+            let resp_raw = smart_http_request(
+                https, host, port, path, raw_url, auth, token_env,
+                "POST", "/git-upload-pack", .Some("application/x-git-upload-pack-request"), req_body.view_of(),
+            )?
+            let parsed = git.wire.parse_upload_pack_resp(resp_raw.view_of()) catch {
+                std.Malformed { .. } => fail TransportError { message: "malformed upload-pack response" }
+            }
+            if parsed.error is .Some(e) {
+                fail TransportError { message: "remote error: ${e}" }
+            }
+            FetchExchangeResult { adv, pack_bytes: parsed.pack_bytes, shallow_oids: parsed.shallow_oids }
+        },
+        .Ssh { user, host, port, path } => {
+            let child = spawn_ssh_service(user, host, port, path, "git-upload-pack")?
+            let (adv_bytes, extra) = ssh_read_until_flush(mut child) catch {
+                e => {
+                    std.sys.IoChild.abort(move child)
+                    fail e
+                }
+            }
+            if adv_bytes.is_empty() {
+                let err_s = drain_child_stderr(mut child)
+                let _ = (try std.sys.IoChild.wait(move child)).ok()
+                fail TransportError { message: "SSH fetch failed: ${err_s.trim()}" }
+            }
+            let adv = git.wire.parse_ref_advertisement(adv_bytes.view_of()) catch {
+                std.Malformed { .. } => {
+                    std.sys.IoChild.abort(move child)
+                    fail TransportError { message: "malformed SSH upload-pack advertisement" }
+                }
+            }
+            let wants = compute_fetch_wants(local_repo, adv, filter_ref)
+            if wants.is_empty() {
+                let _ = (try child.write_all(std.bytes.of_str("0000").view_of())).ok()
+                child.close_stdin()
+                let _ = (try std.sys.IoChild.wait(move child)).ok()
+                return FetchExchangeResult { adv, pack_bytes: [], shallow_oids: [] }
+            }
+            let use_sb = adv.has_cap("side-band-64k")
+            let use_ofs = adv.has_cap("ofs-delta")
+            let req_body = git.wire.encode_upload_pack_req(wants.view_of(), haves, use_sb, use_ofs, depth)
+            child.write_all(req_body.view_of()) catch {
+                _ => {
+                    std.sys.IoChild.abort(move child)
+                    fail TransportError { message: "failed sending upload-pack request over SSH" }
+                }
+            }
+            child.close_stdin()
+            let resp_raw = drain_child_stdout(mut child, extra.view_of())
+            let err_s = drain_child_stderr(mut child)
+            let exit = std.sys.IoChild.wait(move child) catch {
+                _ => fail TransportError { message: "SSH wait failed" }
+            }
+            let exit_ok = match exit { .Code { code } => code == 0u8, _ => false }
+            if !exit_ok && resp_raw.is_empty() {
+                fail TransportError { message: "SSH upload-pack failed: ${err_s.trim()}" }
+            }
+            let parsed = git.wire.parse_upload_pack_resp(resp_raw.view_of()) catch {
+                std.Malformed { .. } => fail TransportError { message: "malformed SSH upload-pack response" }
+            }
+            if parsed.error is .Some(e) {
+                fail TransportError { message: "remote error: ${e}" }
+            }
+            FetchExchangeResult { adv, pack_bytes: parsed.pack_bytes, shallow_oids: parsed.shallow_oids }
+        },
+    }
+}
+
+priv fn compute_fetch_wants(
+    local_repo: git.odb.Repo,
+    adv: git.wire.ParsedAdvertisement,
+    filter_ref: Option<str>,
+) -> Vec<git.core.Oid> needs { std.sys.Fs } {
+    let sess = git.odb.OdbSession.open(local_repo)
+    defer git.odb.OdbSession.close(move sess)
+
+    let seen: Set<git.core.Oid> = Set.new()
+    let wants: Vec<git.core.Oid> = []
+    for i in 0..adv.refs.len() {
+        let r = adv.refs[i]
+        if r.name.ends_with("^{}") {
+            continue
+        }
+        let matches = if filter_ref is .Some(f) {
+            r.name == f || r.name == "refs/heads/${f}" || r.name == "refs/tags/${f}"
+        } else {
+            r.name.starts_with("refs/heads/") || r.name.starts_with("refs/tags/")
+        }
+        if matches && !sess.has_object(r.oid) && seen.insert(r.oid) {
+            wants.push(r.oid)
+        }
+    }
+    if filter_ref.is_none() {
+        if adv.head_oid is .Some(hoid) {
+            if !sess.has_object(hoid) && seen.insert(hoid) {
+                wants.push(hoid)
+            }
+        }
+    }
+    wants
+}
+
+/// Performs a full `git-receive-pack` push exchange across Local, HTTP, HTTPS, and SSH transports!
+pub fn transport_push_pack(
+    url: git.wire.RemoteUrl,
+    local_repo: git.odb.Repo,
+    push_specs: [(str, git.core.Oid, bool)], // (remote_refname, new_oid_or_zero_for_delete, force)
+    token_env: Option<str>,
+) -> (Vec<git.wire.RefUpdateCmd>, git.wire.ReceivePackResp) needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Process } fails { TransportError } {
+    // Helper to build commands & delta pack from an advertisement.
+    match url {
+        .Local { path } => {
+            let adv = local_advertise_refs(path)?
+            let (cmds, pack_bytes) = prepare_push_payload(local_repo, adv, push_specs)?
+            if cmds.is_empty() {
+                return (cmds, git.wire.ReceivePackResp { unpack_ok: true, unpack_msg: "ok", results: [], error: .None })
+            }
+            let remote_repo = git.odb.Repo.open(path) catch {
+                std.sys.IoError { path: ep, .. } => fail TransportError { message: "cannot open local remote: ${ep}" }
+            }
+            if pack_bytes.len() > 0 {
+                let _ = remote_repo.ingest_pack(pack_bytes.view_of()) catch {
+                    _ => fail TransportError { message: "failed to unpack objects into ${path}" }
+                }
+            }
+            let results: Vec<git.wire.RefUpdateResult> = []
+            for i in 0..cmds.len() {
+                let c = cmds[i]
+                let ok = if c.new_oid.is_zero() {
+                    try { remote_repo.delete_ref(c.refname)?; true } catch { _ => false }
+                } else {
+                    try { remote_repo.update_ref(c.refname, c.new_oid)?; true } catch { _ => false }
+                }
+                if ok {
+                    results.push(git.wire.RefUpdateResult { refname: c.refname.clone(), error: .None })
+                } else {
+                    results.push(git.wire.RefUpdateResult { refname: c.refname.clone(), error: .Some("update failed") })
+                }
+            }
+            (cmds, git.wire.ReceivePackResp { unpack_ok: true, unpack_msg: "ok", results, error: .None })
+        },
+        .Http { https, host, port, path, auth, raw_url } => {
+            let adv_raw = smart_http_request(
+                https, host.clone(), port, path.clone(), raw_url.clone(), auth.clone(), token_env.clone(),
+                "GET", "/info/refs?service=git-receive-pack", .None, [],
+            )?
+            let adv = git.wire.parse_ref_advertisement(adv_raw.view_of()) catch {
+                std.Malformed { .. } => fail TransportError { message: "malformed receive-pack advertisement" }
+            }
+            let (cmds, pack_bytes) = prepare_push_payload(local_repo, adv, push_specs)?
+            if cmds.is_empty() {
+                return (cmds, git.wire.ReceivePackResp { unpack_ok: true, unpack_msg: "ok", results: [], error: .None })
+            }
+            let use_sb = adv.has_cap("side-band-64k")
+            let req_body = git.wire.encode_receive_pack_req(cmds.view_of(), pack_bytes.view_of(), true, use_sb)
+            let resp_raw = smart_http_request(
+                https, host, port, path, raw_url, auth, token_env,
+                "POST", "/git-receive-pack", .Some("application/x-git-receive-pack-request"), req_body.view_of(),
+            )?
+            let resp = git.wire.parse_receive_pack_resp(resp_raw.view_of()) catch {
+                std.Malformed { .. } => fail TransportError { message: "malformed receive-pack response" }
+            }
+            (cmds, resp)
+        },
+        .Ssh { user, host, port, path } => {
+            let child = spawn_ssh_service(user, host, port, path, "git-receive-pack")?
+            let (adv_bytes, extra) = ssh_read_until_flush(mut child) catch {
+                e => {
+                    std.sys.IoChild.abort(move child)
+                    fail e
+                }
+            }
+            if adv_bytes.is_empty() {
+                let err_s = drain_child_stderr(mut child)
+                let _ = (try std.sys.IoChild.wait(move child)).ok()
+                fail TransportError { message: "SSH push failed: ${err_s.trim()}" }
+            }
+            let adv = git.wire.parse_ref_advertisement(adv_bytes.view_of()) catch {
+                std.Malformed { .. } => {
+                    std.sys.IoChild.abort(move child)
+                    fail TransportError { message: "malformed SSH receive-pack advertisement" }
+                }
+            }
+            let prep_res: Result<(Vec<git.wire.RefUpdateCmd>, Vec<u8>), TransportError> = try {
+                .Ok(prepare_push_payload(local_repo, adv, push_specs)?)
+            } catch {
+                e => .Err(e),
+            }
+            let (cmds, pack_bytes) = match prep_res {
+                .Ok(v) => v,
+                .Err(e) => {
+                    let _ = (try child.write_all(std.bytes.of_str("0000").view_of())).ok()
+                    child.close_stdin()
+                    let _ = (try std.sys.IoChild.wait(move child)).ok()
+                    fail e
+                },
+            }
+            if cmds.is_empty() {
+                let _ = (try child.write_all(std.bytes.of_str("0000").view_of())).ok()
+                child.close_stdin()
+                let _ = (try std.sys.IoChild.wait(move child)).ok()
+                return (cmds, git.wire.ReceivePackResp { unpack_ok: true, unpack_msg: "ok", results: [], error: .None })
+            }
+            let use_sb = adv.has_cap("side-band-64k")
+            let req_body = git.wire.encode_receive_pack_req(cmds.view_of(), pack_bytes.view_of(), true, use_sb)
+            child.write_all(req_body.view_of()) catch {
+                _ => {
+                    std.sys.IoChild.abort(move child)
+                    fail TransportError { message: "failed sending receive-pack data over SSH" }
+                }
+            }
+            child.close_stdin()
+            let resp_raw = drain_child_stdout(mut child, extra.view_of())
+            let err_s = drain_child_stderr(mut child)
+            let exit = std.sys.IoChild.wait(move child) catch {
+                _ => fail TransportError { message: "SSH wait failed" }
+            }
+            let exit_ok = match exit { .Code { code } => code == 0u8, _ => false }
+            if !exit_ok && resp_raw.is_empty() {
+                fail TransportError { message: "SSH receive-pack failed: ${err_s.trim()}" }
+            }
+            let resp = git.wire.parse_receive_pack_resp(resp_raw.view_of()) catch {
+                std.Malformed { .. } => fail TransportError { message: "malformed SSH receive-pack response" }
+            }
+            (cmds, resp)
+        },
+    }
+}
+
+priv fn prepare_push_payload(
+    local_repo: git.odb.Repo,
+    adv: git.wire.ParsedAdvertisement,
+    push_specs: [(str, git.core.Oid, bool)],
+) -> (Vec<git.wire.RefUpdateCmd>, Vec<u8>) needs { std.sys.Fs } fails { TransportError } {
+    let remote_map: Map<str, git.core.Oid> = Map.new()
+    let remote_haves: Vec<git.core.Oid> = []
+    for i in 0..adv.refs.len() {
+        let r = adv.refs[i]
+        if !r.name.ends_with("^{}") {
+            remote_map.insert(r.name.clone(), r.oid)
+            remote_haves.push(r.oid)
+        }
+    }
+
+    let sess = git.odb.OdbSession.open(local_repo)
+    defer git.odb.OdbSession.close(move sess)
+
+    let cmds: Vec<git.wire.RefUpdateCmd> = []
+    let wants: Vec<git.core.Oid> = []
+
+    for i in 0..push_specs.len() {
+        let (refname, new_oid, force) = push_specs[i]
+        let old_oid = remote_map.lookup(refname) ?? git.core.Oid.zero()
+        if old_oid == new_oid {
+            continue
+        }
+        // Fast-forward check unless forced or deleting or creating a new ref.
+        if !force && !old_oid.is_zero() && !new_oid.is_zero() {
+            if sess.has_object(old_oid) {
+                let is_commit_old = sess.peel_to_commit(old_oid)
+                let is_commit_new = sess.peel_to_commit(new_oid)
+                if is_commit_old is .Some(oc) {
+                    if is_commit_new is .Some(nc) {
+                        if sess.find_merge_base(oc, nc) != .Some(oc) {
+                            fail TransportError { message: "rejected ${refname}: non-fast-forward (use --force to override)" }
+                        }
+                    }
+                }
+            } else {
+                fail TransportError { message: "rejected ${refname}: remote contains work you do not have locally (fetch first)" }
+            }
+        }
+        cmds.push(git.wire.RefUpdateCmd { old_oid, new_oid, refname: refname.clone() })
+        if !new_oid.is_zero() {
+            wants.push(new_oid)
+        }
+    }
+
+    if cmds.is_empty() {
+        return (cmds, [])
+    }
+    if wants.is_empty() {
+        // Pure ref deletion (no objects needed).
+        return (cmds, [])
+    }
+
+    let entries = local_repo.collect_reachable(wants.view_of(), remote_haves.view_of()) catch {
+        _ => fail TransportError { message: "failed to collect reachable objects for push" }
+    }
+    let (pack_bytes, _) = git.core.build_packfile_delta(entries.view_of())
+    (cmds, pack_bytes)
+}

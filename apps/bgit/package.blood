@@ -6,5 +6,6 @@ Package {
     deps: [
         Dep { name: "git.core", caps: [] }
         Dep { name: "git.odb", caps: [.Fs] }
+        Dep { name: "git.wire", caps: [] }
     ]
 }

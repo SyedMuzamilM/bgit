@@ -373,3 +373,50 @@ test "encode_receive_pack_resp plain and sideband-64k" {
         _ => assert(false),
     }
 }
+
+test "client wire roundtrip: ref advertisement, upload-pack sideband, receive-pack status, and URL parsing" {
+    let o1 = git.core.Oid.from_hex("1111111111111111111111111111111111111111")?
+    let o2 = git.core.Oid.from_hex("2222222222222222222222222222222222222222")?
+    let adv = RefAdvertisement {
+        head_symref: "refs/heads/main",
+        head_oid: .Some(o1),
+        refs: [
+            AdvRef { name: "refs/heads/main", oid: o1 },
+            AdvRef { name: "refs/tags/v1.0", oid: o2 },
+        ],
+    }
+    let encoded_adv = encode_upload_pack_refs(adv)
+    let parsed_adv = parse_ref_advertisement(encoded_adv.view_of())?
+    assert(parsed_adv.head_symref == .Some("refs/heads/main"))
+    assert(parsed_adv.head_oid == .Some(o1))
+    assert(parsed_adv.refs.len() == 2)
+    assert(parsed_adv.has_cap("side-band-64k"))
+
+    let up_req = encode_upload_pack_req([o1], [o2], true, true, .Some(1u64))
+    let parsed_req = parse_upload_pack_req(up_req.view_of())?
+    assert(parsed_req.wants.len() == 1 && parsed_req.wants[0] == o1)
+    assert(parsed_req.haves.len() == 1 && parsed_req.haves[0] == o2)
+    assert(parsed_req.use_sideband_64k && parsed_req.has_done)
+
+    let fake_pack = std.bytes.of_str("PACK_PAYLOAD_BYTES")
+    let up_resp = encode_upload_pack_resp(fake_pack.view_of(), true, false)
+    let parsed_resp = parse_upload_pack_resp(up_resp.view_of())?
+    assert(parsed_resp.error.is_none())
+    assert(parsed_resp.pack_bytes == fake_pack)
+
+    let rc_cmds: Vec<RefUpdateCmd> = [RefUpdateCmd { old_oid: git.core.Oid.zero(), new_oid: o1, refname: "refs/heads/main" }]
+    let rc_req = encode_receive_pack_req(rc_cmds.view_of(), fake_pack.view_of(), true, true)
+    let parsed_rc = parse_receive_pack_req(rc_req.view_of())?
+    assert(parsed_rc.commands.len() == 1 && parsed_rc.commands[0].refname == "refs/heads/main")
+    assert(parsed_rc.pack_bytes == fake_pack)
+
+    let rc_resp = encode_receive_pack_resp(true, [RefUpdateResult { refname: "refs/heads/main", error: .None }], true)
+    let parsed_rc_resp = parse_receive_pack_resp(rc_resp.view_of())?
+    assert(parsed_rc_resp.unpack_ok)
+    assert(parsed_rc_resp.results.len() == 1 && parsed_rc_resp.results[0].error.is_none())
+
+    assert(parse_remote_url("git@github.com:SyedMuzamilM/bgit.git") == .Ssh { user: .Some("git"), host: "github.com", port: .None, path: "SyedMuzamilM/bgit.git" })
+    assert(parse_remote_url("https://github.com/SyedMuzamilM/bgit.git") == .Http { https: true, host: "github.com", port: 443u16, path: "/SyedMuzamilM/bgit.git", auth: .None, raw_url: "https://github.com/SyedMuzamilM/bgit.git" })
+    assert(parse_remote_url("http://127.0.0.1:8080/blood/hello.git") == .Http { https: false, host: "127.0.0.1", port: 8080u16, path: "/blood/hello.git", auth: .None, raw_url: "http://127.0.0.1:8080/blood/hello.git" })
+    assert(parse_remote_url("file:///tmp/repo.git") == .Local { path: "/tmp/repo.git" })
+}
