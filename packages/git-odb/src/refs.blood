@@ -7,13 +7,7 @@ pub struct RefEntry {
 }
 
 priv fn validate_refname(refname: str) -> bool {
-    if refname.is_empty() || refname.starts_with("/") {
-        return false
-    }
-    if refname.contains("..") {
-        return false
-    }
-    true
+    git.core.is_valid_git_refname(refname)
 }
 
 priv fn compare_str(a: str, b: str) -> Ordering {
@@ -157,8 +151,11 @@ pub fn Repo.list_all_refs(r: Repo) -> Vec<RefEntry> needs { std.sys.Fs } {
     entries
 }
 
-/// Sets `HEAD` to point symbolically to `refname` (e.g. `"refs/heads/feature"`) or a detached OID hex.
+/// Sets `HEAD` to point symbolically to `refname` (e.g. `"refs/heads/feature"`).
 pub fn Repo.set_head_symref(r: Repo, refname: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !refname.starts_with("refs/") || !git.core.is_valid_git_refname(refname) {
+        fail std.sys.IoError { kind: .Invalid, path: refname.clone() }
+    }
     let content = std.bytes.of_str("ref: ${refname}\n")
     std.sys.Fs.write_atomic(std.path.join(r.git_dir, "HEAD"), content.view_of())?
 }

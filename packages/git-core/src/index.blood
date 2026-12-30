@@ -153,7 +153,21 @@ pub fn parse_index(data: [u8]) -> GitIndex fails { std.Malformed } {
     let count = idx_u32_be(data, 8).to_u64()
     let data_end = data.len() - 20
 
-    let entries: Vec<IndexEntry> = Vec.with_capacity(count)
+    // Verify trailing 20-byte SHA-1 integrity checksum over entire index body.
+    let expected_sha = std.crypto.sha1(data[0..data_end])
+    for i in 0..20 {
+        if expected_sha[i] != data[data_end + i] {
+            fail std.Malformed { at: data_end + i }
+        }
+    }
+
+    // Guard against pre-allocation OOM DoS from crafted huge `count` header.
+    let max_possible = (data_end - 12) / 62
+    if count > max_possible {
+        fail std.Malformed { at: 8 }
+    }
+
+    let entries: Vec<IndexEntry> = Vec.with_capacity(std.num.min<u64>(count, 65_536))
     let pos: u64 = 12
     let prev_path: str = ""
 
@@ -234,6 +248,9 @@ pub fn parse_index(data: [u8]) -> GitIndex fails { std.Malformed } {
             p
         }
 
+        if !is_safe_repo_path(path) {
+            fail std.Malformed { at: entry_start }
+        }
         prev_path = path.clone()
         entries.push(IndexEntry {
             ctime_s,

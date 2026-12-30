@@ -697,6 +697,16 @@ pub fn cmd_merge(ctx: CliCtx, args: [str]) -> u8 needs { std.sys.Fs, std.sys.Std
 
     for k in 0..paths.len() {
         let p = paths[k]
+        let safe_ok = try {
+            git.odb.verify_safe_worktree_target(work_dir, p)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !safe_ok {
+            std.sys.Stdio.eprintln("fatal: refused unsafe merge path: ${p}")
+            return 1u8
+        }
         let b_opt = base_map.lookup(p)
         let o_opt = ours_map.lookup(p)
         let t_opt = theirs_map.lookup(p)
@@ -873,6 +883,10 @@ pub fn cmd_tag(ctx: CliCtx, args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio
     }
 
     let tag_name = positional[0]
+    if !git.core.is_valid_short_name(tag_name) {
+        std.sys.Stdio.eprintln("bgit tag: invalid tag name: ${tag_name}")
+        return 1u8
+    }
     let target_spec = if positional.len() >= 2 { positional[1].clone() } else { "HEAD" }
     let sess = git.odb.OdbSession.open(repo)
     defer git.odb.OdbSession.close(move sess)
@@ -1184,7 +1198,14 @@ pub fn cmd_remote(ctx: CliCtx, args: [str]) -> u8 needs { std.sys.Fs, std.sys.St
     if sub == "add" && args.len() == 3 {
         let name = args[1]
         let url = args[2]
-        let _ = cfg.set("remote.${name}.url", url)
+        if !git.core.is_valid_short_name(name) || git.core.has_crlf_or_nul(url) {
+            std.sys.Stdio.eprintln("bgit remote: invalid remote name or URL")
+            return 1u8
+        }
+        if !cfg.set("remote.${name}.url", url) {
+            std.sys.Stdio.eprintln("bgit remote: invalid remote config")
+            return 1u8
+        }
         let _ = cfg.set("remote.${name}.fetch", "+refs/heads/*:refs/remotes/${name}/*")
         let ok = try { repo.write_config(cfg)?; true } catch { _ => false }
         return if ok { 0u8 } else { 1u8 }
@@ -1203,7 +1224,11 @@ pub fn cmd_remote(ctx: CliCtx, args: [str]) -> u8 needs { std.sys.Fs, std.sys.St
         return if write_stdout_str("${url}\n") { 0u8 } else { 1u8 }
     }
     if sub == "set-url" && args.len() == 3 {
-        let _ = cfg.set("remote.${args[1]}.url", args[2])
+        if !git.core.is_valid_short_name(args[1]) || git.core.has_crlf_or_nul(args[2]) {
+            std.sys.Stdio.eprintln("bgit remote: invalid remote name or URL")
+            return 1u8
+        }
+        if !cfg.set("remote.${args[1]}.url", args[2]) { return 1u8 }
         let ok = try { repo.write_config(cfg)?; true } catch { _ => false }
         return if ok { 0u8 } else { 1u8 }
     }

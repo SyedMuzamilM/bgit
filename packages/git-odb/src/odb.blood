@@ -618,6 +618,9 @@ pub fn Repo.ingest_pack(r: Repo, pack: [u8]) -> Vec<git.core.Oid> needs { std.sy
     }
     let count = read_u32_be(pack, 8).to_u64()
     let data_end = pack.len() - 20
+    if count > (data_end - 12) / 2 {
+        fail std.Malformed { at: 8 }
+    }
     let expected_sha = std.crypto.sha1(pack[0..data_end])
     for i in 0..20 {
         if expected_sha[i] != pack[data_end + i] {
@@ -625,7 +628,7 @@ pub fn Repo.ingest_pack(r: Repo, pack: [u8]) -> Vec<git.core.Oid> needs { std.sy
         }
     }
 
-    let entries: Vec<git.core.PackEntry> = Vec.with_capacity(count)
+    let entries: Vec<git.core.PackEntry> = Vec.with_capacity(std.num.min<u64>(count, 65_536))
     let offset_to_idx: Map<u64, u64> = Map.new()
     let oid_to_idx: Map<git.core.Oid, u64> = Map.new()
     let pending_ofs: Vec<PendingOfs> = []

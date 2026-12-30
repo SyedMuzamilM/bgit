@@ -610,7 +610,7 @@ priv fn dispatch_native(ctx: CliCtx, cmd: str, rest: [str]) -> Option<u8> needs 
     if cmd == "help" || cmd == "--help" || cmd == "-h" {
         .Some(cmd_help())
     } else if cmd == "version" || cmd == "--version" || cmd == "-v" {
-        let ok = write_stdout_str("bgit version 0.2.0 (BloodGit pure-Blood engine, .git compatible, native network transports)\n")
+        let ok = write_stdout_str("bgit version 0.2.1 (BloodGit pure-Blood engine, .git compatible, security-hardened)\n")
         .Some(if ok { 0u8 } else { 1u8 })
     } else if cmd == "init" {
         .Some(cmd_init(ctx, rest))

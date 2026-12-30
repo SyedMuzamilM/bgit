@@ -9,6 +9,43 @@ pub struct TransportError {
     pub message: str,
 }
 
+priv const MAX_HTTP_RESP_BYTES: u64 = 268_435_456
+
+/// Validates SSH user, host, and remote repo path against CVE-2017-1000117 option injection
+/// and shell/control-char injection.
+pub fn validate_ssh_params(user: Option<str>, host: str, path: str) fails { TransportError } {
+    if host.is_empty() || host.starts_with("-") {
+        fail TransportError { message: "unsafe SSH host rejected: ${host}" }
+    }
+    for i in 0..host.len() {
+        let b = host.byte(i)
+        if b <= 32u8 || b == 127u8 || b == '/' || b == '\\' || b == '\'' || b == '"' || b == ';' || b == '|' || b == '&' || b == '$' || b == '`' {
+            fail TransportError { message: "invalid character in SSH host: ${host}" }
+        }
+    }
+    if user is .Some(u) {
+        if u.is_empty() || u.starts_with("-") {
+            fail TransportError { message: "unsafe SSH user rejected: ${u}" }
+        }
+        for i in 0..u.len() {
+            let b = u.byte(i)
+            if b <= 32u8 || b == 127u8 || b == '/' || b == '\\' || b == '\'' || b == '"' || b == ';' || b == '|' || b == '&' || b == '$' || b == '`' || b == '@' {
+                fail TransportError { message: "invalid character in SSH user: ${u}" }
+            }
+        }
+    }
+    if path.is_empty() || path.starts_with("-") || git.core.has_crlf_or_nul(path) {
+        fail TransportError { message: "unsafe SSH repository path rejected: ${path}" }
+    }
+}
+
+/// Validates HTTP/HTTPS host, path, URL, and headers against CRLF injection & curl flag injection.
+pub fn validate_http_str(label: str, s: str) fails { TransportError } {
+    if git.core.has_crlf_or_nul(s) {
+        fail TransportError { message: "invalid control character in HTTP ${label}" }
+    }
+}
+
 priv fn hex_val4(bs: [u8], off: u64) -> Option<u64> {
     if off + 4 > bs.len() {
         return .None
@@ -71,6 +108,9 @@ priv fn decode_chunked_body(raw: [u8]) -> Vec<u8> {
             } else {
                 break
             }
+            if chunk_sz > (MAX_HTTP_RESP_BYTES >> 4) {
+                return std.bytes.Bytes.into_vec(move out)
+            }
             chunk_sz = (chunk_sz << 4) | d
         }
         pos = line_end + 1
@@ -78,6 +118,9 @@ priv fn decode_chunked_body(raw: [u8]) -> Vec<u8> {
             break
         }
         let take = std.num.min<u64>(chunk_sz, n - pos)
+        if out.len() + take > MAX_HTTP_RESP_BYTES {
+            break
+        }
         out.push_bytes(raw[pos..(pos + take)])
         pos += take
         if pos < n && raw[pos] == '\r' { pos += 1 }
@@ -144,6 +187,10 @@ priv fn http_plain_request(
     auth_header: Option<str>,
     body: [u8],
 ) -> (u64, Vec<u8>) needs { std.sys.Dns, std.sys.Net } fails { TransportError } {
+    validate_http_str("host", host)?
+    validate_http_str("path", req_path)?
+    if content_type is .Some(ct) { validate_http_str("content-type", ct)? }
+    if auth_header is .Some(ah) { validate_http_str("authorization", ah)? }
     let ips = std.sys.Dns.resolve(host) catch {
         _ => fail TransportError { message: "DNS resolution failed for ${host}" }
     }
@@ -190,6 +237,9 @@ priv fn http_plain_request(
 
     let resp = std.bytes.Bytes.with_capacity(8192)
     while true {
+        if resp.len() >= MAX_HTTP_RESP_BYTES {
+            fail TransportError { message: "HTTP response exceeded 256 MiB safety limit" }
+        }
         let got = std.sys.Net.recv_upto(fd, mut resp, 65536u64) catch {
             _ => fail TransportError { message: "HTTP recv failed from ${host}:${port}" }
         }
@@ -227,9 +277,22 @@ priv fn https_request(
     auth_header: Option<str>,
     body: [u8],
 ) -> (u64, Vec<u8>) needs { std.sys.Process } fails { TransportError } {
+    if !full_url.starts_with("https://") {
+        fail TransportError { message: "unsafe non-HTTPS URL rejected" }
+    }
+    validate_http_str("url", full_url)?
+    if content_type is .Some(ct) { validate_http_str("content-type", ct)? }
+    if auth_header is .Some(ah) { validate_http_str("authorization", ah)? }
+
     let cmd = std.sys.command("/usr/bin/curl")
     std.sys.arg(mut cmd, "-sSL")
     std.sys.arg(mut cmd, "--http1.1")
+    std.sys.arg(mut cmd, "--proto")
+    std.sys.arg(mut cmd, "=https")
+    std.sys.arg(mut cmd, "--proto-redir")
+    std.sys.arg(mut cmd, "=https")
+    std.sys.arg(mut cmd, "--connect-timeout")
+    std.sys.arg(mut cmd, "30")
     std.sys.arg(mut cmd, "-A")
     std.sys.arg(mut cmd, "git/bloodgit-0.2")
     std.sys.arg(mut cmd, "-X")
@@ -248,6 +311,7 @@ priv fn https_request(
     }
     std.sys.arg(mut cmd, "-w")
     std.sys.arg(mut cmd, "\n__BGIT_HTTP_STATUS__:%{http_code}")
+    std.sys.arg(mut cmd, "--")
     std.sys.arg(mut cmd, full_url)
 
     let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped()) catch {
@@ -265,6 +329,10 @@ priv fn https_request(
 
     let out_buf = std.bytes.Bytes.with_capacity(8192)
     while true {
+        if out_buf.len() >= MAX_HTTP_RESP_BYTES {
+            std.sys.IoChild.abort(move child)
+            fail TransportError { message: "HTTPS response exceeded 256 MiB safety limit" }
+        }
         let got = child.read_stdout_some(mut out_buf) catch { _ => 0u64 }
         if got == 0 { break }
     }
@@ -351,11 +419,14 @@ priv fn spawn_ssh_service(
     path: str,
     service: str,
 ) -> std.sys.IoChild needs { std.sys.Process } fails { TransportError } {
+    validate_ssh_params(user, host, path)?
     let cmd = std.sys.command("/usr/bin/ssh")
     if port is .Some(p) {
         std.sys.arg(mut cmd, "-p")
         std.sys.arg(mut cmd, "${p}")
     }
+    // Terminate SSH option parsing before host target (prevents CVE-2017-1000117 option injection).
+    std.sys.arg(mut cmd, "--")
     let target = if user is .Some(u) { "${u}@${host}" } else { host.clone() }
     std.sys.arg(mut cmd, target)
     let qpath = shell_single_quote(path)

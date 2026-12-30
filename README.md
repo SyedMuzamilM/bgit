@@ -1,10 +1,10 @@
 # BloodGit (`bgit`) — Pure-Blood Git Engine & CLI
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-crimson.svg)](LICENSE)
-[![Release](https://img.shields.io/badge/Release-v0.2.0-red.svg)](https://github.com/SyedMuzamilM/bgit/releases/tag/v0.2.0)
+[![Release](https://img.shields.io/badge/Release-v0.2.1-red.svg)](https://github.com/SyedMuzamilM/bgit/releases/tag/v0.2.1)
 [![Built with Blood](https://img.shields.io/badge/Built%20with-Blood%200.0.19-darkred.svg)](ARCHITECTURE.md)
 
-**Release:** [`v0.2.0`](https://github.com/SyedMuzamilM/bgit/releases/tag/v0.2.0) (`bgit version 0.2.0`) · **License:** [MIT](LICENSE)
+**Release:** [`v0.2.1`](https://github.com/SyedMuzamilM/bgit/releases/tag/v0.2.1) (`bgit version 0.2.1`) · **License:** [MIT](LICENSE)
 **Toolchain:** Pure Blood `std` only (`blood 0.0.19`) — zero `unsafe`, zero C files, zero external dependencies.
 
 > [!WARNING]
@@ -26,6 +26,13 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for package contracts and engineering law
 ---
 
 ## Release Notes
+
+### `v0.2.1` — Security Hardening Release
+- **Path Traversal & `.git` Overwrite Defense (CVE-2014-9390)**: Added strict `git.core.is_safe_repo_path` / `is_safe_path_component` blocking `..`, `/abs`, `\`, Windows drive prefixes, `.git`, `.GIT`, `.git.`, `git~1`, and HFS+ zero-width/BOM `.git` variants across tree parsing, `.git/index`, `checkout`, `clone`, `merge`, `stash`, and pathspecs.
+- **Symlink Directory Escape Defense (CVE-2024-32002)**: `verify_safe_worktree_target` walks every parent directory via `lstat` before writing/deleting and opens leaf files with `O_CREAT | O_EXCL` (`CreateNew`), preventing malicious trees from writing outside the repo through symlinked directories.
+- **SSH & HTTPS Transport Hardening (CVE-2017-1000117)**: Validates SSH `user`, `host`, and `path` (rejecting leading `-` and shell/control chars), passes `--` before host/URL in both `/usr/bin/ssh` and `/usr/bin/curl`, restricts `curl` redirects to `=https` with `--connect-timeout 30`, rejects HTTP CRLF header injection, caps response size at 256 MiB, and guards chunked-transfer integer overflow.
+- **Integrity & DoS Hardening**: Enforced trailing SHA-1 checksum verification in `parse_index`, blocked pre-allocation OOM bombs (`count = 0xFFFFFFFF`) in `parse_index`, `parse_packfile`, `Repo.ingest_pack`, and `apply_git_delta`.
+- **Refname & Config Injection Hardening**: Full `git-check-ref-format` validation in `Repo.update_ref` / `set_head_symref` / `fetch` (blocking arbitrary `.git/config` overwrites and `FETCH_HEAD` injection), plus INI newline rejection and proper quote/backslash escaping in `GitConfig`.
 
 ### `v0.2.0` — Native Network Commands (`ls-remote`, `clone`, `fetch`, `pull`, `push`)
 - **Native Git Wire Client (`packages/git-wire`)**: Added pure-Blood client-side ref advertisement parser (Smart HTTP & raw SSH streams), `git-upload-pack` request/response codec with `side-band-64k` demultiplexing and `--depth` shallow negotiation, `git-receive-pack` request/report-status parser, and multi-scheme remote URL parser.

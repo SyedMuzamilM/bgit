@@ -112,11 +112,13 @@ pub fn open_repo_ctx(ctx: CliCtx) -> Option<git.odb.Repo> needs { std.sys.Fs, st
 /// Resolves user signature from env vars -> repo `.git/config` -> `~/.gitconfig` -> fallback.
 pub fn resolve_signature(repo: git.odb.Repo, ctx: CliCtx) -> git.core.Signature needs { std.sys.Fs } {
     let cfg = repo.load_effective_config(ctx.home_dir)
-    let name = ctx.author_name_env ?? (cfg.get("user.name") ?? "BloodGit User")
-    let email = ctx.author_email_env ?? (cfg.get("user.email") ?? "user@bloodgit.local")
+    let raw_name = ctx.author_name_env ?? (cfg.get("user.name") ?? "BloodGit User")
+    let raw_email = ctx.author_email_env ?? (cfg.get("user.email") ?? "user@bloodgit.local")
+    let name = raw_name.replace("\r", "").replace("\n", "")
+    let email = raw_email.replace("\r", "").replace("\n", "")
     git.core.Signature {
-        name: name.clone(),
-        email: email.clone(),
+        name,
+        email,
         timestamp: ctx.now_sec,
         tz: "+0000",
     }
@@ -137,7 +139,11 @@ pub fn to_repo_rel_path(work_dir: str, repo_dir: str, raw: str) -> Option<str> n
     }
     let prefix = if wd_abs.ends_with("/") { wd_abs.clone() } else { "${wd_abs}/" }
     if candidate.starts_with(prefix) {
-        return .Some(candidate[prefix.len()..candidate.len()].clone())
+        let rel = candidate[prefix.len()..candidate.len()].clone()
+        if git.core.is_safe_repo_path(rel) {
+            return .Some(rel)
+        }
+        return .None
     }
     // Fallback for relative paths when resolve didn't expand (e.g. MemFs).
     let cleaned = raw.trim().clone()
@@ -147,7 +153,7 @@ pub fn to_repo_rel_path(work_dir: str, repo_dir: str, raw: str) -> Option<str> n
     if cleaned == "." || cleaned.is_empty() {
         return .Some("")
     }
-    if !cleaned.starts_with("/") && !cleaned.starts_with("..") {
+    if git.core.is_safe_repo_path(cleaned) {
         return .Some(cleaned.clone())
     }
     .None

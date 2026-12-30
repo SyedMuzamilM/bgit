@@ -90,7 +90,8 @@ pub fn apply_git_delta(base: [u8], delta: [u8]) -> Vec<u8> fails { std.Malformed
     if dst_size > MAX_PACK_OBJ_SIZE {
         fail std.Malformed { at: pos }
     }
-    let out = std.bytes.Bytes.with_capacity(dst_size)
+    // Cap upfront allocation hint so a tiny malicious delta claiming 256 MiB cannot OOM.
+    let out = std.bytes.Bytes.with_capacity(std.num.min<u64>(dst_size, 1_048_576))
     let dlen = delta.len()
     while pos < dlen {
         let cmd = delta[pos]
@@ -209,6 +210,9 @@ pub fn parse_packfile(pack: [u8]) -> Vec<PackEntry> fails { std.Malformed } {
     }
     let count = read_u32_be(pack, 8).to_u64()
     let data_end = pack.len() - 20
+    if count > (data_end - 12) / 2 {
+        fail std.Malformed { at: 8 }
+    }
     let expected_sha = std.crypto.sha1(pack[0..data_end])
     for i in 0..20 {
         if expected_sha[i] != pack[data_end + i] {
@@ -216,7 +220,7 @@ pub fn parse_packfile(pack: [u8]) -> Vec<PackEntry> fails { std.Malformed } {
         }
     }
 
-    let entries: Vec<PackEntry> = Vec.with_capacity(count)
+    let entries: Vec<PackEntry> = Vec.with_capacity(std.num.min<u64>(count, 65_536))
     let offset_to_idx: std.Map<u64, u64> = Map.new()
     let oid_to_idx: std.Map<Oid, u64> = Map.new()
     let pending_ofs: Vec<PendingOfs> = []

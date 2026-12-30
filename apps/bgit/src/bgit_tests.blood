@@ -278,3 +278,51 @@ test "bgit full daily workflow: status add commit diff branch switch merge tag s
         assert(run_cli(["-C", "/proj", "cat-file", "-t", "HEAD"]) == 0u8)
     }
 }
+
+test "security: SSH option injection (CVE-2017-1000117), HTTP CRLF, config and pathspec traversal blocked" {
+    // 1. CVE-2017-1000117: host starting with '-' must be rejected
+    let ssh_host_blocked = try {
+        validate_ssh_params(.None, "-oProxyCommand=id", "owner/repo.git")?
+        false
+    } catch {
+        TransportError { .. } => true,
+    }
+    assert(ssh_host_blocked)
+
+    // 2. Remote option injection via path starting with '-'
+    let ssh_path_blocked = try {
+        validate_ssh_params(.Some("git"), "github.com", "-u/bin/sh")?
+        false
+    } catch {
+        TransportError { .. } => true,
+    }
+    assert(ssh_path_blocked)
+
+    // 3. Valid GitHub SSH passes
+    let ssh_ok = try {
+        validate_ssh_params(.Some("git"), "github.com", "SyedMuzamilM/bgit.git")?
+        true
+    } catch {
+        TransportError { .. } => false,
+    }
+    assert(ssh_ok)
+
+    // 4. HTTP CRLF header injection rejected
+    let crlf_blocked = try {
+        validate_http_str("url", "https://example.com/repo\r\nX-Evil: 1")?
+        false
+    } catch {
+        TransportError { .. } => true,
+    }
+    assert(crlf_blocked)
+
+    // 5. CLI rejects config newline injection, bad remote/tag names, and `.git/config` staging
+    provide { std.sys.MemFs(), std.sys.Stdio.Capture } {
+        assert(run_cli(["init", "/sec"]) == 0u8)
+        assert(run_cli(["-C", "/sec", "remote", "add", "origin", "https://example.com\n[core]\n\tsshCommand=id"]) == 1u8)
+        assert(run_cli(["-C", "/sec", "remote", "add", "../evil", "https://example.com/r.git"]) == 1u8)
+        assert(run_cli(["-C", "/sec", "tag", "bad..tag"]) == 1u8)
+        assert(run_cli(["-C", "/sec", "add", ".git/config"]) == 1u8)
+        assert(run_cli(["-C", "/sec", "add", "sub/../../outside.txt"]) == 1u8)
+    }
+}

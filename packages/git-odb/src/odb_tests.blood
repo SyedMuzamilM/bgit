@@ -654,3 +654,49 @@ test "search_code and blame_file" {
         assert(blame[2].oid_short == c3.short_hex() && blame[2].timestamp == 3000)
     }
 }
+
+test "security: symlink directory escape and .git overwrite blocked during checkout and materialize" {
+    provide { std.sys.MemFs() } {
+        std.sys.Fs.make_dir_all("/outside")?
+        let repo = Repo.init("/victim")?
+        let payload = std.bytes.of_str("pwned")
+        let blob_oid = repo.write_object(.Blob, payload.view_of())?
+
+        // Create symlink `/victim/escape -> /outside`
+        std.sys.Fs.symlink("/outside", "/victim/escape")?
+
+        let sess = OdbSession.open(repo)
+        defer OdbSession.close(move sess)
+
+        // Attempt to materialize through symlink parent -> MUST fail Denied!
+        let sym_blocked = try {
+            let _ = sess.materialize_file("/victim", "escape/pwned.txt", 33188u32, blob_oid)?
+            false
+        } catch {
+            std.sys.IoError { kind, .. } if kind == .Denied => true,
+            _ => false,
+        }
+        assert(sym_blocked)
+        assert(!std.sys.Fs.exists("/outside/pwned.txt")?)
+
+        // Attempt to materialize `.GIT/hooks/pre-commit` -> MUST fail Denied!
+        let dotgit_blocked = try {
+            let _ = sess.materialize_file("/victim", ".GIT/hooks/pre-commit", 33261u32, blob_oid)?
+            false
+        } catch {
+            std.sys.IoError { kind, .. } if kind == .Denied => true,
+            _ => false,
+        }
+        assert(dotgit_blocked)
+
+        // Attempt to overwrite `.git/config` via `update_ref("config", ...)` -> MUST fail Invalid!
+        let ref_blocked = try {
+            repo.update_ref("config", blob_oid)?
+            false
+        } catch {
+            std.sys.IoError { kind, .. } if kind == .Invalid => true,
+            _ => false,
+        }
+        assert(ref_blocked)
+    }
+}

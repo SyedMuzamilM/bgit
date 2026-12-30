@@ -31,12 +31,17 @@ priv fn derive_clone_dir(url_str: str) -> str {
         }
     }
     let leaf = if has_sep { s[(last_sep + 1)..s.len()] } else { s }
-    if leaf.ends_with(".git") && leaf.len() > 4 {
+    let derived = if leaf.ends_with(".git") && leaf.len() > 4 {
         leaf[0..(leaf.len() - 4)].clone()
     } else if leaf.is_empty() {
         "repo"
     } else {
         leaf.clone()
+    }
+    if git.core.is_safe_path_component(derived) {
+        derived
+    } else {
+        "repo"
     }
 }
 
@@ -177,6 +182,8 @@ priv fn do_fetch_into(
     for i in 0..ex.adv.refs.len() {
         let r = ex.adv.refs[i]
         if r.name.ends_with("^{}") { continue }
+        // Ignore any malformed/traversal refname advertised by an untrusted remote.
+        if !git.core.is_valid_git_refname(r.name) { continue }
         if filter_ref is .Some(f) {
             if r.name != f && r.name != "refs/heads/${f}" && r.name != "refs/tags/${f}" {
                 continue
@@ -185,6 +192,7 @@ priv fn do_fetch_into(
         if r.name.starts_with("refs/heads/") {
             let br = r.name[11..r.name.len()]
             let local_ref = "refs/remotes/${remote_name}/${br}"
+            if !git.core.is_valid_git_refname(local_ref) { continue }
             remote_heads.insert(local_ref.clone())
             let prev = repo.resolve_ref(local_ref)
             if prev != .Some(r.oid) {
@@ -199,7 +207,8 @@ priv fn do_fetch_into(
                     std.sys.Stdio.eprintln(" * [new branch]      ${br} -> ${remote_name}/${br}")
                 }
             }
-            fetch_head.push_str("${r.oid.to_hex()}\t\tbranch '${br}' of ${url_str}\n")
+            let safe_url = url_str.replace("\r", "").replace("\n", "")
+            fetch_head.push_str("${r.oid.to_hex()}\t\tbranch '${br}' of ${safe_url}\n")
         } else if r.name.starts_with("refs/tags/") && (fetch_tags || filter_ref.is_none()) {
             let tag = r.name[10..r.name.len()]
             if repo.has_object(r.oid) {
@@ -324,6 +333,10 @@ pub fn cmd_clone(
         return 1u8
     }
     let url_str = positional[0]
+    if git.core.has_crlf_or_nul(url_str) {
+        std.sys.Stdio.eprintln("fatal: invalid control character in clone URL")
+        return 1u8
+    }
     let dest_raw = if positional.len() >= 2 {
         positional[1].clone()
     } else {
@@ -414,7 +427,22 @@ pub fn cmd_clone(
     let sess = git.odb.OdbSession.open(repo)
     defer git.odb.OdbSession.close(move sess)
     if sess.peel_to_tree(br_oid) is .Some(tree_oid) {
-        let _ = (try sess.checkout_tree(tree_oid, true)).ok()
+        let checked_out = try {
+            let _ = sess.checkout_tree(tree_oid, true)?
+            true
+        } catch {
+            std.sys.IoError { path, .. } => {
+                std.sys.Stdio.eprintln("fatal: refused unsafe checkout path: ${path}")
+                false
+            },
+            std.Malformed { .. } => {
+                std.sys.Stdio.eprintln("fatal: malicious or corrupt tree object in cloned repository")
+                false
+            },
+        }
+        if !checked_out {
+            return 1u8
+        }
     }
     let sig = resolve_signature(repo, ctx)
     repo.append_reflog("HEAD", git.core.Oid.zero(), br_oid, sig, "clone: from ${url_str}")

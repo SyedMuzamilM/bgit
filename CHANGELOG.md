@@ -3,6 +3,16 @@
 All notable changes to BloodGit (`bgit`) are documented in this file.
 This project adheres to [Semantic Versioning](https://semver.org/) (`0.x.y` pre-1.0).
 
+## [0.2.1] - 2026-12-30
+
+### Security
+- **Path Traversal & `.git` Overwrite Protection (CVE-2014-9390)**: Rejects `..`, absolute paths, backslashes, Windows drive prefixes, `.git`/`.GIT`/`.git.`/`git~1`, and HFS+ zero-width/BOM `.git` variants in `parse_index`, `flatten_tree_modes`, `checkout_tree`, `materialize_file`, `cmd_merge`, `stash_apply`, `derive_clone_dir`, and `to_repo_rel_path`.
+- **Symlink Directory Escape Protection (CVE-2024-32002)**: Verifies every ancestor directory via `lstat` before writing/deleting working-tree files and creates leaf files with `O_CREAT | O_EXCL` (`CreateNew`).
+- **SSH Option Injection Fix (CVE-2017-1000117)**: Rejects leading `-` and shell/control characters in SSH user/host/path and passes `--` before the SSH target.
+- **HTTP/HTTPS Hardening**: Blocks CRLF/NUL header injection, enforces `--proto =https --proto-redir =https --connect-timeout 30 --` on `curl`, caps HTTP/HTTPS response buffering at 256 MiB, and guards chunked-transfer size parsing against overflow.
+- **Index Integrity & OOM DoS Guards**: Verifies trailing 20-byte SHA-1 in `parse_index` and caps pre-allocation hints/counts in `parse_index`, `parse_packfile`, `Repo.ingest_pack`, and `apply_git_delta`.
+- **Refname & Config Injection Fixes**: Enforces `git-check-ref-format` on `update_ref`/`set_head_symref`/`fetch`, sanitizes reflog/signature newlines, rejects INI newlines in `GitConfig.set`, and escapes quotes/backslashes in `GitConfig.to_text`.
+
 ## [0.2.0] - 2026-12-30
 
 ### Added

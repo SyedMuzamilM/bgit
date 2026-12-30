@@ -1,0 +1,169 @@
+/// Pure-Blood security validation helpers shared across `git.core`, `git.odb`, and `bgit`.
+/// Defends against path traversal, `.git` overwrite (including case-insensitive APFS/NTFS
+/// variants), refname traversal, config/header injection, and SSH/HTTP argument injection.
+namespace git.core
+
+/// Returns true if `s` contains CR (`\r`), LF (`\n`), or NUL (`\0`).
+pub fn has_crlf_or_nul(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 0u8 || b == '\r' || b == '\n' {
+            return true
+        }
+    }
+    false
+}
+
+/// Checks if `seg` is a `.git` metadata directory name or a known case-insensitive /
+/// macOS APFS / Windows NTFS alias (e.g. `.git`, `.GIT`, `.git.`, `.git `, `git~1`).
+priv fn is_dot_git_segment(seg: str) -> bool {
+    // Strip trailing dots and spaces (NTFS / HFS+ canonicalization) and lowercase ASCII.
+    let end = seg.len()
+    while end > 0 && (seg.byte(end - 1) == '.' || seg.byte(end - 1) == ' ') {
+        end -= 1
+    }
+    if end == 0 {
+        return false
+    }
+    let clean = std.bytes.Bytes.with_capacity(end)
+    for i in 0..end {
+        let b = seg.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            clean.push_byte(b + 32u8)
+        } else {
+            clean.push_byte(b)
+        }
+    }
+    let lower = clean.to_str() catch { std.Malformed { .. } => return true }
+    if lower == ".git" || lower == "git~1" {
+        return true
+    }
+    // Reject HFS+ ignorable zero-width / BOM UTF-8 sequences inside a `.git`-like name
+    // (CVE-2014-9390: e.g. `.g\xe2\x80\x8cit` or `.g\xef\xbb\xbfit`).
+    let stripped = std.bytes.Bytes.with_capacity(lower.len())
+    let pos: u64 = 0
+    while pos < lower.len() {
+        let b = lower.byte(pos)
+        if b == 0xe2u8 && pos + 2 < lower.len() && lower.byte(pos + 1) == 0x80u8 {
+            let b2 = lower.byte(pos + 2)
+            // U+200C..U+200F, U+202A..U+202E
+            if (b2 >= 0x8cu8 && b2 <= 0x8fu8) || (b2 >= 0xaau8 && b2 <= 0xaeu8) {
+                pos += 3
+                continue
+            }
+        }
+        if b == 0xefu8 && pos + 2 < lower.len() && lower.byte(pos + 1) == 0xbbu8 && lower.byte(pos + 2) == 0xbfu8 {
+            // U+FEFF BOM
+            pos += 3
+            continue
+        }
+        if b == 0xe2u8 && pos + 2 < lower.len() && lower.byte(pos + 1) == 0x81u8 {
+            let b2 = lower.byte(pos + 2)
+            // U+206A..U+206F
+            if b2 >= 0xaau8 && b2 <= 0xafu8 {
+                pos += 3
+                continue
+            }
+        }
+        stripped.push_byte(b)
+        pos += 1
+    }
+    let s2 = stripped.to_str() catch { std.Malformed { .. } => return true }
+    s2 == ".git"
+}
+
+/// Validates a single tree entry / path component name.
+/// Rejects empty, `.`, `..`, `.git` (any case/HFS+/NTFS variant), `/`, `\`, and NUL.
+pub fn is_safe_path_component(seg: str) -> bool {
+    if seg.is_empty() || seg == "." || seg == ".." {
+        return false
+    }
+    for i in 0..seg.len() {
+        let b = seg.byte(i)
+        if b == 0u8 || b == '/' || b == '\\' {
+            return false
+        }
+    }
+    if is_dot_git_segment(seg) {
+        return false
+    }
+    true
+}
+
+/// Validates a repository-relative path (e.g. `"src/main.blood"`).
+/// Rejects absolute paths, `..`, `.`, `\`, NUL, Windows drive prefixes, empty segments, and `.git`.
+pub fn is_safe_repo_path(rel_path: str) -> bool {
+    if rel_path.is_empty() {
+        return false
+    }
+    if rel_path.byte(0) == '/' || rel_path.byte(0) == '\\' || rel_path.byte(rel_path.len() - 1) == '/' {
+        return false
+    }
+    // Reject Windows drive prefix like `C:...`
+    if rel_path.len() >= 2 && rel_path.byte(1) == ':' {
+        let c0 = rel_path.byte(0)
+        if (c0 >= 'A' && c0 <= 'Z') || (c0 >= 'a' && c0 <= 'z') {
+            return false
+        }
+    }
+    for i in 0..rel_path.len() {
+        let b = rel_path.byte(i)
+        if b == 0u8 || b == '\\' {
+            return false
+        }
+    }
+    let start: u64 = 0
+    for i in 0..=rel_path.len() {
+        if i == rel_path.len() || rel_path.byte(i) == '/' {
+            let seg = rel_path[start..i]
+            if !is_safe_path_component(seg) {
+                return false
+            }
+            start = i + 1
+        }
+    }
+    true
+}
+
+/// Validates a full Git reference name per `git-check-ref-format`.
+/// Allows `"HEAD"`, `"FETCH_HEAD"`, `"MERGE_HEAD"`, `"ORIG_HEAD"`, or `"refs/<valid-segments>"`.
+pub fn is_valid_git_refname(refname: str) -> bool {
+    if refname.is_empty() {
+        return false
+    }
+    if refname == "HEAD" || refname == "FETCH_HEAD" || refname == "MERGE_HEAD" || refname == "ORIG_HEAD" {
+        return true
+    }
+    if !refname.starts_with("refs/") || refname.len() <= 5 {
+        return false
+    }
+    if refname.ends_with("/") || refname.ends_with(".") || refname.contains("..") || refname.contains("//") || refname.contains("@{") {
+        return false
+    }
+    for i in 0..refname.len() {
+        let b = refname.byte(i)
+        if b <= 32u8 || b == 127u8 || b == '~' || b == '^' || b == ':' || b == '?' || b == '*' || b == '[' || b == '\\' {
+            return false
+        }
+    }
+    // Validate each `/`-delimited segment (no leading `.`, no trailing `.` or `.lock`).
+    let start: u64 = 0
+    for i in 0..=refname.len() {
+        if i == refname.len() || refname.byte(i) == '/' {
+            let seg = refname[start..i]
+            if seg.is_empty() || seg == "@" || seg.starts_with(".") || seg.ends_with(".") || seg.ends_with(".lock") {
+                return false
+            }
+            start = i + 1
+        }
+    }
+    true
+}
+
+/// Validates a short ref/branch/tag/remote name (no leading/trailing `/`, no traversal/control chars).
+pub fn is_valid_short_name(name: str) -> bool {
+    if name.is_empty() || name.starts_with("/") || name.ends_with("/") {
+        return false
+    }
+    is_valid_git_refname("refs/heads/${name}")
+}

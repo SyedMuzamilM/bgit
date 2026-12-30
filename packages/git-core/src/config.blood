@@ -224,8 +224,30 @@ pub fn GitConfig.merge(mut base: GitConfig, overlay: GitConfig) {
 }
 
 /// Sets or updates `full_key` to `value` in `cfg`.
+/// Rejects control characters / newlines in keys, subsections, and values to prevent INI injection.
 pub fn GitConfig.set(mut cfg: GitConfig, full_key: str, value: str) -> bool {
+    if has_crlf_or_nul(full_key) || has_crlf_or_nul(value) {
+        return false
+    }
     let .Some((sec, sub, key)) = split_config_key(full_key) else { return false }
+    // Section and key must be valid Git config identifier characters (ASCII alphanumeric, '-', '.').
+    for i in 0..sec.len() {
+        let b = sec.byte(i)
+        if !((b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-') {
+            return false
+        }
+    }
+    for i in 0..key.len() {
+        let b = key.byte(i)
+        if !((b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-') {
+            return false
+        }
+    }
+    if sub is .Some(s) {
+        if has_crlf_or_nul(s) {
+            return false
+        }
+    }
     for i in 0..cfg.entries.len() {
         let e = cfg.entries[i]
         if e.section == sec && e.subsection == sub && e.key == key {
@@ -298,7 +320,49 @@ pub fn GitConfig.subsections(cfg: GitConfig, section: str) -> Vec<str> {
     out
 }
 
-/// Serializes `GitConfig` back to standard Git INI format.
+priv fn push_escaped_subsection(s: str, mut out: std.bytes.Bytes) {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '\r' || b == '\n' || b == 0u8 {
+            continue
+        }
+        if b == '\\' || b == '"' {
+            out.push_byte('\\')
+        }
+        out.push_byte(b)
+    }
+}
+
+priv fn push_escaped_config_value(v: str, mut out: std.bytes.Bytes) {
+    let needs_quote = v.len() > 0 && (v.byte(0) == ' ' || v.byte(0) == '\t' || v.byte(v.len() - 1) == ' ' || v.byte(v.len() - 1) == '\t')
+    if !needs_quote {
+        for i in 0..v.len() {
+            let b = v.byte(i)
+            if b == '#' || b == ';' || b == '"' || b == '\\' {
+                needs_quote = true
+                break
+            }
+        }
+    }
+    if needs_quote {
+        out.push_byte('"')
+    }
+    for i in 0..v.len() {
+        let b = v.byte(i)
+        if b == '\r' || b == '\n' || b == 0u8 {
+            continue
+        }
+        if b == '\\' || b == '"' {
+            out.push_byte('\\')
+        }
+        out.push_byte(b)
+    }
+    if needs_quote {
+        out.push_byte('"')
+    }
+}
+
+/// Serializes `GitConfig` back to standard Git INI format with safe escaping.
 pub fn GitConfig.to_text(cfg: GitConfig) -> str {
     let out = std.bytes.Bytes.new()
     // Group entries by (section, subsection) preserving order of first appearance.
@@ -317,7 +381,7 @@ pub fn GitConfig.to_text(cfg: GitConfig) -> str {
         out.push_str(sec)
         if sub is .Some(s) {
             out.push_str(" \"")
-            out.push_str(s)
+            push_escaped_subsection(s, mut out)
             out.push_byte('"')
         }
         out.push_str("]\n")
@@ -327,7 +391,7 @@ pub fn GitConfig.to_text(cfg: GitConfig) -> str {
                 out.push_byte('\t')
                 out.push_str(e.key)
                 out.push_str(" = ")
-                out.push_str(e.value)
+                push_escaped_config_value(e.value, mut out)
                 out.push_byte('\n')
             }
         }

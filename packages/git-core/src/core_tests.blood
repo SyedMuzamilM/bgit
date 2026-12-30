@@ -500,3 +500,124 @@ test "peek_loose_header, oid prefix match, unified hunks, and 3-way line merge" 
     assert(has_conf2)
     assert(conf_text.contains("<<<<<<< main\nb_ours\n=======\nb_theirs\n>>>>>>> feat\n"))
 }
+
+test "security: path traversal and .git variants rejected" {
+    assert(is_safe_repo_path("src/main.blood"))
+    assert(is_safe_repo_path(".gitignore"))
+    assert(is_safe_repo_path(".github/workflows/ci.yml"))
+    assert(!is_safe_repo_path(""))
+    assert(!is_safe_repo_path("/etc/passwd"))
+    assert(!is_safe_repo_path("../escape"))
+    assert(!is_safe_repo_path("a/../../escape"))
+    assert(!is_safe_repo_path("a/./b"))
+    assert(!is_safe_repo_path("a\\b"))
+    assert(!is_safe_repo_path("C:evil.txt"))
+    assert(!is_safe_repo_path(".git"))
+    assert(!is_safe_repo_path(".GIT/config"))
+    assert(!is_safe_repo_path(".git./hooks/pre-commit"))
+    assert(!is_safe_repo_path(".git /config"))
+    assert(!is_safe_repo_path("sub/git~1/config"))
+    // CVE-2014-9390 HFS+ zero-width / BOM ignorable chars inside `.git`
+    let hfs_zw = std.bytes.Bytes.new()
+    hfs_zw.push_str(".g")
+    hfs_zw.push_bytes([0xe2u8, 0x80u8, 0x8cu8])
+    hfs_zw.push_str("it/config")
+    assert(!is_safe_repo_path(hfs_zw.to_str()?))
+    let hfs_bom = std.bytes.Bytes.new()
+    hfs_bom.push_str(".g")
+    hfs_bom.push_bytes([0xefu8, 0xbbu8, 0xbfu8])
+    hfs_bom.push_str("it/hooks/post-checkout")
+    assert(!is_safe_repo_path(hfs_bom.to_str()?))
+}
+
+test "security: refname validation blocks config overwrite, traversal, lockfiles, and control chars" {
+    assert(is_valid_git_refname("HEAD"))
+    assert(is_valid_git_refname("refs/heads/main"))
+    assert(is_valid_git_refname("refs/heads/feature/auth-v2"))
+    assert(is_valid_git_refname("refs/tags/v0.2.1"))
+    assert(!is_valid_git_refname("config"))
+    assert(!is_valid_git_refname("index"))
+    assert(!is_valid_git_refname("refs/heads/../../config"))
+    assert(!is_valid_git_refname("refs/heads/a..b"))
+    assert(!is_valid_git_refname("refs/heads/a//b"))
+    assert(!is_valid_git_refname("refs/heads/foo.lock"))
+    assert(!is_valid_git_refname("refs/heads/.hidden"))
+    assert(!is_valid_git_refname("refs/heads/bad\nref"))
+    assert(!is_valid_git_refname("refs/heads/bad\\ref"))
+    assert(!is_valid_git_refname("refs/heads/bad@{0}"))
+}
+
+test "security: binary index rejects tampered SHA-1, OOM count bomb, and unsafe paths" {
+    let o1 = Oid.from_hex("1111111111111111111111111111111111111111")?
+    let idx = GitIndex.empty()
+    idx.upsert(IndexEntry {
+        ctime_s: 0u32, ctime_ns: 0u32, mtime_s: 0u32, mtime_ns: 0u32,
+        dev: 0u32, ino: 0u32, mode: 33188u32, uid: 0u32, gid: 0u32, file_size: 1u32,
+        oid: o1, stage: 0u8, path: "ok.txt",
+    })
+    let raw = encode_index(idx)
+    // Tamper 1 byte in checksum -> must fail Malformed!
+    let tampered = raw.clone()
+    let last = tampered.len() - 1
+    tampered[last] = tampered[last] ^ 0xffu8
+    let sha_rejected = try {
+        let _ = parse_index(tampered.view_of())?
+        false
+    } catch {
+        std.Malformed { .. } => true,
+    }
+    assert(sha_rejected)
+
+    // OOM bomb: 32-byte index claiming 0xFFFFFFFF entries with valid SHA-1 trailer -> must fail fast!
+    let bomb = std.bytes.Bytes.new()
+    bomb.push_str("DIRC")
+    bomb.push_u32_be(2u32)
+    bomb.push_u32_be(0xffff_ffffu32)
+    bomb.push_bytes(std.crypto.sha1(bomb.view_of()))
+    let bomb_rejected = try {
+        let _ = parse_index(bomb.view_of())?
+        false
+    } catch {
+        std.Malformed { .. } => true,
+    }
+    assert(bomb_rejected)
+
+    // Malicious `.git/config` path inside index -> must fail!
+    let evil = GitIndex.empty()
+    evil.entries.push(IndexEntry {
+        ctime_s: 0u32, ctime_ns: 0u32, mtime_s: 0u32, mtime_ns: 0u32,
+        dev: 0u32, ino: 0u32, mode: 33188u32, uid: 0u32, gid: 0u32, file_size: 1u32,
+        oid: o1, stage: 0u8, path: ".git/config",
+    })
+    let evil_raw = encode_index(evil)
+    let evil_rejected = try {
+        let _ = parse_index(evil_raw.view_of())?
+        false
+    } catch {
+        std.Malformed { .. } => true,
+    }
+    assert(evil_rejected)
+}
+
+test "security: packfile rejects OOM count bomb and config blocks INI injection" {
+    let pbomb = std.bytes.Bytes.new()
+    pbomb.push_str("PACK")
+    pbomb.push_u32_be(2u32)
+    pbomb.push_u32_be(0xffff_ffffu32)
+    pbomb.push_bytes(std.crypto.sha1(pbomb.view_of()))
+    let pack_rejected = try {
+        let _ = parse_packfile(pbomb.view_of())?
+        false
+    } catch {
+        std.Malformed { .. } => true,
+    }
+    assert(pack_rejected)
+
+    let cfg = GitConfig.empty()
+    assert(!cfg.set("remote.origin.url", "https://example.com\n[core]\n\tsshCommand = id"))
+    assert(!cfg.set("remote.evil\n[core].url", "https://example.com"))
+    assert(cfg.set("remote.origin.url", "https://example.com/repo.git"))
+    assert(cfg.set("user.name", "Alice \"Admin\" #1"))
+    let reparsed = parse_config(cfg.to_text())
+    assert(reparsed.get("user.name") == .Some("Alice \"Admin\" #1"))
+}
