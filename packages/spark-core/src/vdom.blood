@@ -1,0 +1,418 @@
+namespace spark.core
+
+@derive(Eq, Show)
+pub struct Attr {
+    pub name: str,
+    pub value: str,
+}
+
+@derive(Eq, Show)
+pub struct EventBinding {
+    pub event: str,
+    pub handler_id: u32,
+}
+
+pub enum VNode {
+    Element {
+        tag: str,
+        key: Option<str>,
+        attrs: Vec<Attr>,
+        events: Vec<EventBinding>,
+        children: Vec<VNode>,
+    },
+    Text(str),
+    Fragment(Vec<VNode>),
+}
+
+pub fn attr(name: str, value: str) -> Attr {
+    Attr { name: name.clone(), value: value.clone() }
+}
+
+pub fn on_event(event: str, handler_id: u32) -> EventBinding {
+    EventBinding { event: event.clone(), handler_id: handler_id }
+}
+
+pub fn on_click(handler_id: u32) -> EventBinding {
+    EventBinding { event: "click", handler_id: handler_id }
+}
+
+pub fn on_input(handler_id: u32) -> EventBinding {
+    EventBinding { event: "input", handler_id: handler_id }
+}
+
+pub fn on_submit(handler_id: u32) -> EventBinding {
+    EventBinding { event: "submit", handler_id: handler_id }
+}
+
+pub fn text(s: str) -> VNode {
+    .Text(s.clone())
+}
+
+pub fn empty_node() -> VNode {
+    let items: Vec<VNode> = []
+    .Fragment(items)
+}
+
+pub fn fragment(move children: Vec<VNode>) -> VNode {
+    .Fragment(move children)
+}
+
+pub fn el(
+    tag: str,
+    move attrs: Vec<Attr>,
+    move events: Vec<EventBinding>,
+    move children: Vec<VNode>,
+) -> VNode {
+    .Element {
+        tag: tag.clone(),
+        key: .None,
+        attrs: move attrs,
+        events: move events,
+        children: move children,
+    }
+}
+
+pub fn keyed(
+    tag: str,
+    key: str,
+    move attrs: Vec<Attr>,
+    move events: Vec<EventBinding>,
+    move children: Vec<VNode>,
+) -> VNode {
+    .Element {
+        tag: tag.clone(),
+        key: .Some(key.clone()),
+        attrs: move attrs,
+        events: move events,
+        children: move children,
+    }
+}
+
+pub fn div(cls: str, move children: Vec<VNode>) -> VNode {
+    let attrs: Vec<Attr> = if cls.is_empty() { [] } else { [attr("class", cls)] }
+    el("div", move attrs, [], move children)
+}
+
+pub fn div_keyed(key: str, cls: str, move children: Vec<VNode>) -> VNode {
+    let attrs: Vec<Attr> = if cls.is_empty() { [] } else { [attr("class", cls)] }
+    keyed("div", key, move attrs, [], move children)
+}
+
+pub fn section(cls: str, move children: Vec<VNode>) -> VNode {
+    let attrs: Vec<Attr> = if cls.is_empty() { [] } else { [attr("class", cls)] }
+    el("section", move attrs, [], move children)
+}
+
+pub fn header(cls: str, move children: Vec<VNode>) -> VNode {
+    let attrs: Vec<Attr> = if cls.is_empty() { [] } else { [attr("class", cls)] }
+    el("header", move attrs, [], move children)
+}
+
+pub fn nav(cls: str, move children: Vec<VNode>) -> VNode {
+    let attrs: Vec<Attr> = if cls.is_empty() { [] } else { [attr("class", cls)] }
+    el("nav", move attrs, [], move children)
+}
+
+pub fn main_el(cls: str, move children: Vec<VNode>) -> VNode {
+    let attrs: Vec<Attr> = if cls.is_empty() { [] } else { [attr("class", cls)] }
+    el("main", move attrs, [], move children)
+}
+
+pub fn span(cls: str, txt: str) -> VNode {
+    let attrs: Vec<Attr> = if cls.is_empty() { [] } else { [attr("class", cls)] }
+    el("span", move attrs, [], [text(txt)])
+}
+
+pub fn h1(cls: str, txt: str) -> VNode {
+    let attrs: Vec<Attr> = if cls.is_empty() { [] } else { [attr("class", cls)] }
+    el("h1", move attrs, [], [text(txt)])
+}
+
+pub fn h2(cls: str, txt: str) -> VNode {
+    let attrs: Vec<Attr> = if cls.is_empty() { [] } else { [attr("class", cls)] }
+    el("h2", move attrs, [], [text(txt)])
+}
+
+pub fn h3(cls: str, txt: str) -> VNode {
+    let attrs: Vec<Attr> = if cls.is_empty() { [] } else { [attr("class", cls)] }
+    el("h3", move attrs, [], [text(txt)])
+}
+
+pub fn p(cls: str, txt: str) -> VNode {
+    let attrs: Vec<Attr> = if cls.is_empty() { [] } else { [attr("class", cls)] }
+    el("p", move attrs, [], [text(txt)])
+}
+
+pub fn code_el(cls: str, txt: str) -> VNode {
+    let attrs: Vec<Attr> = if cls.is_empty() { [] } else { [attr("class", cls)] }
+    el("code", move attrs, [], [text(txt)])
+}
+
+pub fn badge(cls: str, txt: str) -> VNode {
+    let full = if cls.is_empty() { "badge" } else { "badge $cls" }
+    el("span", [attr("class", full)], [], [text(txt)])
+}
+
+pub fn btn(cls: str, label: str, on_click_id: u32) -> VNode {
+    let attrs: Vec<Attr> = if cls.is_empty() {
+        [attr("type", "button")]
+    } else {
+        [attr("type", "button"), attr("class", cls)]
+    }
+    el("button", move attrs, [on_click(on_click_id)], [text(label)])
+}
+
+pub fn btn_children(cls: str, on_click_id: u32, move children: Vec<VNode>) -> VNode {
+    let attrs: Vec<Attr> = if cls.is_empty() {
+        [attr("type", "button")]
+    } else {
+        [attr("type", "button"), attr("class", cls)]
+    }
+    el("button", move attrs, [on_click(on_click_id)], move children)
+}
+
+pub fn input_el(cls: str, placeholder: str, val: str, on_input_id: u32) -> VNode {
+    let attrs: Vec<Attr> = [attr("type", "text")]
+    if !cls.is_empty() {
+        attrs.push(attr("class", cls))
+    }
+    if !placeholder.is_empty() {
+        attrs.push(attr("placeholder", placeholder))
+    }
+    attrs.push(attr("value", val))
+    el("input", move attrs, [on_input(on_input_id)], [])
+}
+
+pub fn textarea_el(cls: str, placeholder: str, val: str, on_input_id: u32) -> VNode {
+    let attrs: Vec<Attr> = []
+    if !cls.is_empty() {
+        attrs.push(attr("class", cls))
+    }
+    if !placeholder.is_empty() {
+        attrs.push(attr("placeholder", placeholder))
+    }
+    attrs.push(attr("value", val))
+    el("textarea", move attrs, [on_input(on_input_id)], [text(val)])
+}
+
+pub fn link(cls: str, href: str, label: str, on_click_id: u32) -> VNode {
+    let attrs: Vec<Attr> = [attr("href", href)]
+    if !cls.is_empty() {
+        attrs.push(attr("class", cls))
+    }
+    el("a", move attrs, [on_click(on_click_id)], [text(label)])
+}
+
+pub fn vnode_key(node: VNode) -> Option<str> {
+    match node {
+        .Element { key, .. } => key.clone(),
+        .Text(_) => .None,
+        .Fragment(_) => .None,
+    }
+}
+
+pub fn find_attr(attrs: [Attr], name: str) -> Option<str> {
+    for i in 0..attrs.len() {
+        if attrs[i].name == name {
+            return .Some(attrs[i].value.clone())
+        }
+    }
+    .None
+}
+
+pub fn find_event(events: [EventBinding], event: str) -> Option<u32> {
+    for i in 0..events.len() {
+        if events[i].event == event {
+            return .Some(events[i].handler_id)
+        }
+    }
+    .None
+}
+
+pub fn vnode_eq(a: VNode, b: VNode) -> bool {
+    match (a, b) {
+        (.Text(ta), .Text(tb)) => ta == tb,
+        (.Fragment(ca), .Fragment(cb)) => {
+            if ca.len() != cb.len() {
+                return false
+            }
+            for i in 0..ca.len() {
+                if !vnode_eq(ca[i], cb[i]) {
+                    return false
+                }
+            }
+            true
+        },
+        (
+            .Element { tag: tag_a, key: key_a, attrs: attrs_a, events: ev_a, children: ch_a },
+            .Element { tag: tag_b, key: key_b, attrs: attrs_b, events: ev_b, children: ch_b },
+        ) => {
+            if tag_a != tag_b || key_a != key_b {
+                return false
+            }
+            if attrs_a.len() != attrs_b.len() || ev_a.len() != ev_b.len() || ch_a.len() != ch_b.len() {
+                return false
+            }
+            for i in 0..attrs_a.len() {
+                if attrs_a[i] != attrs_b[i] {
+                    return false
+                }
+            }
+            for i in 0..ev_a.len() {
+                if ev_a[i] != ev_b[i] {
+                    return false
+                }
+            }
+            for i in 0..ch_a.len() {
+                if !vnode_eq(ch_a[i], ch_b[i]) {
+                    return false
+                }
+            }
+            true
+        },
+        _ => false,
+    }
+}
+
+priv fn is_void_tag(tag: str) -> bool {
+    tag == "area" || tag == "base" || tag == "br" || tag == "col" || tag == "embed"
+        || tag == "hr" || tag == "img" || tag == "input" || tag == "link"
+        || tag == "meta" || tag == "param" || tag == "source" || tag == "track" || tag == "wbr"
+}
+
+priv fn push_escaped_text(mut out: std.bytes.Bytes, s: str) {
+    let n = s.len()
+    for i in 0..n {
+        let b = s.byte(i)
+        if b == '&' {
+            out.push_str("&amp;")
+        } else if b == '<' {
+            out.push_str("&lt;")
+        } else if b == '>' {
+            out.push_str("&gt;")
+        } else {
+            out.push_byte(b)
+        }
+    }
+}
+
+priv fn push_escaped_attr(mut out: std.bytes.Bytes, s: str) {
+    let n = s.len()
+    for i in 0..n {
+        let b = s.byte(i)
+        if b == '&' {
+            out.push_str("&amp;")
+        } else if b == '<' {
+            out.push_str("&lt;")
+        } else if b == '>' {
+            out.push_str("&gt;")
+        } else if b == '"' {
+            out.push_str("&quot;")
+        } else if b == '\'' {
+            out.push_str("&#39;")
+        } else {
+            out.push_byte(b)
+        }
+    }
+}
+
+priv fn write_node_html(mut out: std.bytes.Bytes, node: VNode) {
+    match node {
+        .Text(s) => {
+            push_escaped_text(mut out, s)
+        },
+        .Fragment(children) => {
+            for i in 0..children.len() {
+                write_node_html(mut out, children[i])
+            }
+        },
+        .Element { tag, key, attrs, events, children } => {
+            out.push_byte('<')
+            out.push_str(tag)
+            if key is .Some(k) {
+                out.push_str(" data-spark-key=\"")
+                push_escaped_attr(mut out, k)
+                out.push_byte('"')
+            }
+            for i in 0..attrs.len() {
+                out.push_byte(' ')
+                out.push_str(attrs[i].name)
+                out.push_str("=\"")
+                push_escaped_attr(mut out, attrs[i].value)
+                out.push_byte('"')
+            }
+            for i in 0..events.len() {
+                out.push_str(" data-spark-on-")
+                out.push_str(events[i].event)
+                out.push_str("=\"")
+                out.push_u64(events[i].handler_id.to_u64())
+                out.push_byte('"')
+            }
+            if is_void_tag(tag) {
+                out.push_byte('>')
+                return
+            }
+            out.push_byte('>')
+            for i in 0..children.len() {
+                write_node_html(mut out, children[i])
+            }
+            out.push_str("</")
+            out.push_str(tag)
+            out.push_byte('>')
+        },
+    }
+}
+
+/// Renders a VNode tree into safe, escaped HTML5 suitable for SSR and hydration.
+pub fn render_to_html(node: VNode) -> str {
+    let out = std.bytes.Bytes.with_capacity(256)
+    write_node_html(mut out, node)
+    out.to_str() catch {
+        std.Malformed { .. } => "",
+    }
+}
+
+/// Clones a VNode tree deeply.
+pub fn clone_vnode(node: VNode) -> VNode {
+    match node {
+        .Text(s) => .Text(s.clone()),
+        .Fragment(children) => {
+            let out: Vec<VNode> = Vec.with_capacity(children.len())
+            for i in 0..children.len() {
+                out.push(clone_vnode(children[i]))
+            }
+            .Fragment(move out)
+        },
+        .Element { tag, key, attrs, events, children } => {
+            let out_attrs: Vec<Attr> = Vec.with_capacity(attrs.len())
+            for i in 0..attrs.len() {
+                out_attrs.push(Attr {
+                    name: attrs[i].name.clone(),
+                    value: attrs[i].value.clone(),
+                })
+            }
+            let out_events: Vec<EventBinding> = Vec.with_capacity(events.len())
+            for i in 0..events.len() {
+                out_events.push(EventBinding {
+                    event: events[i].event.clone(),
+                    handler_id: events[i].handler_id,
+                })
+            }
+            let out_children: Vec<VNode> = Vec.with_capacity(children.len())
+            for i in 0..children.len() {
+                out_children.push(clone_vnode(children[i]))
+            }
+            let k_copy: Option<str> = match key {
+                .Some(k) => .Some(k.clone()),
+                .None => .None,
+            }
+            .Element {
+                tag: tag.clone(),
+                key: k_copy,
+                attrs: move out_attrs,
+                events: move out_events,
+                children: move out_children,
+            }
+        },
+    }
+}

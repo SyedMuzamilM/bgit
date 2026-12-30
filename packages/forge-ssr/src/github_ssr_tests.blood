@@ -1,0 +1,334 @@
+namespace forge.ssr
+
+priv fn sample_pr_data(tab: str, diff_mode: str, mergeable: bool, state: str) -> PrDetailData {
+    let conflicts: Vec<str> = if mergeable { [] } else { ["src/<conflict>.blood"] }
+    let comments: Vec<CommentView> = [
+        CommentView {
+            author: "bob",
+            body: "Looks **fast**! Watch out for <script>alert(1)</script>.",
+            created_at_ms: 1700000100000,
+        },
+    ]
+    let reviews: Vec<ReviewView> = [
+        ReviewView {
+            author: "carol",
+            verdict: "APPROVED",
+            body: "Clean zero-unsafe diff!",
+            commit_short: "abc1234",
+            created_at_ms: 1700000200000,
+        },
+        ReviewView {
+            author: "dave",
+            verdict: "CHANGES_REQUESTED",
+            body: "Escape <img src=x onerror=1> here.",
+            commit_short: "abc1234",
+            created_at_ms: 1700000300000,
+        },
+    ]
+    let inline_comments: Vec<InlineCommentView> = [
+        InlineCommentView {
+            path: "src/main.blood",
+            line: 2,
+            side: "right",
+            author: "carol",
+            body: "Nice **inline** check <script>xss</script>",
+            created_at_ms: 1700000250000,
+        },
+    ]
+    let commits: Vec<CommitRow> = [
+        CommitRow {
+            oid_hex: "0123456789abcdef0123456789abcdef01234567",
+            short_oid: "0123456",
+            subject: "feat: split diff & review cards",
+            author_name: "alice",
+            timestamp: 1700000000i64,
+        },
+    ]
+    let diff = git.core.diff_lines("let a = 1\nold <val>\nlet c = 3\n", "let a = 1\nnew <val>\nlet c = 3\n")
+    let files: Vec<DiffFileView> = [
+        DiffFileView { path: "src/main.blood", status: "modified", diff: diff },
+    ]
+    let labels: Vec<LabelView> = [
+        LabelView { name: "ui", color: "#dc1f3a", description: "Forge UI" },
+    ]
+    let assignees: Vec<str> = ["alice"]
+    let ms: Option<MilestoneView> = .Some(MilestoneView {
+        number: 1,
+        title: "v0.2 Forge",
+        description: "GitHub-grade PR UX",
+        due_on: "2027-01-15",
+        state: "open",
+        open_count: 1,
+        closed_count: 3,
+    })
+    let reactions: Vec<ReactionSummary> = [
+        ReactionSummary { emoji: "+1", count: 4 },
+        ReactionSummary { emoji: "rocket", count: 2 },
+    ]
+    PrDetailData {
+        repo: sample_repo(),
+        pr: PrView {
+            number: 42,
+            title: "Upgrade <PR> UI",
+            body: "Adds **proper** review workflow.",
+            author: "alice",
+            source_branch: "feat/pr-ui",
+            target_branch: "main",
+            state: state.clone(),
+        },
+        active_tab: tab.clone(),
+        diff_mode: diff_mode.clone(),
+        mergeable: mergeable,
+        conflict_files: conflicts,
+        comments: comments,
+        reviews: reviews,
+        inline_comments: inline_comments,
+        commits: commits,
+        files: files,
+        labels: labels,
+        assignees: assignees,
+        milestone: ms,
+        reactions: reactions,
+    }
+}
+
+test "top nav and repo header include github-grade navigation and star/fork forms" {
+    let repos: Vec<RepoCard> = [sample_repo()]
+    let explore = render_explore(repos.view_of(), sample_meta("ISG HIT")).into_str()
+    assert(explore.contains("action=\"/search\""))
+    assert(explore.contains("href=\"/orgs\""))
+    assert(explore.contains("href=\"/activity\""))
+    assert(explore.contains("href=\"/new\""))
+
+    let iss: Vec<IssueView> = [
+        IssueView { number: 7, title: "Clickable issue", body: "", author: "bob", state: "open" },
+    ]
+    let iss_html = render_issues(sample_repo(), iss.view_of(), sample_meta("ISG HIT")).into_str()
+    assert(iss_html.contains("action=\"/bloodlang/bloodgit/star\""))
+    assert(iss_html.contains("action=\"/bloodlang/bloodgit/fork\""))
+    assert(iss_html.contains("/bloodlang/bloodgit/branches"))
+    assert(iss_html.contains("/bloodlang/bloodgit/releases"))
+    assert(iss_html.contains("/bloodlang/bloodgit/wiki"))
+    assert(iss_html.contains("/bloodlang/bloodgit/settings"))
+    assert(iss_html.contains("href=\"/bloodlang/bloodgit/issues/7\""))
+
+    let prs: Vec<PrView> = [
+        PrView { number: 9, title: "Clickable PR", body: "", author: "carol", source_branch: "x", target_branch: "main", state: "draft" },
+    ]
+    let pr_html = render_prs(sample_repo(), prs.view_of(), sample_meta("ISG HIT")).into_str()
+    assert(pr_html.contains("href=\"/bloodlang/bloodgit/pull/9\""))
+    assert(pr_html.contains("pill draft"))
+}
+
+test "render_pr_detail conversation tab renders reviews, merge box, sidebar, and escapes xss" {
+    let data = sample_pr_data("conversation", "unified", true, "open")
+    let html = render_pr_detail(data, sample_meta("ISG MISS")).into_str()
+    assert(html.contains("Upgrade &lt;PR&gt; UI"))
+    assert(html.contains("main ← feat/pr-ui"))
+    assert(html.contains("Conversation "))
+    assert(html.contains("Commits "))
+    assert(html.contains("Files changed "))
+    assert(html.contains("review-approved"))
+    assert(html.contains("review-changes"))
+    assert(html.contains("Approved"))
+    assert(html.contains("Changes requested"))
+    assert(!html.contains("<script>alert(1)</script>"))
+    assert(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"))
+    assert(!html.contains("<img src=x"))
+    assert(html.contains("action=\"/bloodlang/bloodgit/pull/42/merge\""))
+    assert(html.contains("value=\"squash\""))
+    assert(html.contains("value=\"ff\""))
+    assert(html.contains("action=\"/bloodlang/bloodgit/pull/42/reviews\""))
+    assert(html.contains("action=\"/bloodlang/bloodgit/pull/42/comments\""))
+    assert(html.contains("pr-sidebar"))
+    assert(html.contains("v0.2 Forge"))
+    assert(html.contains("75% complete"))
+    assert(html.contains("rev-icon approved"))
+    assert(html.contains("rev-icon changes"))
+    assert(html.contains("rocket"))
+
+    // Conflict merge box
+    let conflict_data = sample_pr_data("conversation", "unified", false, "open")
+    let conflict_html = render_pr_detail(conflict_data, sample_meta("ISG MISS")).into_str()
+    assert(conflict_html.contains("merge-box conflict"))
+    assert(conflict_html.contains("src/&lt;conflict&gt;.blood"))
+
+    // Merged merge box
+    let merged_data = sample_pr_data("conversation", "unified", true, "merged")
+    let merged_html = render_pr_detail(merged_data, sample_meta("ISG HIT")).into_str()
+    assert(merged_html.contains("merge-box merged"))
+}
+
+test "render_pr_detail commits and files tabs support unified and split diffs with inline comments" {
+    let commits_html = render_pr_detail(sample_pr_data("commits", "unified", true, "open"), sample_meta("ISG HIT")).into_str()
+    assert(commits_html.contains("feat: split diff &amp; review cards"))
+    assert(commits_html.contains("/bloodlang/bloodgit/commit/0123456789abcdef0123456789abcdef01234567"))
+
+    let uni_html = render_pr_detail(sample_pr_data("files", "unified", true, "open"), sample_meta("ISG HIT")).into_str()
+    assert(uni_html.contains("diff-sidebar"))
+    assert(uni_html.contains("diff-table"))
+    assert(uni_html.contains("inline-comment-card"))
+    assert(uni_html.contains("<strong>inline</strong>"))
+    assert(!uni_html.contains("<script>xss</script>"))
+    assert(uni_html.contains("action=\"/bloodlang/bloodgit/pull/42/inline-comments\""))
+    assert(uni_html.contains("old &lt;val&gt;"))
+    assert(uni_html.contains("new &lt;val&gt;"))
+
+    let split_html = render_pr_detail(sample_pr_data("files", "split", true, "open"), sample_meta("ISG HIT")).into_str()
+    assert(split_html.contains("diff-split"))
+    assert(split_html.contains("split-del"))
+    assert(split_html.contains("split-add"))
+    assert(split_html.contains("inline-comment-card"))
+    assert(split_html.contains("colspan=\"4\""))
+}
+
+test "render_orgs_directory and render_org_profile render all tabs and escape input" {
+    let org = OrgView {
+        slug: "blood-lang",
+        display_name: "Blood <Lang>",
+        description: "Systems programming in pure Blood",
+        website: "https://blood-lang.org",
+        member_count: 5,
+        repo_count: 3,
+    }
+    let orgs: Vec<OrgView> = [org]
+    let dir_html = render_orgs_directory(orgs.view_of(), sample_meta("ISG HIT")).into_str()
+    assert(dir_html.contains("Blood &lt;Lang&gt;"))
+    assert(dir_html.contains("action=\"/orgs\""))
+
+    let repos: Vec<RepoCard> = [sample_repo()]
+    let members: Vec<OrgMemberView> = [OrgMemberView { username: "alice", role: "owner" }]
+    let t_members: Vec<str> = ["alice", "bob"]
+    let teams: Vec<TeamView> = [TeamView { slug: "core", name: "Core Team", permission: "admin", members: t_members }]
+
+    let r_html = render_org_profile(orgs[0], "repos", repos.view_of(), members.view_of(), teams.view_of(), sample_meta("ISG HIT")).into_str()
+    assert(r_html.contains("bloodgit"))
+    assert(r_html.contains("action=\"/orgs/blood-lang/repos\""))
+
+    let p_html = render_org_profile(orgs[0], "people", repos.view_of(), members.view_of(), teams.view_of(), sample_meta("ISG HIT")).into_str()
+    assert(p_html.contains("href=\"/users/alice\""))
+    assert(p_html.contains("action=\"/orgs/blood-lang/members\""))
+
+    let t_html = render_org_profile(orgs[0], "teams", repos.view_of(), members.view_of(), teams.view_of(), sample_meta("ISG HIT")).into_str()
+    assert(t_html.contains("Core Team"))
+    assert(t_html.contains("action=\"/orgs/blood-lang/teams\""))
+}
+
+test "render_user_profile and render_activity escape content and render cards" {
+    let user = UserView {
+        username: "alice",
+        display_name: "Alice <Dev>",
+        bio: "Building BloodGit",
+        location: "Earth",
+        website: "javascript:alert(1)",
+    }
+    let repos: Vec<RepoCard> = [sample_repo()]
+    let orgs: Vec<OrgView> = [OrgView { slug: "blood-lang", display_name: "Blood", description: "", website: "", member_count: 1, repo_count: 1 }]
+    let acts: Vec<ActivityView> = [
+        ActivityView {
+            actor: "alice",
+            action: "pushed to",
+            repo_key: "bloodlang/bloodgit",
+            target_url: "/bloodlang/bloodgit/commits/main",
+            summary: "feat: <fast> ssr",
+        },
+    ]
+    let u_html = render_user_profile(user, repos.view_of(), orgs.view_of(), acts.view_of(), sample_meta("ISG HIT")).into_str()
+    assert(u_html.contains("Alice &lt;Dev&gt;"))
+    assert(!u_html.contains("javascript:"))
+    assert(u_html.contains("href=\"#\""))
+    assert(u_html.contains("feat: &lt;fast&gt; ssr"))
+
+    let a_html = render_activity(acts.view_of(), sample_meta("ISG HIT")).into_str()
+    assert(a_html.contains("Activity Feed"))
+    assert(a_html.contains("bloodlang/bloodgit"))
+}
+
+test "render_issue_detail, branches, releases, compare, blame" {
+    let iss = IssueView { number: 3, title: "Bug <title>", body: "**Repro** steps", author: "bob", state: "open" }
+    let cmts: Vec<CommentView> = [CommentView { author: "alice", body: "On it!", created_at_ms: 1700000000000 }]
+    let lbls: Vec<LabelView> = [LabelView { name: "bug", color: "red;background:url(x)", description: "Defect" }]
+    let ass: Vec<str> = ["alice"]
+    let ms: Option<MilestoneView> = .Some(MilestoneView { number: 2, title: "v0.3", description: "", due_on: "2027-02-01", state: "open", open_count: 1, closed_count: 1 })
+    let rx: Vec<ReactionSummary> = [ReactionSummary { emoji: "heart", count: 3 }]
+    let iss_html = render_issue_detail(sample_repo(), iss, cmts.view_of(), lbls.view_of(), ass.view_of(), ms, rx.view_of(), sample_meta("ISG HIT")).into_str()
+    assert(iss_html.contains("Bug &lt;title&gt;"))
+    assert(iss_html.contains("<strong>Repro</strong>"))
+    assert(iss_html.contains("background:#dc1f3a"))
+    assert(!iss_html.contains("background:url"))
+    assert(iss_html.contains("50% complete"))
+
+    let branches: Vec<BranchView> = [
+        BranchView { name: "main", oid_short: "abc1234", subject: "init", author: "alice", is_default: true },
+        BranchView { name: "feat/x", oid_short: "def5678", subject: "add x", author: "bob", is_default: false },
+    ]
+    let br_html = render_branches(sample_repo(), branches.view_of(), sample_meta("ISG HIT")).into_str()
+    assert(br_html.contains("Compare"))
+    assert(br_html.contains("/bloodlang/bloodgit/compare/main...feat/x"))
+
+    let rels: Vec<ReleaseView> = [
+        ReleaseView { tag_name: "v0.1.0", title: "First Cut", body: "## Notes\n- Fast", author: "alice", prerelease: false, created_at_ms: 1700000000000 },
+    ]
+    let rel_html = render_releases(sample_repo(), rels.view_of(), sample_meta("ISG HIT")).into_str()
+    assert(rel_html.contains("v0.1.0"))
+    assert(rel_html.contains("latest"))
+    assert(rel_html.contains("<h2 id=\"notes\">Notes</h2>"))
+
+    let cmp_commits: Vec<CommitRow> = [
+        CommitRow { oid_hex: "1111111111111111111111111111111111111111", short_oid: "1111111", subject: "feat: cmp", author_name: "bob", timestamp: 1700000000i64 },
+    ]
+    let cmp_files: Vec<DiffFileView> = [
+        DiffFileView { path: "a.blood", status: "modified", diff: git.core.diff_lines("a\n", "b\n") },
+    ]
+    let cmp_html = render_compare(sample_repo(), "main", "feat/x", "split", cmp_commits.view_of(), cmp_files.view_of(), sample_meta("ISG HIT")).into_str()
+    assert(cmp_html.contains("Open pull request"))
+    assert(cmp_html.contains("diff-split"))
+
+    let blame_rows: Vec<BlameRow> = [
+        BlameRow { line_num: 1, oid_hex: "abc1234567890", oid_short: "abc1234", author: "alice", text: "pub fn ok() { <x> }" },
+    ]
+    let bl_html = render_blame(sample_repo(), "main", "src/ok.blood", blame_rows.view_of(), sample_meta("ISG HIT")).into_str()
+    assert(bl_html.contains("blame-gutter"))
+    assert(bl_html.contains("pub fn ok() { &lt;x&gt; }"))
+}
+
+test "render_labels_milestones, wiki, settings, and search" {
+    let lbls: Vec<LabelView> = [LabelView { name: "perf", color: "#34d399", description: "Speed" }]
+    let mss: Vec<MilestoneView> = [MilestoneView { number: 1, title: "GA", description: "Ship it", due_on: "2027-03-01", state: "open", open_count: 0, closed_count: 4 }]
+    let lm_html = render_labels_milestones(sample_repo(), lbls.view_of(), mss.view_of(), sample_meta("ISG HIT")).into_str()
+    assert(lm_html.contains("perf"))
+    assert(lm_html.contains("100% complete"))
+
+    let pages: Vec<WikiView> = [WikiView { slug: "home", title: "Home", body: "# Welcome", author: "alice" }]
+    let active_wiki = WikiView { slug: "home", title: "Home", body: "# Welcome", author: "alice" }
+    let w_html = render_wiki(sample_repo(), pages.view_of(), .Some(active_wiki), sample_meta("ISG HIT")).into_str()
+    assert(w_html.contains("wiki-layout"))
+    assert(w_html.contains("<h1 id=\"welcome\">Welcome</h1>"))
+
+    let topics: Vec<str> = ["blood", "git"]
+    let settings = RepoMetaView {
+        visibility: "public",
+        topics: topics,
+        forked_from: .Some("upstream/bloodgit"),
+        archived: false,
+        license: "MIT",
+        watchers: 19,
+    }
+    let brs: Vec<str> = ["main", "dev"]
+    let st_html = render_repo_settings(sample_repo(), settings, brs.view_of(), sample_meta("ISG HIT")).into_str()
+    assert(st_html.contains("Danger Zone"))
+    assert(st_html.contains("upstream/bloodgit"))
+    assert(st_html.contains("topic-pill"))
+    assert(st_html.contains("MIT"))
+
+    let repos: Vec<RepoCard> = [sample_repo()]
+    let issues: Vec<IssueView> = [IssueView { number: 5, title: "Search <issue>", body: "", author: "bob", state: "open" }]
+    let hits: Vec<CodeHitView> = [CodeHitView { repo_key: "bloodlang/bloodgit", path: "src/html.blood", line_num: 12, line_text: "push_text(<x>)" }]
+
+    let s_repo = render_search("blood", "repos", repos.view_of(), issues.view_of(), hits.view_of(), sample_meta("ISG HIT")).into_str()
+    assert(s_repo.contains("bloodgit"))
+    let s_iss = render_search("blood", "issues", repos.view_of(), issues.view_of(), hits.view_of(), sample_meta("ISG HIT")).into_str()
+    assert(s_iss.contains("Search &lt;issue&gt;"))
+    let s_code = render_search("blood", "code", repos.view_of(), issues.view_of(), hits.view_of(), sample_meta("ISG HIT")).into_str()
+    assert(s_code.contains("push_text(&lt;x&gt;)"))
+}

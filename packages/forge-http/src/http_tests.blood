@@ -1,0 +1,620 @@
+namespace forge.http
+
+priv const ISG_MAIN_WIRE: str = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: 17\r\nCache-Control: public, max-age=60\r\nETag: \"main-v1\"\r\nX-Cache: HIT\r\nConnection: keep-alive\r\nServer: bloodgit\r\n\r\n<h1>ISG main</h1>"
+priv const ISG_DEV_WIRE: str = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: 16\r\nCache-Control: public, max-age=60\r\nETag: \"dev-v1\"\r\nX-Cache: HIT\r\nConnection: keep-alive\r\nServer: bloodgit\r\n\r\n<h1>ISG dev</h1>"
+
+@derive(std.Json, Eq, Show)
+priv struct PingPayload {
+    name: str,
+    count: u64,
+}
+
+priv layer TestForgeApp: App {
+    fn fast_static(method: Method, path: [u8], query: [u8]) -> Option<Response> {
+        if method == .Get && path.len() == 5u64 && std.bytes.eq_ignore_ascii_case(path, 0u64, 5u64, "/repo") {
+            if query.len() == 8u64 && std.bytes.eq_ignore_ascii_case(query, 0u64, 8u64, "ref=main") {
+                return .Some(Response.prebuilt(std.bytes.of_str(ISG_MAIN_WIRE)))
+            }
+            if query.len() == 7u64 && std.bytes.eq_ignore_ascii_case(query, 0u64, 7u64, "ref=dev") {
+                return .Some(Response.prebuilt(std.bytes.of_str(ISG_DEV_WIRE)))
+            }
+        }
+        .None
+    }
+
+    fn handle(req: Request) -> Response {
+        if req.method == .Get && req.path == "/repo" {
+            let ref_name: str = Request.query_param(req, "ref") ?? "none"
+            return Response.html(200u16, "<h1>MISS $ref_name</h1>")
+                .with_header("X-Cache", "MISS")
+        }
+        if req.method == .Get && req.path == "/json" {
+            return Response.json<PingPayload>(200u16, PingPayload { name: "bloodgit", count: 42u64 })
+        }
+        if req.method == .Get && req.path == "/big" {
+            let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8192u64)
+            for _i in 0..128u64 {
+                b.push_str("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+            }
+            return Response.bytes(200u16, "application/octet-stream", std.bytes.Bytes.into_vec(move b))
+        }
+        if req.method == .Post && req.path == "/echo" {
+            return Response.bytes(200u16, "application/octet-stream", req.body)
+        }
+        if req.method == .Post && req.path == "/echo-json" {
+            match Request.json_body<PingPayload>(req) {
+                .Ok(p) => return Response.json<PingPayload>(200u16, p),
+                .Err(msg) => return Response.text(400u16, msg),
+            }
+        }
+        if req.method == .Get && req.path == "/ping" {
+            return Response.text(200u16, "pong")
+        }
+        if req.method == .Get && req.path == "/redirect" {
+            return Response.redirect("/repo?ref=main")
+        }
+        Response.not_found()
+    }
+}
+
+priv fn count_substr(hay: str, needle: str) -> u64 {
+    let nlen: u64 = needle.len()
+    if nlen == 0u64 { return 0u64 }
+    let count: u64 = 0u64
+    let pos: u64 = 0u64
+    while pos + nlen <= hay.len() {
+        let found: u64 = try {
+            hay.find_from(needle, pos)?
+        } catch {
+            NotFound { .. } => break,
+        }
+        count += 1u64
+        pos = found + nlen
+    }
+    count
+}
+
+priv fn find_head_sep(bs: [u8]) -> u64 {
+    if bs.len() < 4u64 { return bs.len() }
+    let last: u64 = bs.len() - 4u64
+    for i in 0..=last {
+        if bs[i] == '\r' && bs[i + 1] == '\n' && bs[i + 2] == '\r' && bs[i + 3] == '\n' {
+            return i
+        }
+    }
+    bs.len()
+}
+
+priv fn parse_resp_content_length(head: [u8]) -> u64 {
+    let s: str = std.text.from_utf8_slice(head) ?? ""
+    let lines: Vec<str> = s.lines()
+    for i in 0..lines.len() {
+        let line: str = lines[i]
+        let lb: [u8] = line
+        if lb.len() >= 15u64 && std.bytes.eq_ignore_ascii_case(lb, 0u64, 15u64, "content-length:") {
+            let val: str = line[15..line.len()].trim()
+            return std.num.parse_u64(val) ?? 0u64
+        }
+    }
+    0u64
+}
+
+priv fn read_one_response_bytes(fd: std.os.Fd, mut buf: std.bytes.Bytes) -> Vec<u8> needs { std.sys.Net } fails { std.sys.IoError } {
+    buf.clear()
+    let expected_total: u64 = 0u64
+    let head_end: u64 = 0u64
+    let has_head: bool = false
+    for _step in 0..400u64 {
+        let n: u64 = std.sys.Net.recv_upto(fd, mut buf, 32768u64)?
+        if n == 0u64 { break }
+        let view: [u8] = buf.view_of()
+        if !has_head {
+            let found_at: u64 = find_head_sep(view)
+            if found_at < view.len() {
+                has_head = true
+                head_end = found_at + 4u64
+                let cl: u64 = parse_resp_content_length(view[0..head_end])
+                expected_total = head_end + cl
+            }
+        }
+        if has_head && buf.len() >= expected_total {
+            break
+        }
+    }
+    let out: Vec<u8> = Vec.with_capacity(buf.len())
+    for i in 0..buf.len() {
+        out.push(buf.byte(i))
+    }
+    out
+}
+
+priv fn read_one_response_str(fd: std.os.Fd, mut buf: std.bytes.Bytes) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let raw: Vec<u8> = read_one_response_bytes(fd, mut buf)?
+    std.text.from_utf8_slice(raw.view_of()) ?? ""
+}
+
+priv fn recv_until_count(
+    fd: std.os.Fd,
+    mut buf: std.bytes.Bytes,
+    expected: u64,
+    needle: str,
+) -> u64 needs { std.sys.Net } fails { std.sys.IoError } {
+    let seen: u64 = 0u64
+    let tries: u64 = 0u64
+    while seen < expected && tries < 200u64 {
+        tries += 1u64
+        let n: u64 = std.sys.Net.recv_upto(fd, mut buf, 32768u64)?
+        if n == 0u64 { break }
+        let s: str = buf.to_str() ?? ""
+        seen = count_substr(s, needle)
+    }
+    seen
+}
+
+test "parser: SIMD head scan, chunked, gzip, expect-continue, validation" {
+    let raw: str = "POST /owner/repo/git-receive-pack?service=git-receive-pack HTTP/1.1\r\nHost: localhost:8080\r\nUser-Agent: git/2.47.0-super-long-header-to-exercise-simd-u8x32-scanning-loop\r\nTransfer-Encoding: chunked\r\nContent-Encoding: gzip\r\nExpect: 100-continue\r\nConnection: keep-alive\r\n\r\n"
+    let bs: [u8] = raw
+    match parse_request_head(bs) {
+        .Complete(head) => {
+            assert head.method == .Post
+            assert (std.text.from_utf8_slice(bs[head.path_start..head.path_end]) ?? "") == "/owner/repo/git-receive-pack"
+            assert (std.text.from_utf8_slice(bs[head.query_start..head.query_end]) ?? "") == "service=git-receive-pack"
+            assert head.minor_version == 1u8
+            assert head.keep_alive
+            assert head.is_chunked
+            assert head.is_gzip
+            assert head.expect_continue
+            assert head.content_length == 0u64
+            assert head.head_len == bs.len()
+        },
+        .Incomplete => assert false,
+        .Invalid(_) => assert false,
+    }
+
+    // Conflicting Transfer-Encoding: chunked + Content-Length must fail.
+    let conflict: [u8] = b"POST /push HTTP/1.1\r\nTransfer-Encoding: chunked\r\nContent-Length: 10\r\n\r\n"
+    match parse_request_head(conflict) {
+        .Invalid(_) => (),
+        _ => assert false,
+    }
+
+    // Bare LF in request line must fail.
+    let bare_lf: [u8] = b"GET / HTTP/1.1\nHost: a\r\n\r\n"
+    match parse_request_head(bare_lf) {
+        .Invalid(_) => (),
+        _ => assert false,
+    }
+
+    // HTTP/1.0 defaults to keep_alive == false.
+    let http10: [u8] = b"GET /info/refs HTTP/1.0\r\nHost: a\r\n\r\n"
+    match parse_request_head(http10) {
+        .Complete(head) => {
+            assert head.minor_version == 0u8
+            assert !head.keep_alive
+            assert !head.is_chunked
+            assert !head.is_gzip
+        },
+        _ => assert false,
+    }
+}
+
+test "chunked decoder: single, multi-chunk, extensions, trailers, incomplete, invalid" {
+    // Single chunk
+    let single: [u8] = b"5\r\nhello\r\n0\r\n\r\n"
+    match decode_chunked_body(single, 0u64) {
+        .Complete { body, consumed } => {
+            assert consumed == single.len()
+            assert (std.text.from_utf8_slice(body.view_of()) ?? "") == "hello"
+        },
+        _ => assert false,
+    }
+
+    // Multi-chunk with uppercase hex, chunk extension, and trailer header
+    let multi: [u8] = b"5;ext=1\r\nhello\r\n1\r\n \r\nB\r\nworld-chunk\r\n0\r\nX-Check: ok\r\n\r\nEXTRA"
+    match decode_chunked_body(multi, 0u64) {
+        .Complete { body, consumed } => {
+            assert (std.text.from_utf8_slice(body.view_of()) ?? "") == "hello world-chunk"
+            assert (std.text.from_utf8_slice(multi[consumed..multi.len()]) ?? "") == "EXTRA"
+        },
+        _ => assert false,
+    }
+
+    // Empty chunked body
+    let empty_c: [u8] = b"0\r\n\r\n"
+    match decode_chunked_body(empty_c, 0u64) {
+        .Complete { body, consumed } => {
+            assert body.is_empty()
+            assert consumed == 5u64
+        },
+        _ => assert false,
+    }
+
+    // Check incomplete at every prefix boundary of a multi-chunk stream
+    let full: [u8] = b"4\r\nPACK\r\n2\r\n!!\r\n0\r\n\r\n"
+    for cut in 0..full.len() {
+        let partial: [u8] = full[0..cut]
+        match check_chunked_complete(partial, 0u64, 1024u64) {
+            .Incomplete => (),
+            _ => assert false,
+        }
+        match decode_chunked_body(partial, 0u64) {
+            .Incomplete => (),
+            _ => assert false,
+        }
+    }
+    match check_chunked_complete(full, 0u64, 1024u64) {
+        .Complete { consumed, decoded_len } => {
+            assert consumed == full.len()
+            assert decoded_len == 6u64
+        },
+        _ => assert false,
+    }
+
+    // Too large check
+    match check_chunked_complete(full, 0u64, 5u64) {
+        .TooLarge => (),
+        _ => assert false,
+    }
+    match decode_chunked_body_bounded(full, 0u64, 5u64) {
+        .Invalid(_) => (),
+        _ => assert false,
+    }
+
+    // Invalid hex / missing CRLF
+    let bad_hex: [u8] = b"zz\r\nabc\r\n0\r\n\r\n"
+    match decode_chunked_body(bad_hex, 0u64) {
+        .Invalid(_) => (),
+        _ => assert false,
+    }
+    let bad_crlf: [u8] = b"3\r\nabcXX0\r\n\r\n"
+    match decode_chunked_body(bad_crlf, 0u64) {
+        .Invalid(_) => (),
+        _ => assert false,
+    }
+}
+
+test "gzip decompression: roundtrip, corrupt, too large" {
+    let payload: [u8] = b"0000want 0123456789abcdef0123456789abcdef01234567\n00000009done\n"
+    let compressed: Vec<u8> = std.compress.gzip.compress(payload)
+    match decompress_gzip_body(compressed.view_of(), 4096u64) {
+        .Ok(out) => assert out.view_of() == payload,
+        .Err(_) => assert false,
+    }
+    match decompress_gzip_body(compressed.view_of(), 10u64) {
+        .Err(msg) => assert msg == "payload too large",
+        .Ok(_) => assert false,
+    }
+    let bogus: [u8] = [0x01u8, 0x02u8, 0x03u8, 0x04u8]
+    match decompress_gzip_body(bogus, 4096u64) {
+        .Err(_) => (),
+        .Ok(_) => assert false,
+    }
+}
+
+test "wire: date cache, push_u64_fast, prebuild_response, connection close patch" {
+    let num_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    push_u64_fast(mut num_buf, 0u64)
+    num_buf.push_byte(',')
+    push_u64_fast(mut num_buf, 7u64)
+    num_buf.push_byte(',')
+    push_u64_fast(mut num_buf, 42u64)
+    num_buf.push_byte(',')
+    push_u64_fast(mut num_buf, 67_108_864u64)
+    assert (num_buf.to_str() ?? "") == "0,7,42,67108864"
+
+    let dc: DateCache = DateCache.new()
+    DateCache.refresh(mut dc, 0i64)
+    assert (dc.cached.to_str() ?? "") == "Thu, 01 Jan 1970 00:00:00 GMT"
+
+    let pre: Vec<u8> = prebuild_response(
+        200u16,
+        "text/html; charset=utf-8",
+        "public, max-age=60, stale-while-revalidate=300",
+        "\"abc123\"",
+        "HIT",
+        b"<h1>ok</h1>",
+    )
+    let pre_s: str = std.text.from_utf8_slice(pre.view_of()) ?? ""
+    assert pre_s.contains("Cache-Control: public, max-age=60, stale-while-revalidate=300\r\n")
+    assert pre_s.contains("ETag: \"abc123\"\r\n")
+    assert pre_s.contains("X-Cache: HIT\r\n")
+    assert pre_s.contains("Content-Length: 11\r\n")
+    assert pre_s.contains("Connection: keep-alive\r\n")
+    assert pre_s.ends_with("\r\n\r\n<h1>ok</h1>")
+
+    // When keep_alive == false, write_prebuilt_wire patches Connection: close cleanly.
+    let closed_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    write_prebuilt_wire(pre.view_of(), false, mut closed_buf)
+    let closed_s: str = closed_buf.to_str() ?? ""
+    assert closed_s.contains("Connection: close\r\n")
+    assert !closed_s.contains("Connection: keep-alive\r\n")
+    assert closed_s.ends_with("\r\n\r\n<h1>ok</h1>")
+}
+
+test "router: static fast table, params, wildcard, group, allowed_methods" {
+    let r: Router = Router.new()
+    Router.add(mut r, .Get, "/health", 1u32)
+    Router.add(mut r, .Get, "/:owner/:repo", 2u32)
+    Router.add(mut r, .Get, "/:owner/:repo/blob/:ref/*filepath", 3u32)
+    Router.group_add(mut r, "/api/v1", .Post, "/repos", 4u32)
+
+    assert Router.match_static(r, .Get, b"/health") == .Some(1u32)
+    assert Router.match_static(r, .Post, b"/health") == .None
+
+    let .Some(m1) = Router.match_route(r, .Get, "/alice/bloodgit") else {
+        assert false
+        return
+    }
+    assert m1.route_id == 2u32
+    assert m1.params.len() == 2u64
+    assert m1.params[0].name == "owner" && m1.params[0].value == "alice"
+    assert m1.params[1].name == "repo" && m1.params[1].value == "bloodgit"
+
+    let .Some(m2) = Router.match_route(r, .Get, "/alice/bloodgit/blob/main/src/lib.blood") else {
+        assert false
+        return
+    }
+    assert m2.route_id == 3u32
+    assert m2.params[3].name == "filepath"
+    assert m2.params[3].value == "src/lib.blood"
+
+    let .Some(m3) = Router.match_route(r, .Post, "/api/v1/repos") else {
+        assert false
+        return
+    }
+    assert m3.route_id == 4u32
+
+    let allowed: Vec<Method> = Router.allowed_methods(r, "/api/v1/repos")
+    assert format_allow_header(allowed.view_of()).contains("POST")
+}
+
+test "zero-socket helpers: fast_static(method, path, query), chunked, gzip, json_body" {
+    provide { TestForgeApp } {
+        // ISG fast_static hit for ?ref=main
+        let r_main: Response = test_get("/repo?ref=main")
+        assert r_main.prebuilt_wire is .Some(_)
+
+        // ISG miss falls through to handle()
+        let r_miss: Response = test_get("/repo?ref=feature")
+        assert r_miss.prebuilt_wire is .None
+        assert r_miss.status == 200u16
+        assert (std.text.from_utf8_slice(r_miss.body.view_of()) ?? "") == "<h1>MISS feature</h1>"
+
+        // Chunked POST through test_call
+        let raw_chunked: [u8] = b"POST /echo HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nfoo\r\n3\r\nbar\r\n0\r\n\r\n"
+        let out_chunked: std.bytes.Bytes = test_call(raw_chunked)
+        let s_chunked: str = out_chunked.to_str() ?? ""
+        assert s_chunked.starts_with("HTTP/1.1 200 OK")
+        assert s_chunked.ends_with("\r\n\r\nfoobar")
+
+        // Gzip JSON POST through test_call
+        let json_bs: [u8] = b"{\"name\":\"forge\",\"count\":9}"
+        let gz: Vec<u8> = std.compress.gzip.compress(json_bs)
+        let req_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+        req_buf.push_str("POST /echo-json HTTP/1.1\r\nHost: localhost\r\nContent-Encoding: gzip\r\nContent-Length: ")
+        req_buf.push_u64(gz.len())
+        req_buf.push_str("\r\n\r\n")
+        req_buf.push_bytes(gz.view_of())
+        let out_gz: std.bytes.Bytes = test_call(req_buf.view_of())
+        let s_gz: str = out_gz.to_str() ?? ""
+        assert s_gz.starts_with("HTTP/1.1 200 OK")
+        assert s_gz.contains("\"name\":\"forge\"")
+        assert s_gz.contains("\"count\":9")
+
+        // test_post_json
+        let r_pj: Response = test_post_json("/echo-json", "{\"name\":\"git\",\"count\":7}")
+        assert r_pj.status == 200u16
+        assert (std.text.from_utf8_slice(r_pj.body.view_of()) ?? "") == "{\"name\":\"git\",\"count\":7}"
+
+        // test_call with Connection: close on prebuilt_wire patches header
+        let raw_close: [u8] = b"GET /repo?ref=dev HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+        let out_close: std.bytes.Bytes = test_call(raw_close)
+        let s_close: str = out_close.to_str() ?? ""
+        assert s_close.contains("Connection: close\r\n")
+        assert s_close.ends_with("\r\n\r\n<h1>ISG dev</h1>")
+    }
+}
+
+test "server end-to-end: ISG fast path, chunked split reads, 16KiB binary, gzip, 100-continue, 413, pipelining, metrics" {
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.tasks.PoolTasks,
+        TestForgeApp,
+    } {
+        let metrics: std.sync.Shared<LiveMetrics> = LiveMetrics.new_shared(std.sys.Clock.now())
+        defer LiveMetrics.release_shared(move metrics)
+        provide { Metrics.Live(metrics) } {
+            let listener: std.os.Fd = std.sys.Net.listen(
+                std.sys.SocketAddr.localhost(0u16),
+                std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 128i32 },
+            )?
+            let port: u16 = try {
+                std.sys.Net.local_port(listener)?
+            } catch {
+                e => {
+                    std.sys.Net.close(move listener) ?? ()
+                    fail e
+                },
+            }
+            let stop: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic<u64>(0u64)
+            defer std.sync.Shared.release_atomic<u64>(move stop)
+
+            let cfg: ServerConfig = ServerConfig {
+                port: port,
+                shards: 1u64,
+                backlog: 128i32,
+                max_conns_per_shard: 64u64,
+                read_buf_size: 16384u64,
+                max_body_bytes: 65_536u64,
+            }
+
+            let lraw: i32 = std.os.into_raw(move listener)
+            scope {
+                let server_task: std.tasks.Task<(), std.sys.IoError> = fork {
+                    let s_stop: std.sync.Shared<std.sync.Atomic<u64>> = stop.share()
+                    defer std.sync.Shared.release_atomic<u64>(move s_stop)
+                    let lfd: std.os.Fd = std.os.from_raw(lraw)
+                    serve_loop_on(move lfd, s_stop, cfg)?
+                }
+
+                std.sys.Clock.sleep(std.time.millis(15i64))
+                let addr: std.sys.SocketAddr = std.sys.SocketAddr.localhost(port)
+                let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(65536u64)
+
+                let client_err: Option<std.sys.IoError> = try {
+                    // 1. ISG fast_static(method, path, query) HIT (?ref=main) & MISS (?ref=next)
+                    {
+                        let c: std.os.Fd = std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 2i64, nsec: 0i64 }))?
+                        defer { std.sys.Net.close(move c) ?? () }
+                        std.sys.Net.send(c, b"GET /repo?ref=main HTTP/1.1\r\nHost: localhost\r\n\r\n")?
+                        let r1: str = read_one_response_str(c, mut rx)?
+                        assert r1.starts_with("HTTP/1.1 200 OK")
+                        assert r1.contains("X-Cache: HIT\r\n")
+                        assert r1.ends_with("\r\n\r\n<h1>ISG main</h1>")
+
+                        std.sys.Net.send(c, b"GET /repo?ref=next HTTP/1.1\r\nHost: localhost\r\n\r\n")?
+                        let r2: str = read_one_response_str(c, mut rx)?
+                        assert r2.starts_with("HTTP/1.1 200 OK")
+                        assert r2.contains("X-Cache: MISS\r\n")
+                        assert r2.ends_with("\r\n\r\n<h1>MISS next</h1>")
+                    }
+
+                    // 2. Prebuilt wire with Connection: close patches response header cleanly
+                    {
+                        let c: std.os.Fd = std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 2i64, nsec: 0i64 }))?
+                        defer { std.sys.Net.close(move c) ?? () }
+                        std.sys.Net.send(c, b"GET /repo?ref=dev HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")?
+                        let r: str = read_one_response_str(c, mut rx)?
+                        assert r.contains("Connection: close\r\n")
+                        assert r.ends_with("\r\n\r\n<h1>ISG dev</h1>")
+                    }
+
+                    // 3. Large 16 KiB binary POST body echo (raw bytes 0..=255)
+                    {
+                        let c: std.os.Fd = std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 2i64, nsec: 0i64 }))?
+                        defer { std.sys.Net.close(move c) ?? () }
+                        let payload_len: u64 = 16384u64
+                        let bin: Vec<u8> = Vec.with_capacity(payload_len)
+                        for i in 0..payload_len {
+                            bin.push((i % 256u64).to_u8())
+                        }
+                        let req: std.bytes.Bytes = std.bytes.Bytes.with_capacity(payload_len + 128u64)
+                        req.push_str("POST /echo HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/octet-stream\r\nContent-Length: 16384\r\n\r\n")
+                        req.push_bytes(bin.view_of())
+                        std.sys.Net.send(c, req.view_of())?
+                        let resp: Vec<u8> = read_one_response_bytes(c, mut rx)?
+                        let sep: u64 = find_head_sep(resp.view_of())
+                        assert sep < resp.len()
+                        let body_start: u64 = sep + 4u64
+                        assert resp.len() - body_start == payload_len
+                        for i in 0..payload_len {
+                            assert resp[body_start + i] == bin[i]
+                        }
+                    }
+
+                    // 4. Transfer-Encoding: chunked split across multiple TCP writes
+                    {
+                        let c: std.os.Fd = std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 2i64, nsec: 0i64 }))?
+                        defer { std.sys.Net.close(move c) ?? () }
+                        std.sys.Net.send(c, b"POST /echo HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhe")?
+                        std.sys.Clock.sleep(std.time.millis(10i64))
+                        std.sys.Net.send(c, b"llo\r\n6\r\n-pack")?
+                        std.sys.Clock.sleep(std.time.millis(10i64))
+                        std.sys.Net.send(c, b"!\r\n0\r\n\r\n")?
+                        let r: str = read_one_response_str(c, mut rx)?
+                        assert r.starts_with("HTTP/1.1 200 OK")
+                        assert r.ends_with("\r\n\r\nhello-pack!")
+                    }
+
+                    // 5. Expect: 100-continue handshake
+                    {
+                        let c: std.os.Fd = std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 2i64, nsec: 0i64 }))?
+                        defer { std.sys.Net.close(move c) ?? () }
+                        std.sys.Net.send(c, b"POST /echo HTTP/1.1\r\nHost: localhost\r\nExpect: 100-continue\r\nContent-Length: 4\r\n\r\n")?
+                        rx.clear()
+                        let n1: u64 = std.sys.Net.recv_upto(c, mut rx, 1024u64)?
+                        assert n1 > 0u64
+                        let cont: str = rx.to_str() ?? ""
+                        assert cont == "HTTP/1.1 100 Continue\r\n\r\n"
+                        std.sys.Net.send(c, b"PACK")?
+                        let r: str = read_one_response_str(c, mut rx)?
+                        assert r.starts_with("HTTP/1.1 200 OK")
+                        assert r.ends_with("\r\n\r\nPACK")
+                    }
+
+                    // 6. Content-Encoding: gzip POST transparently decompressed
+                    {
+                        let c: std.os.Fd = std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 2i64, nsec: 0i64 }))?
+                        defer { std.sys.Net.close(move c) ?? () }
+                        let gz: Vec<u8> = std.compress.gzip.compress(b"git-upload-pack-gzip-body")
+                        let req: std.bytes.Bytes = std.bytes.Bytes.new()
+                        req.push_str("POST /echo HTTP/1.1\r\nHost: localhost\r\nContent-Encoding: gzip\r\nContent-Length: ")
+                        req.push_u64(gz.len())
+                        req.push_str("\r\n\r\n")
+                        req.push_bytes(gz.view_of())
+                        std.sys.Net.send(c, req.view_of())?
+                        let r: str = read_one_response_str(c, mut rx)?
+                        assert r.starts_with("HTTP/1.1 200 OK")
+                        assert r.ends_with("\r\n\r\ngit-upload-pack-gzip-body")
+                    }
+
+                    // 7. 413 Payload Too Large (exceeds max_body_bytes = 65536)
+                    {
+                        let c: std.os.Fd = std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 2i64, nsec: 0i64 }))?
+                        defer { std.sys.Net.close(move c) ?? () }
+                        std.sys.Net.send(c, b"POST /echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: 999999\r\n\r\n")?
+                        let r: str = read_one_response_str(c, mut rx)?
+                        assert r.starts_with("HTTP/1.1 413 Payload Too Large")
+                    }
+
+                    // 8. Large response via send_vectored2 (8 KiB)
+                    {
+                        let c: std.os.Fd = std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 2i64, nsec: 0i64 }))?
+                        defer { std.sys.Net.close(move c) ?? () }
+                        std.sys.Net.send(c, b"GET /big HTTP/1.1\r\nHost: localhost\r\n\r\n")?
+                        let resp: Vec<u8> = read_one_response_bytes(c, mut rx)?
+                        let sep: u64 = find_head_sep(resp.view_of())
+                        assert resp.len() - (sep + 4u64) == 8192u64
+                    }
+
+                    // 9. HTTP/1.1 pipelining: 8 requests in 1 write
+                    {
+                        let c: std.os.Fd = std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 2i64, nsec: 0i64 }))?
+                        defer { std.sys.Net.close(move c) ?? () }
+                        let batch: std.bytes.Bytes = std.bytes.Bytes.new()
+                        for _i in 0..8u64 {
+                            batch.push_str("GET /ping HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                        }
+                        std.sys.Net.send(c, batch.view_of())?
+                        rx.clear()
+                        let got: u64 = recv_until_count(c, mut rx, 8u64, "pong")?
+                        assert got == 8u64
+                    }
+
+                    .None
+                } catch {
+                    e => .Some(e),
+                }
+
+                // Allow server reactor to observe final socket closes before snapshot.
+                std.sys.Clock.sleep(std.time.millis(30i64))
+                std.sync.Shared.with(stop) { a => a.store(1u64, .Release) }
+                let _ = std.tasks.Task.join(move server_task)
+
+                if client_err is .Some(e) {
+                    fail e
+                }
+
+                let snap: StatsSnapshot = LiveMetrics.snapshot_shared(metrics, 1u64)
+                assert snap.total_requests == 16u64
+                assert snap.fast_path_hits == 2u64
+                assert snap.pipelined_batches >= 1u64
+                assert snap.bytes_recv > 16384u64
+                assert snap.bytes_sent > 24576u64
+                assert snap.active_conns == 0u64
+            }
+        }
+    }
+}

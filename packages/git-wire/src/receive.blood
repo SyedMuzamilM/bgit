@@ -1,0 +1,113 @@
+namespace git.wire
+
+@derive(Eq, Show)
+pub struct RefUpdateCmd {
+    pub old_oid: git.core.Oid,
+    pub new_oid: git.core.Oid,
+    pub refname: str,
+}
+
+pub struct ReceivePackReq {
+    pub commands: Vec<RefUpdateCmd>,
+    pub pack_bytes: Vec<u8>,
+    pub report_status: bool,
+    pub use_sideband_64k: bool,
+}
+
+@derive(Eq, Show)
+pub struct RefUpdateResult {
+    pub refname: str,
+    pub error: Option<str>,
+}
+
+pub fn parse_receive_pack_req(body: [u8]) -> ReceivePackReq fails { std.Malformed } {
+    let (lines, after_flush) = parse_pkt_until_flush(body, 0)?
+    let commands: Vec<RefUpdateCmd> = []
+    let report_status = false
+    let use_sideband_64k = false
+
+    for i in 0..lines.len() {
+        let bs = lines[i].view_of()
+        let end = trim_trailing_lf(bs)
+        let line = bs[0..end]
+        // Minimum: 40 (old) + 1 (' ') + 40 (new) + 1 (' ') + 1 (refname) = 83
+        if line.len() < 83 || line[40] != ' ' || line[81] != ' ' {
+            fail std.Malformed { at: 0 }
+        }
+        let old_oid = parse_oid_bytes(line, 0)?
+        let new_oid = parse_oid_bytes(line, 41)?
+
+        let nul_pos: u64 = line.len()
+        let found_nul = for j in 82..line.len() {
+            if line[j] == 0u8 {
+                nul_pos = j
+                break true
+            }
+        } else {
+            false
+        }
+        if nul_pos == 82 {
+            fail std.Malformed { at: 82 }
+        }
+        let refname = std.text.from_utf8_slice(line[82..nul_pos])?
+        if i == 0 && found_nul {
+            let pos: u64 = nul_pos + 1
+            while pos < line.len() {
+                while pos < line.len() && line[pos] == ' ' {
+                    pos += 1
+                }
+                let tok_start = pos
+                while pos < line.len() && line[pos] != ' ' {
+                    pos += 1
+                }
+                if pos > tok_start {
+                    let tok = line[tok_start..pos]
+                    if bytes_eq_str(tok, "report-status") {
+                        report_status = true
+                    } else if bytes_eq_str(tok, "side-band-64k") {
+                        use_sideband_64k = true
+                    }
+                }
+            }
+        }
+        commands.push(RefUpdateCmd { old_oid, new_oid, refname })
+    }
+
+    let pack_bytes = copy_slice(body, after_flush, body.len())
+    ReceivePackReq {
+        commands,
+        pack_bytes,
+        report_status,
+        use_sideband_64k,
+    }
+}
+
+pub fn encode_receive_pack_resp(unpack_ok: bool, results: [RefUpdateResult], use_sideband_64k: bool) -> Vec<u8> {
+    let inner = std.bytes.Bytes.new()
+    if unpack_ok {
+        pkt_str("unpack ok\n", mut inner)
+    } else {
+        pkt_str("unpack failed\n", mut inner)
+    }
+    for i in 0..results.len() {
+        let r = results[i]
+        match r.error {
+            .None => {
+                pkt_str("ok ${r.refname}\n", mut inner)
+            },
+            .Some(err) => {
+                pkt_str("ng ${r.refname} ${err}\n", mut inner)
+            },
+        }
+    }
+    pkt_flush(mut inner)
+
+    if use_sideband_64k {
+        let out = std.bytes.Bytes.new()
+        write_sideband_channel1(inner.view_of(), 65515, mut out)
+        pkt_flush(mut out)
+        std.bytes.Bytes.into_vec(move out)
+    } else {
+        std.bytes.Bytes.into_vec(move inner)
+    }
+}

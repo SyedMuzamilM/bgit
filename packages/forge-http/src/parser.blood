@@ -1,0 +1,512 @@
+namespace forge.http
+
+priv const MAX_HEAD_BYTES: u64 = 16384
+pub const DEFAULT_MAX_BODY_BYTES: u64 = 67_108_864u64
+
+priv fn is_tchar(b: u8) -> bool {
+    if b >= 'a' && b <= 'z' { return true }
+    if b >= 'A' && b <= 'Z' { return true }
+    if b >= '0' && b <= '9' { return true }
+    b == '!' || b == '#' || b == '$' || b == '%' || b == '&' || b == '\'' ||
+        b == '*' || b == '+' || b == '-' || b == '.' || b == '^' || b == '_' ||
+        b == '`' || b == '|' || b == '~'
+}
+
+priv fn is_target_char(b: u8) -> bool {
+    b > 32 && b < 127
+}
+
+priv fn is_ows(b: u8) -> bool {
+    b == ' ' || b == '\t'
+}
+
+priv fn contains_ascii_ci(hay: [u8], needle_lower: str) -> bool {
+    let nb: [u8] = needle_lower
+    let nlen: u64 = nb.len()
+    let hlen: u64 = hay.len()
+    if nlen == 0 { return true }
+    if nlen > hlen { return false }
+    let limit: u64 = hlen - nlen
+    let i: u64 = 0
+    while i <= limit {
+        if std.text.ascii_lower(hay[i]) == nb[0] {
+            if std.bytes.eq_ignore_ascii_case(hay, i, i + nlen, needle_lower) {
+                return true
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn parse_u64_strict(bs: [u8]) -> Option<u64> {
+    let n: u64 = bs.len()
+    if n == 0 { return .None }
+    let acc: u64 = 0
+    for i in 0..n {
+        let b: u8 = bs[i]
+        if b < '0' || b > '9' { return .None }
+        let d: u64 = (b - '0').to_u64()
+        let max_div: u64 = (std.u64.MAX - d) / 10
+        if acc > max_div { return .None }
+        acc = acc * 10 + d
+    }
+    .Some(acc)
+}
+
+priv fn hex_digit_val(b: u8) -> i16 {
+    if b >= '0' && b <= '9' { return (b - '0').to_i16() }
+    if b >= 'a' && b <= 'f' { return (b - 'a' + 10).to_i16() }
+    if b >= 'A' && b <= 'F' { return (b - 'A' + 10).to_i16() }
+    -1
+}
+
+/// Scans `buf[from..limit]` using 32-byte SIMD (`std.simd.u8x32`) to find the first `\r` or `\n`.
+/// Returns `limit` if neither byte is found.
+priv fn simd_find_crlf_byte(buf: [u8], from: u64, limit: u64) -> u64 {
+    let cr_v: simd<u8, 32> = std.simd.u8x32.splat('\r')
+    let lf_v: simd<u8, 32> = std.simd.u8x32.splat('\n')
+    let at: u64 = from
+    while at + 32 <= limit {
+        let v: simd<u8, 32> = std.simd.u8x32.load(buf, at)
+        let m: u32 = ((v == cr_v) | (v == lf_v)).bitmask()
+        if m != 0u32 {
+            return at + m.trailing_zeros().to_u64()
+        }
+        at += 32
+    }
+    while at < limit {
+        let b: u8 = buf[at]
+        if b == '\r' || b == '\n' { return at }
+        at += 1
+    }
+    limit
+}
+
+/// Scans `buf[from..limit]` using 32-byte SIMD (`std.simd.u8x32`) to locate `\r\n\r\n`.
+/// Returns the byte offset of the first `\r` in `\r\n\r\n`, or `limit` if not found.
+priv fn simd_find_head_end(buf: [u8], from: u64, limit: u64) -> u64 {
+    if limit < from + 4 { return limit }
+    let cr_v: simd<u8, 32> = std.simd.u8x32.splat('\r')
+    let at: u64 = from
+    while at + 32 <= limit {
+        let v: simd<u8, 32> = std.simd.u8x32.load(buf, at)
+        let m: u32 = (v == cr_v).bitmask()
+        while m != 0u32 {
+            let bit: u32 = m.trailing_zeros()
+            let pos: u64 = at + bit.to_u64()
+            if pos + 3 < limit && buf[pos + 1] == '\n' && buf[pos + 2] == '\r' && buf[pos + 3] == '\n' {
+                return pos
+            }
+            m = m & (m - 1u32)
+        }
+        at += 32
+    }
+    let last: u64 = limit - 4
+    while at <= last {
+        if buf[at] == '\r' && buf[at + 1] == '\n' && buf[at + 2] == '\r' && buf[at + 3] == '\n' {
+            return at
+        }
+        at += 1
+    }
+    limit
+}
+
+/// Checks whether a comma-separated header value contains an exact ASCII case-insensitive token.
+priv fn header_has_token_ci(val: [u8], token_lower: str) -> bool {
+    let n: u64 = val.len()
+    let pos: u64 = 0
+    while pos < n {
+        while pos < n && (is_ows(val[pos]) || val[pos] == ',') {
+            pos += 1
+        }
+        let start: u64 = pos
+        while pos < n && val[pos] != ',' {
+            pos += 1
+        }
+        let end: u64 = pos
+        while end > start && is_ows(val[end - 1]) {
+            end -= 1
+        }
+        if end > start && std.bytes.eq_ignore_ascii_case(val, start, end, token_lower) {
+            return true
+        }
+    }
+    false
+}
+
+/// Parses an HTTP/1.x request head in `buf` with zero heap allocations.
+/// Uses `std.simd.u8x32` to scan line breaks and the `\r\n\r\n` terminator.
+/// Supports `Content-Length`, `Transfer-Encoding: chunked`, `Content-Encoding: gzip`, and `Expect: 100-continue`.
+pub fn parse_request_head(buf: [u8]) -> ParseStatus {
+    let len: u64 = buf.len()
+    if len == 0 { return .Incomplete }
+    let scan_limit: u64 = if len > MAX_HEAD_BYTES { MAX_HEAD_BYTES } else { len }
+
+    // Locate the first line terminator with SIMD.
+    let req_end: u64 = simd_find_crlf_byte(buf, 0, scan_limit)
+    if req_end == scan_limit {
+        if len >= MAX_HEAD_BYTES { return .Invalid("header too large") }
+        return .Incomplete
+    }
+    if buf[req_end] != '\r' { return .Invalid("bare LF in request line") }
+    if req_end + 1 >= scan_limit {
+        if len >= MAX_HEAD_BYTES { return .Invalid("header too large") }
+        return .Incomplete
+    }
+    if buf[req_end + 1] != '\n' { return .Invalid("bare CR in request line") }
+
+    // Parse method.
+    let sp1: u64 = 0
+    while sp1 < req_end && buf[sp1] != ' ' {
+        if !is_tchar(buf[sp1]) { return .Invalid("invalid method") }
+        sp1 += 1
+    }
+    if sp1 == 0 || sp1 >= req_end { return .Invalid("invalid request line") }
+    let method: Method = Method.from_bytes(buf[0..sp1])
+
+    // Parse request target (path + optional query).
+    let target_start: u64 = sp1 + 1
+    let sp2: u64 = target_start
+    while sp2 < req_end && buf[sp2] != ' ' {
+        if !is_target_char(buf[sp2]) { return .Invalid("invalid request target") }
+        sp2 += 1
+    }
+    if sp2 == target_start || sp2 >= req_end { return .Invalid("invalid request line") }
+    let first_t: u8 = buf[target_start]
+    if first_t != '/' && first_t != '*' { return .Invalid("invalid request target") }
+
+    let q_pos: u64 = target_start
+    while q_pos < sp2 && buf[q_pos] != '?' {
+        q_pos += 1
+    }
+    let path_start: u64 = target_start
+    let path_end: u64 = q_pos
+    let query_start: u64 = if q_pos < sp2 { q_pos + 1 } else { sp2 }
+    let query_end: u64 = sp2
+
+    // Parse HTTP version (must be HTTP/1.0 or HTTP/1.1).
+    let ver_start: u64 = sp2 + 1
+    if req_end - ver_start != 8 { return .Invalid("invalid HTTP version") }
+    if buf[ver_start] != 'H' || buf[ver_start + 1] != 'T' || buf[ver_start + 2] != 'T' ||
+        buf[ver_start + 3] != 'P' || buf[ver_start + 4] != '/' || buf[ver_start + 5] != '1' ||
+        buf[ver_start + 6] != '.' {
+        return .Invalid("unsupported HTTP version")
+    }
+    let minor_b: u8 = buf[ver_start + 7]
+    if minor_b != '0' && minor_b != '1' { return .Invalid("unsupported HTTP version") }
+    let minor_version: u8 = minor_b - '0'
+
+    let headers_start: u64 = req_end + 2
+
+    // Empty headers fast-path: "GET / HTTP/1.1\r\n\r\n".
+    let headers_end: u64 = headers_start
+    let head_len: u64 = 0
+    if headers_start + 1 < scan_limit && buf[headers_start] == '\r' && buf[headers_start + 1] == '\n' {
+        headers_end = headers_start
+        head_len = headers_start + 2
+    } else {
+        if headers_start + 2 > scan_limit {
+            if len >= MAX_HEAD_BYTES { return .Invalid("header too large") }
+            return .Incomplete
+        }
+        let found: u64 = simd_find_head_end(buf, req_end, scan_limit)
+        if found == scan_limit {
+            if len >= MAX_HEAD_BYTES { return .Invalid("header too large") }
+            return .Incomplete
+        }
+        headers_end = found + 2
+        head_len = found + 4
+    }
+
+    if head_len > MAX_HEAD_BYTES { return .Invalid("header too large") }
+
+    // Validate and extract key headers with zero heap allocations.
+    let keep_alive: bool = minor_version == 1
+    let content_length: u64 = 0
+    let has_content_length: bool = false
+    let accept_sse: bool = false
+    let is_chunked: bool = false
+    let is_gzip: bool = false
+    let expect_continue: bool = false
+
+    let pos: u64 = headers_start
+    while pos < headers_end {
+        let line_end: u64 = simd_find_crlf_byte(buf, pos, headers_end)
+        if line_end >= headers_end || buf[line_end] != '\r' || line_end + 1 >= headers_end || buf[line_end + 1] != '\n' {
+            return .Invalid("malformed header line ending")
+        }
+        let colon: u64 = pos
+        while colon < line_end && buf[colon] != ':' {
+            if !is_tchar(buf[colon]) { return .Invalid("invalid header name") }
+            colon += 1
+        }
+        if colon == pos || colon >= line_end { return .Invalid("malformed header line") }
+
+        let val_start: u64 = colon + 1
+        while val_start < line_end && is_ows(buf[val_start]) {
+            val_start += 1
+        }
+        let val_end: u64 = line_end
+        while val_end > val_start && is_ows(buf[val_end - 1]) {
+            val_end -= 1
+        }
+        let name_len: u64 = colon - pos
+        let val_slice: [u8] = buf[val_start..val_end]
+
+        if name_len == 6 {
+            if std.bytes.eq_ignore_ascii_case(buf, pos, colon, "accept") {
+                if contains_ascii_ci(val_slice, "text/event-stream") {
+                    accept_sse = true
+                }
+            } else if std.bytes.eq_ignore_ascii_case(buf, pos, colon, "expect") {
+                if header_has_token_ci(val_slice, "100-continue") {
+                    expect_continue = true
+                }
+            }
+        } else if name_len == 10 && std.bytes.eq_ignore_ascii_case(buf, pos, colon, "connection") {
+            if header_has_token_ci(val_slice, "close") {
+                keep_alive = false
+            } else if header_has_token_ci(val_slice, "keep-alive") {
+                keep_alive = true
+            }
+        } else if name_len == 14 && std.bytes.eq_ignore_ascii_case(buf, pos, colon, "content-length") {
+            let .Some(cl) = parse_u64_strict(val_slice) else {
+                return .Invalid("invalid content-length")
+            }
+            if has_content_length && cl != content_length {
+                return .Invalid("conflicting content-length")
+            }
+            content_length = cl
+            has_content_length = true
+        } else if name_len == 16 && std.bytes.eq_ignore_ascii_case(buf, pos, colon, "content-encoding") {
+            if header_has_token_ci(val_slice, "gzip") || header_has_token_ci(val_slice, "x-gzip") {
+                is_gzip = true
+            }
+        } else if name_len == 17 && std.bytes.eq_ignore_ascii_case(buf, pos, colon, "transfer-encoding") {
+            if header_has_token_ci(val_slice, "chunked") {
+                is_chunked = true
+            }
+        }
+
+        pos = line_end + 2
+    }
+
+    if is_chunked && has_content_length {
+        return .Invalid("conflicting transfer-encoding and content-length")
+    }
+
+    .Complete(ParsedHead {
+        method: method,
+        path_start: path_start,
+        path_end: path_end,
+        query_start: query_start,
+        query_end: query_end,
+        minor_version: minor_version,
+        keep_alive: keep_alive,
+        content_length: content_length,
+        head_len: head_len,
+        headers_start: headers_start,
+        headers_end: headers_end,
+        accept_sse: accept_sse,
+        is_chunked: is_chunked,
+        is_gzip: is_gzip,
+        expect_continue: expect_continue,
+    })
+}
+
+/// Scans an HTTP/1.1 `Transfer-Encoding: chunked` body starting at `start` with zero allocations.
+/// Used by the Poll reactor to verify completeness before allocating/copying the decoded payload.
+pub fn check_chunked_complete(buf: [u8], start: u64, max_bytes: u64) -> ChunkedCheck {
+    let total: u64 = buf.len()
+    if start >= total { return .Incomplete }
+    let pos: u64 = start
+    let decoded_len: u64 = 0u64
+
+    while true {
+        if pos >= total { return .Incomplete }
+        let line_end: u64 = simd_find_crlf_byte(buf, pos, total)
+        if line_end == total { return .Incomplete }
+        if buf[line_end] != '\r' { return .Invalid("bare LF in chunk size") }
+        if line_end + 1 >= total { return .Incomplete }
+        if buf[line_end + 1] != '\n' { return .Invalid("bare CR in chunk size") }
+
+        let size_end: u64 = pos
+        while size_end < line_end && buf[size_end] != ';' && !is_ows(buf[size_end]) {
+            size_end += 1
+        }
+        if size_end == pos { return .Invalid("empty chunk size") }
+        let chunk_size: u64 = 0u64
+        for i in pos..size_end {
+            let d: i16 = hex_digit_val(buf[i])
+            if d < 0 { return .Invalid("invalid hex digit in chunk size") }
+            if chunk_size > (std.u64.MAX >> 4u64) { return .Invalid("chunk size overflow") }
+            chunk_size = (chunk_size << 4u64) | d.to_u64()
+        }
+        // Validate remaining characters before CRLF are optional OWS or `;chunk-ext`.
+        let chk: u64 = size_end
+        while chk < line_end && is_ows(buf[chk]) {
+            chk += 1
+        }
+        if chk < line_end && buf[chk] != ';' {
+            return .Invalid("invalid trailing byte in chunk size line")
+        }
+
+        pos = line_end + 2
+
+        if chunk_size == 0u64 {
+            // Skip optional trailer fields until an empty line (\r\n).
+            while true {
+                if pos >= total { return .Incomplete }
+                let t_end: u64 = simd_find_crlf_byte(buf, pos, total)
+                if t_end == total { return .Incomplete }
+                if buf[t_end] != '\r' { return .Invalid("bare LF in chunk trailer") }
+                if t_end + 1 >= total { return .Incomplete }
+                if buf[t_end + 1] != '\n' { return .Invalid("bare CR in chunk trailer") }
+                if t_end == pos {
+                    let consumed: u64 = (t_end + 2) - start
+                    return .Complete { consumed: consumed, decoded_len: decoded_len }
+                }
+                pos = t_end + 2
+            }
+        }
+
+        if chunk_size > max_bytes || decoded_len > max_bytes - chunk_size {
+            return .TooLarge
+        }
+        if pos + chunk_size + 2 > total {
+            return .Incomplete
+        }
+        if buf[pos + chunk_size] != '\r' || buf[pos + chunk_size + 1] != '\n' {
+            return .Invalid("missing CRLF after chunk data")
+        }
+        decoded_len += chunk_size
+        pos += chunk_size + 2
+    }
+    .Incomplete
+}
+
+/// Decodes an HTTP/1.1 `Transfer-Encoding: chunked` body starting at `start`, enforcing `max_bytes`.
+/// Returns `consumed` as the number of wire bytes consumed relative to `start`.
+pub fn decode_chunked_body_bounded(buf: [u8], start: u64, max_bytes: u64) -> ChunkedStatus {
+    let total: u64 = buf.len()
+    if start >= total { return .Incomplete }
+    let pos: u64 = start
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+
+    while true {
+        if pos >= total { return .Incomplete }
+        let line_end: u64 = simd_find_crlf_byte(buf, pos, total)
+        if line_end == total { return .Incomplete }
+        if buf[line_end] != '\r' { return .Invalid("bare LF in chunk size") }
+        if line_end + 1 >= total { return .Incomplete }
+        if buf[line_end + 1] != '\n' { return .Invalid("bare CR in chunk size") }
+
+        let size_end: u64 = pos
+        while size_end < line_end && buf[size_end] != ';' && !is_ows(buf[size_end]) {
+            size_end += 1
+        }
+        if size_end == pos { return .Invalid("empty chunk size") }
+        let chunk_size: u64 = 0u64
+        for i in pos..size_end {
+            let d: i16 = hex_digit_val(buf[i])
+            if d < 0 { return .Invalid("invalid hex digit in chunk size") }
+            if chunk_size > (std.u64.MAX >> 4u64) { return .Invalid("chunk size overflow") }
+            chunk_size = (chunk_size << 4u64) | d.to_u64()
+        }
+        let chk: u64 = size_end
+        while chk < line_end && is_ows(buf[chk]) {
+            chk += 1
+        }
+        if chk < line_end && buf[chk] != ';' {
+            return .Invalid("invalid trailing byte in chunk size line")
+        }
+
+        pos = line_end + 2
+
+        if chunk_size == 0u64 {
+            while true {
+                if pos >= total { return .Incomplete }
+                let t_end: u64 = simd_find_crlf_byte(buf, pos, total)
+                if t_end == total { return .Incomplete }
+                if buf[t_end] != '\r' { return .Invalid("bare LF in chunk trailer") }
+                if t_end + 1 >= total { return .Incomplete }
+                if buf[t_end + 1] != '\n' { return .Invalid("bare CR in chunk trailer") }
+                if t_end == pos {
+                    let consumed: u64 = (t_end + 2) - start
+                    return .Complete { body: std.bytes.Bytes.into_vec(move out), consumed: consumed }
+                }
+                pos = t_end + 2
+            }
+        }
+
+        if chunk_size > max_bytes || out.len() > max_bytes - chunk_size {
+            return .Invalid("chunked payload too large")
+        }
+        if pos + chunk_size + 2 > total {
+            return .Incomplete
+        }
+        if buf[pos + chunk_size] != '\r' || buf[pos + chunk_size + 1] != '\n' {
+            return .Invalid("missing CRLF after chunk data")
+        }
+        out.push_bytes(buf[pos..pos + chunk_size])
+        pos += chunk_size + 2
+    }
+    .Incomplete
+}
+
+/// Decodes an HTTP/1.1 `Transfer-Encoding: chunked` body starting at `start` (up to `DEFAULT_MAX_BODY_BYTES`).
+pub fn decode_chunked_body(buf: [u8], start: u64) -> ChunkedStatus {
+    decode_chunked_body_bounded(buf, start, DEFAULT_MAX_BODY_BYTES)
+}
+
+/// Decompresses a gzip-encoded HTTP request body using pure Blood `std.compress.gzip`.
+/// Returns `.Err("payload too large")` if decompressed size exceeds `max_bytes`.
+pub fn decompress_gzip_body(body: [u8], max_bytes: u64) -> Result<Vec<u8>, str> {
+    try {
+        .Ok(std.compress.gzip.decompress(body, max_bytes)?)
+    } catch {
+        std.compress.gzip.Error.OutputTooLarge => .Err("payload too large"),
+        std.compress.gzip.Error.BadMagic => .Err("invalid gzip magic"),
+        std.compress.gzip.Error.Corrupt => .Err("corrupt gzip stream"),
+        std.compress.gzip.Error.Truncated => .Err("truncated gzip stream"),
+        std.compress.gzip.Error.ChecksumMismatch => .Err("gzip checksum mismatch"),
+    }
+}
+
+/// Finds a header value by lowercase name (case-insensitive ASCII scan) inside a parsed head.
+pub fn find_header_value(buf: [u8], head: ParsedHead, target_lower: str) -> Option<str> {
+    let tb: [u8] = target_lower
+    let tlen: u64 = tb.len()
+    let pos: u64 = head.headers_start
+    let end: u64 = head.headers_end
+    while pos < end {
+        let line_end: u64 = pos
+        while line_end < end && buf[line_end] != '\r' {
+            line_end += 1
+        }
+        let colon: u64 = pos
+        while colon < line_end && buf[colon] != ':' {
+            colon += 1
+        }
+        if colon > pos && colon < line_end && colon - pos == tlen {
+            if std.bytes.eq_ignore_ascii_case(buf, pos, colon, target_lower) {
+                let v_start: u64 = colon + 1
+                while v_start < line_end && is_ows(buf[v_start]) {
+                    v_start += 1
+                }
+                let v_end: u64 = line_end
+                while v_end > v_start && is_ows(buf[v_end - 1]) {
+                    v_end -= 1
+                }
+                return .Some(slice_to_str_lossy(buf[v_start..v_end]))
+            }
+        }
+        if line_end + 1 < end && buf[line_end] == '\r' && buf[line_end + 1] == '\n' {
+            pos = line_end + 2
+        } else {
+            break
+        }
+    }
+    .None
+}

@@ -1,0 +1,346 @@
+namespace forge
+
+@derive(Eq, Show, Copy)
+pub enum GitOp {
+    InfoRefs,
+    UploadPack,
+    ReceivePack,
+}
+
+pub struct GitRoute {
+    pub owner: str,
+    pub repo: str,
+    pub op: GitOp,
+}
+
+priv fn split_clean_path(path: str) -> Option<Vec<str>> {
+    if path.is_empty() || !path.starts_with("/") {
+        return .None
+    }
+    let parts = path[1..path.len()].clone().split("/")
+    let out: Vec<str> = []
+    for i in 0..parts.len() {
+        let seg = parts[i]
+        if seg.is_empty() && i + 1 == parts.len() {
+            continue
+        }
+        if !is_safe_segment(seg) {
+            return .None
+        }
+        out.push(seg.clone())
+    }
+    .Some(out)
+}
+
+/// Matches both `/:owner/:repo.git/...` and `/:owner/:repo/...` safely.
+pub fn parse_git_route(method: forge.http.Method, path: str) -> Option<GitRoute> {
+    let .Some(segs) = split_clean_path(path) else {
+        return .None
+    }
+    if segs.len() < 3 {
+        return .None
+    }
+    let owner = segs[0]
+    if owner == "api" {
+        return .None
+    }
+    let repo = strip_dot_git(segs[1])
+    if !is_safe_segment(owner) || !is_safe_segment(repo) {
+        return .None
+    }
+    if method == .Get && segs.len() == 4 && segs[2] == "info" && segs[3] == "refs" {
+        return .Some(GitRoute { owner: owner.clone(), repo: repo, op: .InfoRefs })
+    }
+    if method == .Post && segs.len() == 3 && segs[2] == "git-upload-pack" {
+        return .Some(GitRoute { owner: owner.clone(), repo: repo, op: .UploadPack })
+    }
+    if method == .Post && segs.len() == 3 && segs[2] == "git-receive-pack" {
+        return .Some(GitRoute { owner: owner.clone(), repo: repo, op: .ReceivePack })
+    }
+    .None
+}
+
+priv fn build_advertisement(r: git.odb.Repo) -> git.wire.RefAdvertisement needs { std.sys.Fs } {
+    let raw_refs = r.list_refs()
+    let refs: Vec<git.wire.AdvRef> = Vec.with_capacity(raw_refs.len())
+    for i in 0..raw_refs.len() {
+        refs.push(git.wire.AdvRef {
+            name: raw_refs[i].name.clone(),
+            oid: raw_refs[i].oid,
+        })
+    }
+    let symref = try {
+        r.head_ref()?
+    } catch {
+        std.sys.IoError { .. } => "refs/heads/main",
+    }
+    let head_symref = if symref.starts_with("refs/") {
+        symref
+    } else {
+        "refs/heads/main"
+    }
+    let head_oid = r.resolve_ref("HEAD")
+    git.wire.RefAdvertisement {
+        head_symref: head_symref,
+        head_oid: head_oid,
+        refs: refs,
+    }
+}
+
+priv fn open_or_init_repo(
+    data_dir: str,
+    store: std.sync.Shared<std.sync.Mutex<forge.db.ForgeStore>>,
+    cache: std.sync.Shared<std.sync.Mutex<forge.cache.IsgCache>>,
+    owner: str,
+    repo_name: str,
+    create_if_missing: bool,
+    now_ms: u64,
+) -> Option<git.odb.Repo> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let git_dir = repo_git_dir(data_dir, owner, repo_name)
+    let head_path = std.path.join(git_dir, "HEAD")
+    if std.sys.Fs.exists(head_path)? {
+        let r = git.odb.Repo.open(git_dir)?
+        return .Some(r)
+    }
+    if !create_if_missing {
+        return .None
+    }
+    let r = git.odb.Repo.init_bare(git_dir)?
+    if store_get_repo(store, owner, repo_name) is .None {
+        let _ = store_create_repo(store, owner, repo_name, "", "main", now_ms)?
+        let _ = cache_invalidate_repo(cache, "__explore__")
+    }
+    .Some(r)
+}
+
+priv fn is_valid_push_ref(refname: str) -> bool {
+    if !refname.starts_with("refs/") || refname.contains("..") {
+        return false
+    }
+    if refname.len() <= 5 {
+        return false
+    }
+    for i in 0..refname.len() {
+        let b = refname.byte(i)
+        if b == 0u8 || b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == '\\' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn handle_info_refs(
+    req: forge.http.Request,
+    route: GitRoute,
+    data_dir: str,
+    store: std.sync.Shared<std.sync.Mutex<forge.db.ForgeStore>>,
+    cache: std.sync.Shared<std.sync.Mutex<forge.cache.IsgCache>>,
+    now_ms: u64,
+) -> forge.http.Response needs { std.sys.Fs } {
+    let service = req.query_param("service") ?? ""
+    if service == "git-upload-pack" {
+        let repo_opt: Option<git.odb.Repo> = try {
+            open_or_init_repo(data_dir, store, cache, route.owner, route.repo, false, now_ms)?
+        } catch {
+            std.sys.IoError { .. } => return forge.http.Response.text(500u16, "storage error"),
+        }
+        let .Some(r) = repo_opt else {
+            return forge.http.Response.not_found()
+        }
+        let adv = build_advertisement(r)
+        let body = git.wire.encode_upload_pack_refs(adv)
+        return forge.http.Response.bytes(
+            200u16,
+            "application/x-git-upload-pack-advertisement",
+            body,
+        ).with_header("Cache-Control", "no-cache")
+    }
+    if service == "git-receive-pack" {
+        let repo_opt: Option<git.odb.Repo> = try {
+            open_or_init_repo(data_dir, store, cache, route.owner, route.repo, true, now_ms)?
+        } catch {
+            std.sys.IoError { .. } => return forge.http.Response.text(500u16, "storage error"),
+        }
+        let .Some(r) = repo_opt else {
+            return forge.http.Response.not_found()
+        }
+        let adv = build_advertisement(r)
+        let body = git.wire.encode_receive_pack_refs(adv)
+        return forge.http.Response.bytes(
+            200u16,
+            "application/x-git-receive-pack-advertisement",
+            body,
+        ).with_header("Cache-Control", "no-cache")
+    }
+    forge.http.Response.text(403u16, "unsupported git service")
+}
+
+priv fn handle_upload_pack(
+    req: forge.http.Request,
+    route: GitRoute,
+    data_dir: str,
+    store: std.sync.Shared<std.sync.Mutex<forge.db.ForgeStore>>,
+    cache: std.sync.Shared<std.sync.Mutex<forge.cache.IsgCache>>,
+    now_ms: u64,
+) -> forge.http.Response needs { std.sys.Fs } {
+    let repo_opt: Option<git.odb.Repo> = try {
+        open_or_init_repo(data_dir, store, cache, route.owner, route.repo, false, now_ms)?
+    } catch {
+        std.sys.IoError { .. } => return forge.http.Response.text(500u16, "storage error"),
+    }
+    let .Some(r) = repo_opt else {
+        return forge.http.Response.not_found()
+    }
+    let up = git.wire.parse_upload_pack_req(req.body.view_of()) catch {
+        std.Malformed { .. } => return forge.http.Response.text(400u16, "invalid upload-pack request"),
+    }
+    let empty_pack: [u8] = []
+    if up.wants.is_empty() {
+        let body = git.wire.encode_upload_pack_resp(empty_pack, up.use_sideband_64k, up.use_sideband)
+        return forge.http.Response.bytes(
+            200u16,
+            "application/x-git-upload-pack-result",
+            body,
+        ).with_header("Cache-Control", "no-cache")
+    }
+    let entries = r.collect_reachable(up.wants.view_of(), up.haves.view_of()) catch {
+        std.sys.IoError { .. } => return forge.http.Response.text(500u16, "object read error"),
+        std.Malformed { .. } => return forge.http.Response.text(400u16, "corrupt object graph"),
+    }
+    let pack = git.core.build_packfile(entries.view_of())
+    let resp_body = git.wire.encode_upload_pack_resp(
+        pack.view_of(),
+        up.use_sideband_64k,
+        up.use_sideband,
+    )
+    forge.http.Response.bytes(
+        200u16,
+        "application/x-git-upload-pack-result",
+        resp_body,
+    ).with_header("Cache-Control", "no-cache")
+}
+
+priv fn handle_receive_pack(
+    req: forge.http.Request,
+    route: GitRoute,
+    data_dir: str,
+    store: std.sync.Shared<std.sync.Mutex<forge.db.ForgeStore>>,
+    cache: std.sync.Shared<std.sync.Mutex<forge.cache.IsgCache>>,
+    now_ms: u64,
+) -> forge.http.Response needs { std.sys.Fs } {
+    let repo_opt: Option<git.odb.Repo> = try {
+        open_or_init_repo(data_dir, store, cache, route.owner, route.repo, true, now_ms)?
+    } catch {
+        std.sys.IoError { .. } => return forge.http.Response.text(500u16, "storage error"),
+    }
+    let .Some(r) = repo_opt else {
+        return forge.http.Response.not_found()
+    }
+    let rc = git.wire.parse_receive_pack_req(req.body.view_of()) catch {
+        std.Malformed { .. } => return forge.http.Response.text(400u16, "invalid receive-pack request"),
+    }
+
+    if rc.pack_bytes.len() > 0 {
+        let unpack_ok: bool = try {
+            let _ = r.ingest_pack(rc.pack_bytes.view_of())?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+            std.Malformed { .. } => false,
+        }
+        if !unpack_ok {
+            let failed_results: Vec<git.wire.RefUpdateResult> = []
+            for i in 0..rc.commands.len() {
+                failed_results.push(git.wire.RefUpdateResult {
+                    refname: rc.commands[i].refname.clone(),
+                    error: .Some("unpack failed"),
+                })
+            }
+            let body = git.wire.encode_receive_pack_resp(false, failed_results.view_of(), rc.use_sideband_64k)
+            return forge.http.Response.bytes(
+                200u16,
+                "application/x-git-receive-pack-result",
+                body,
+            ).with_header("Cache-Control", "no-cache")
+        }
+    }
+
+    let results: Vec<git.wire.RefUpdateResult> = []
+    let any_updated = false
+    for i in 0..rc.commands.len() {
+        let cmd = rc.commands[i]
+        if !is_valid_push_ref(cmd.refname) {
+            results.push(git.wire.RefUpdateResult {
+                refname: cmd.refname.clone(),
+                error: .Some("invalid refname"),
+            })
+            continue
+        }
+        let cur_opt = r.resolve_ref(cmd.refname)
+        let old_matches: bool = if cmd.old_oid.is_zero() {
+            cur_opt.is_none()
+        } else {
+            match cur_opt {
+                .Some(cur) => cur == cmd.old_oid,
+                .None => false,
+            }
+        }
+        if !old_matches {
+            results.push(git.wire.RefUpdateResult {
+                refname: cmd.refname.clone(),
+                error: .Some("stale old oid"),
+            })
+            continue
+        }
+        let ok: bool = try {
+            if cmd.new_oid.is_zero() {
+                r.delete_ref(cmd.refname)?
+            } else {
+                r.update_ref(cmd.refname, cmd.new_oid)?
+            }
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if ok {
+            any_updated = true
+            results.push(git.wire.RefUpdateResult {
+                refname: cmd.refname.clone(),
+                error: .None,
+            })
+        } else {
+            results.push(git.wire.RefUpdateResult {
+                refname: cmd.refname.clone(),
+                error: .Some("ref update failed"),
+            })
+        }
+    }
+
+    if any_updated {
+        let rk = forge.db.make_repo_key(route.owner, route.repo)
+        let _ = cache_invalidate_repo(cache, rk)
+        let _ = cache_invalidate_repo(cache, "__explore__")
+    }
+
+    let resp_body = git.wire.encode_receive_pack_resp(true, results.view_of(), rc.use_sideband_64k)
+    forge.http.Response.bytes(
+        200u16,
+        "application/x-git-receive-pack-result",
+        resp_body,
+    ).with_header("Cache-Control", "no-cache")
+}
+
+pub fn handle_git_http(
+    req: forge.http.Request,
+    route: GitRoute,
+    data_dir: str,
+    store: std.sync.Shared<std.sync.Mutex<forge.db.ForgeStore>>,
+    cache: std.sync.Shared<std.sync.Mutex<forge.cache.IsgCache>>,
+    now_ms: u64,
+) -> forge.http.Response needs { std.sys.Fs } {
+    match route.op {
+        .InfoRefs => handle_info_refs(req, route, data_dir, store, cache, now_ms),
+        .UploadPack => handle_upload_pack(req, route, data_dir, store, cache, now_ms),
+        .ReceivePack => handle_receive_pack(req, route, data_dir, store, cache, now_ms),
+    }
+}

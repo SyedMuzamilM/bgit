@@ -1,0 +1,367 @@
+namespace git.core
+
+@derive(Eq, Show, Copy)
+pub struct Oid {
+    pub bytes: [u8; 20],
+}
+
+impl std.Hash for Oid {
+    @inline
+    @overflow(wrap)
+    fn hash(o: Self) -> u64 {
+        let a = std.bytes.load_u64_le(o.bytes, 0)
+        let b = std.bytes.load_u64_le(o.bytes, 8)
+        let c = std.bytes.load_u32_le(o.bytes, 16).to_u64()
+        (a ^ (b * 0x9e37_79b9_7f4a_7c15u64)) ^ (c * 0xbf58_476d_1ce4_e5b9u64)
+    }
+}
+
+impl std.Ord for Oid {
+    @inline
+    fn cmp(a: Self, b: Self) -> Ordering {
+        for i in 0..20 {
+            let ab = a.bytes[i]
+            let bb = b.bytes[i]
+            if ab < bb { return .Less }
+            if ab > bb { return .Greater }
+        }
+        .Equal
+    }
+
+    @inline
+    fn unordered(_v: Self) -> bool {
+        false
+    }
+}
+
+@derive(Eq, Show, Copy)
+pub enum ObjectKind {
+    Blob,
+    Tree,
+    Commit,
+    Tag,
+}
+
+pub struct LooseObject {
+    pub kind: ObjectKind,
+    pub payload: Vec<u8>,
+}
+
+pub fn ObjectKind.as_str(k: ObjectKind) -> str {
+    match k {
+        .Blob => "blob",
+        .Tree => "tree",
+        .Commit => "commit",
+        .Tag => "tag",
+    }
+}
+
+pub fn ObjectKind.from_bytes(bs: [u8]) -> Option<ObjectKind> {
+    if bs.len() == 4 {
+        if bs[0] == 'b' && bs[1] == 'l' && bs[2] == 'o' && bs[3] == 'b' {
+            return .Some(.Blob)
+        }
+        if bs[0] == 't' && bs[1] == 'r' && bs[2] == 'e' && bs[3] == 'e' {
+            return .Some(.Tree)
+        }
+    } else if bs.len() == 6 {
+        if bs[0] == 'c' && bs[1] == 'o' && bs[2] == 'm' && bs[3] == 'm' && bs[4] == 'i' && bs[5] == 't' {
+            return .Some(.Commit)
+        }
+    } else if bs.len() == 3 {
+        if bs[0] == 't' && bs[1] == 'a' && bs[2] == 'g' {
+            return .Some(.Tag)
+        }
+    }
+    .None
+}
+
+pub fn ObjectKind.pack_type(k: ObjectKind) -> u8 {
+    match k {
+        .Commit => 1u8,
+        .Tree => 2u8,
+        .Blob => 3u8,
+        .Tag => 4u8,
+    }
+}
+
+pub fn ObjectKind.from_pack_type(t: u8) -> Option<ObjectKind> {
+    if t == 1u8 {
+        .Some(.Commit)
+    } else if t == 2u8 {
+        .Some(.Tree)
+    } else if t == 3u8 {
+        .Some(.Blob)
+    } else if t == 4u8 {
+        .Some(.Tag)
+    } else {
+        .None
+    }
+}
+
+pub fn Oid.zero() -> Oid {
+    Oid { bytes: [0u8; 20] }
+}
+
+pub fn Oid.is_zero(o: Oid) -> bool {
+    for i in 0..20 {
+        if o.bytes[i] != 0u8 { return false }
+    }
+    true
+}
+
+priv fn hex_nibble(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' {
+        .Some(b - '0')
+    } else if b >= 'a' && b <= 'f' {
+        .Some(b - 'a' + 10u8)
+    } else if b >= 'A' && b <= 'F' {
+        .Some(b - 'A' + 10u8)
+    } else {
+        .None
+    }
+}
+
+priv fn nibble_to_hex(n: u8) -> u8 {
+    let v = n & 0x0fu8
+    if v < 10u8 { '0' + v } else { 'a' + (v - 10u8) }
+}
+
+pub fn Oid.from_hex(s: str) -> Oid fails { std.Malformed } {
+    if s.len() != 40 {
+        fail std.Malformed { at: s.len() }
+    }
+    let out: [u8; 20] = [0u8; 20]
+    for i in 0..20 {
+        let hi_b = s.byte(i * 2)
+        let lo_b = s.byte(i * 2 + 1)
+        let .Some(hi) = hex_nibble(hi_b) else { fail std.Malformed { at: i * 2 } }
+        let .Some(lo) = hex_nibble(lo_b) else { fail std.Malformed { at: i * 2 + 1 } }
+        out[i] = (hi << 4) | lo
+    }
+    Oid { bytes: out }
+}
+
+pub fn Oid.to_hex(o: Oid) -> str {
+    let out = std.bytes.Bytes.with_capacity(40)
+    for i in 0..20 {
+        let b = o.bytes[i]
+        out.push_byte(nibble_to_hex(b >> 4))
+        out.push_byte(nibble_to_hex(b & 0x0fu8))
+    }
+    out.to_str() catch { std.Malformed { .. } => "" }
+}
+
+pub fn Oid.short_hex(o: Oid) -> str {
+    let out = std.bytes.Bytes.with_capacity(7)
+    for i in 0..3 {
+        let b = o.bytes[i]
+        out.push_byte(nibble_to_hex(b >> 4))
+        out.push_byte(nibble_to_hex(b & 0x0fu8))
+    }
+    out.push_byte(nibble_to_hex(o.bytes[3] >> 4))
+    out.to_str() catch { std.Malformed { .. } => "" }
+}
+
+/// Checks whether `o` begins with the given lowercase/uppercase hex prefix (4..=40 chars).
+pub fn Oid.matches_prefix(o: Oid, prefix_hex: str) -> bool {
+    let n = prefix_hex.len()
+    if n == 0 || n > 40 {
+        return false
+    }
+    let i: u64 = 0
+    while i < n {
+        let .Some(nib) = hex_nibble(prefix_hex.byte(i)) else { return false }
+        let b = o.bytes[i / 2]
+        let actual = if (i & 1) == 0 { b >> 4 } else { b & 0x0fu8 }
+        if actual != nib {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+/// Parses a hex prefix (length 2..=40) into its first byte for loose/pack fanout lookup.
+pub fn parse_hex_prefix_first_byte(prefix_hex: str) -> Option<u8> {
+    if prefix_hex.len() < 2 || prefix_hex.len() > 40 {
+        return .None
+    }
+    for i in 0..prefix_hex.len() {
+        if hex_nibble(prefix_hex.byte(i)).is_none() {
+            return .None
+        }
+    }
+    let .Some(hi) = hex_nibble(prefix_hex.byte(0)) else { return .None }
+    let .Some(lo) = hex_nibble(prefix_hex.byte(1)) else { return .None }
+    .Some((hi << 4) | lo)
+}
+
+/// Writes `"<kind> <len>\0"` into a stack buffer and returns the header byte length.
+/// Max length: 6 ("commit") + 1 (" ") + 20 (u64::MAX digits) + 1 ('\0') = 28 <= 32.
+priv fn write_object_header(kind: ObjectKind, len: u64, mut hdr: [u8; 32]) -> u64 {
+    let ks = kind.as_str()
+    let pos: u64 = 0
+    for i in 0..ks.len() {
+        hdr[pos] = ks.byte(i)
+        pos += 1
+    }
+    hdr[pos] = ' '
+    pos += 1
+    let digits: [u8; 20] = [0u8; 20]
+    let dcount: u64 = 0
+    let v: u64 = len
+    if v == 0 {
+        digits[0] = '0'
+        dcount = 1
+    } else {
+        while v > 0 {
+            digits[dcount] = '0' + (v % 10).to_u8()
+            dcount += 1
+            v /= 10
+        }
+    }
+    let j: u64 = dcount
+    while j > 0 {
+        j -= 1
+        hdr[pos] = digits[j]
+        pos += 1
+    }
+    hdr[pos] = 0u8
+    pos + 1
+}
+
+pub fn Oid.hash_object(kind: ObjectKind, payload: [u8]) -> Oid {
+    let hdr: [u8; 32] = [0u8; 32]
+    let hlen = write_object_header(kind, payload.len(), mut hdr)
+    let h = std.crypto.Sha1.new()
+    h.update(hdr[0..hlen])
+    if payload.len() > 0 {
+        h.update(payload)
+    }
+    Oid { bytes: h.finish() }
+}
+
+priv const MAX_LOOSE_OBJ_SIZE: u64 = 268_435_456
+
+pub fn encode_loose(kind: ObjectKind, payload: [u8]) -> Vec<u8> {
+    let hdr: [u8; 32] = [0u8; 32]
+    let hlen = write_object_header(kind, payload.len(), mut hdr)
+    let raw = std.bytes.Bytes.with_capacity(hlen + payload.len())
+    raw.push_bytes(hdr[0..hlen])
+    if payload.len() > 0 {
+        raw.push_bytes(payload)
+    }
+    // Level 1 matches Git's core.looseCompression fast path while remaining 100% zlib-compatible.
+    std.compress.deflate.deflate_zlib_level(raw.view_of(), 1u8)
+}
+
+/// Parses just the loose object header (`"<kind> <size>\0"`) without inflating the entire payload.
+pub fn peek_loose_header(compressed: [u8]) -> (ObjectKind, u64) fails { std.Malformed } {
+    let out: Vec<u8> = Vec.with_capacity(64)
+    let opts = std.compress.deflate.Options {
+        max_out: 64,
+        max_blocks: std.compress.deflate.DEFAULT_MAX_BLOCKS,
+        size_hint: 64,
+    }
+    let _ = std.compress.deflate.inflate_zlib_prefix_into(compressed, opts, mut out) catch {
+        _ => fail std.Malformed { at: 0 }
+    }
+    let data = out.view_of()
+    let sp: u64 = 0
+    let found_sp = false
+    for i in 0..data.len() {
+        if data[i] == ' ' {
+            sp = i
+            found_sp = true
+            break
+        }
+    }
+    if !found_sp {
+        fail std.Malformed { at: data.len() }
+    }
+    let .Some(kind) = ObjectKind.from_bytes(data[0..sp]) else {
+        fail std.Malformed { at: 0 }
+    }
+    let nul: u64 = sp + 1
+    let found_nul = false
+    for i in (sp + 1)..data.len() {
+        if data[i] == 0u8 {
+            nul = i
+            found_nul = true
+            break
+        }
+    }
+    if !found_nul || nul == sp + 1 {
+        fail std.Malformed { at: sp + 1 }
+    }
+    let size: u64 = 0
+    for i in (sp + 1)..nul {
+        let b = data[i]
+        if b < '0' || b > '9' {
+            fail std.Malformed { at: i }
+        }
+        let digit = (b - '0').to_u64()
+        if size > (std.u64.MAX - digit) / 10 {
+            fail std.Malformed { at: i }
+        }
+        size = size * 10 + digit
+    }
+    (kind, size)
+}
+
+pub fn decode_loose(compressed: [u8]) -> LooseObject fails { std.Malformed } {
+    let opts = std.compress.deflate.Options {
+        max_out: MAX_LOOSE_OBJ_SIZE,
+        max_blocks: std.compress.deflate.DEFAULT_MAX_BLOCKS,
+        size_hint: std.num.min<u64>(compressed.len() * 3, 65_536),
+    }
+    let inflated = std.compress.deflate.inflate_zlib(compressed, opts) catch { _ => fail std.Malformed { at: 0 } }
+    let data = inflated.view_of()
+    let sp: u64 = 0
+    let found_sp = false
+    for i in 0..data.len() {
+        if data[i] == ' ' {
+            sp = i
+            found_sp = true
+            break
+        }
+    }
+    if !found_sp {
+        fail std.Malformed { at: data.len() }
+    }
+    let .Some(kind) = ObjectKind.from_bytes(data[0..sp]) else {
+        fail std.Malformed { at: 0 }
+    }
+    let nul: u64 = sp + 1
+    let found_nul = false
+    for i in (sp + 1)..data.len() {
+        if data[i] == 0u8 {
+            nul = i
+            found_nul = true
+            break
+        }
+    }
+    if !found_nul || nul == sp + 1 {
+        fail std.Malformed { at: sp + 1 }
+    }
+    let size: u64 = 0
+    for i in (sp + 1)..nul {
+        let b = data[i]
+        if b < '0' || b > '9' {
+            fail std.Malformed { at: i }
+        }
+        let digit = (b - '0').to_u64()
+        if size > (std.u64.MAX - digit) / 10 {
+            fail std.Malformed { at: i }
+        }
+        size = size * 10 + digit
+    }
+    let body_start = nul + 1
+    let body_len = data.len() - body_start
+    if body_len != size {
+        fail std.Malformed { at: body_start }
+    }
+    let payload: Vec<u8> = inflated.slice(body_start, data.len())
+    LooseObject { kind, payload }
+}

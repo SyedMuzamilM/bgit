@@ -1,0 +1,15 @@
+Workspace {
+    members: [
+        "packages/spark-core",
+        "packages/git-core",
+        "packages/git-odb",
+        "packages/git-wire",
+        "packages/forge-http",
+        "packages/forge-cache",
+        "packages/forge-db",
+        "packages/forge-ssr",
+        "apps/bgit",
+        "apps/forge",
+        "apps/forge-bench",
+    ]
+}

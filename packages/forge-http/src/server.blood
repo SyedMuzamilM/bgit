@@ -1,0 +1,875 @@
+namespace forge.http
+
+priv const LISTENER_TOKEN: u64 = std.u64.MAX - 1024u64
+priv const POLL_TIMEOUT_NS: u64 = 50_000_000u64
+priv const ONE_SEC_NS: u64 = 1_000_000_000u64
+priv const MAX_FRAME_OVERHEAD: u64 = 1_048_576u64
+priv const MAX_PIPELINE_BATCH: u64 = 256u64
+priv const IDLE_SHRINK_THRESHOLD: u64 = 4_194_304u64
+priv const CONTINUE_100: str = "HTTP/1.1 100 Continue\r\n\r\n"
+
+@derive(Copy)
+pub struct ServerConfig {
+    pub port: u16,
+    pub shards: u64,
+    pub backlog: i32,
+    pub max_conns_per_shard: u64,
+    pub read_buf_size: u64,
+    pub max_body_bytes: u64,
+}
+
+pub fn ServerConfig.default_on(port: u16) -> ServerConfig {
+    ServerConfig {
+        port: port,
+        shards: 4u64,
+        backlog: 4096i32,
+        max_conns_per_shard: 4096u64,
+        read_buf_size: 16384u64,
+        max_body_bytes: DEFAULT_MAX_BODY_BYTES,
+    }
+}
+
+priv struct Conn {
+    raw_fd: i32,
+    active: bool,
+    want_write: bool,
+    close_after_write: bool,
+    sent_continue: bool,
+    rx: std.bytes.Bytes,
+    rx_pos: u64,
+    tx: std.bytes.Bytes,
+    tx_pos: u64,
+}
+
+priv fn Conn.new(raw_fd: i32, rx_cap: u64) -> Conn {
+    Conn {
+        raw_fd: raw_fd,
+        active: true,
+        want_write: false,
+        close_after_write: false,
+        sent_continue: false,
+        rx: std.bytes.Bytes.with_capacity(rx_cap),
+        rx_pos: 0u64,
+        tx: std.bytes.Bytes.with_capacity(rx_cap),
+        tx_pos: 0u64,
+    }
+}
+
+priv fn should_stop(stop_flag: std.sync.Shared<std.sync.Atomic<u64>>) -> bool {
+    std.sync.Shared.with(stop_flag) { a => a.load(.Relaxed) != 0u64 }
+}
+
+priv fn is_would_block(e: std.sys.IoError) -> bool {
+    e.kind == .WouldBlock
+}
+
+priv fn close_conn(mut c: Conn, mut poller: std.sys.Poller) needs { std.sys.Net, std.sys.Poll, Metrics } {
+    if !c.active { return }
+    let raw: i32 = c.raw_fd
+    c.active = false
+    c.raw_fd = -1i32
+    c.want_write = false
+    c.close_after_write = false
+    c.sent_continue = false
+    c.rx.clear()
+    c.rx_pos = 0u64
+    c.tx.clear()
+    c.tx_pos = 0u64
+    if raw >= 0i32 {
+        std.sys.Poll.deregister(mut poller, raw) ?? ()
+        std.sys.Net.close(std.os.from_raw(raw)) ?? ()
+    }
+    Metrics.on_conn_close()
+}
+
+priv fn close_all_conns(mut conns: Vec<Conn>, mut poller: std.sys.Poller) needs { std.sys.Net, std.sys.Poll, Metrics } {
+    let n: u64 = conns.len()
+    for i in 0..n {
+        if conns[i].active {
+            close_conn(mut conns[i], mut poller)
+        }
+    }
+}
+
+priv fn flush_tx(mut c: Conn) -> (u64, bool) needs { std.sys.Net } {
+    let sent_total: u64 = 0u64
+    let fd: std.os.Fd = std.os.from_raw(c.raw_fd)
+    let dead: bool = false
+    while c.tx_pos < c.tx.len() {
+        let res: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Net.send_from(fd, c.tx, c.tx_pos)?)
+        } catch {
+            e => .Err(e),
+        }
+        match res {
+            .Ok(n) => {
+                if n == 0u64 {
+                    break
+                }
+                c.tx_pos += n
+                sent_total += n
+            },
+            .Err(e) => {
+                if is_would_block(e) {
+                    break
+                }
+                dead = true
+                break
+            },
+        }
+    }
+    let _back: i32 = std.os.into_raw(move fd)
+    if c.tx_pos >= c.tx.len() {
+        c.tx.clear()
+        c.tx_pos = 0u64
+    }
+    (sent_total, dead)
+}
+
+/// Sends `a` then `b` directly via `writev` (`send_vectored2`).
+/// On partial write or `WouldBlock`, spills only the unsent remainder into `c.tx`.
+/// Returns `(bytes_sent, dead)`.
+priv fn send_zero_copy2(mut c: Conn, a: [u8], b: [u8]) -> (u64, bool) needs { std.sys.Net } {
+    let a_len: u64 = a.len()
+    let b_len: u64 = b.len()
+    let total: u64 = a_len + b_len
+    if total == 0u64 {
+        return (0u64, false)
+    }
+    let fd: std.os.Fd = std.os.from_raw(c.raw_fd)
+    let res: Result<u64, std.sys.IoError> = try {
+        .Ok(std.sys.Net.send_vectored2(fd, a, b)?)
+    } catch {
+        e => .Err(e),
+    }
+    let _back: i32 = std.os.into_raw(move fd)
+    match res {
+        .Ok(sent) => {
+            if sent >= total {
+                return (sent, false)
+            }
+            if sent < a_len {
+                c.tx.push_bytes(a[sent..a_len])
+                if b_len > 0u64 {
+                    c.tx.push_bytes(b)
+                }
+            } else {
+                let b_off: u64 = sent - a_len
+                if b_off < b_len {
+                    c.tx.push_bytes(b[b_off..b_len])
+                }
+            }
+            (sent, false)
+        },
+        .Err(e) => {
+            if is_would_block(e) {
+                if a_len > 0u64 {
+                    c.tx.push_bytes(a)
+                }
+                if b_len > 0u64 {
+                    c.tx.push_bytes(b)
+                }
+                (0u64, false)
+            } else {
+                (0u64, true)
+            }
+        },
+    }
+}
+
+priv fn has_complete_request_at(rx: std.bytes.Bytes, pos: u64, max_body: u64) -> bool {
+    let total: u64 = rx.len()
+    if pos >= total { return false }
+    let avail: u64 = total - pos
+    let view: [u8] = rx.view_range(pos, total)
+    match parse_request_head(view) {
+        .Complete(head) => {
+            if head.is_chunked {
+                match check_chunked_complete(view, head.head_len, max_body) {
+                    .Complete { consumed: _, decoded_len: _ } => true,
+                    .Incomplete => false,
+                    .TooLarge => true,
+                    .Invalid(_) => true,
+                }
+            } else {
+                if head.content_length > max_body {
+                    return true
+                }
+                let need: u64 = head.head_len + head.content_length
+                avail >= need
+            }
+        },
+        .Incomplete => false,
+        .Invalid(_) => true,
+    }
+}
+
+priv fn send_error_response(
+    mut c: Conn,
+    status: u16,
+    msg: str,
+    date_bytes: [u8],
+    mut head_buf: std.bytes.Bytes,
+) -> (u64, bool) needs { std.sys.Net } {
+    c.close_after_write = true
+    let body: [u8] = msg
+    let empty_extra: [Header] = []
+    if c.tx_pos >= c.tx.len() {
+        head_buf.clear()
+        write_response_head(
+            status,
+            "text/plain; charset=utf-8",
+            empty_extra,
+            body.len(),
+            date_bytes,
+            false,
+            mut head_buf,
+        )
+        return send_zero_copy2(mut c, head_buf.view_of(), body)
+    }
+    write_response_head(
+        status,
+        "text/plain; charset=utf-8",
+        empty_extra,
+        body.len(),
+        date_bytes,
+        false,
+        mut c.tx,
+    )
+    c.tx.push_bytes(body)
+    (0u64, false)
+}
+
+priv fn dispatch_one(
+    rx: std.bytes.Bytes,
+    req_start: u64,
+    head: ParsedHead,
+    decoded_body: Vec<u8>,
+) -> (Response, bool) needs { App } {
+    let path_bs: [u8] = rx.view_range(req_start + head.path_start, req_start + head.path_end)
+    let query_bs: [u8] = rx.view_range(req_start + head.query_start, req_start + head.query_end)
+    if App.fast_static(head.method, path_bs, query_bs) is .Some(fast_resp) {
+        return (fast_resp, true)
+    }
+    let head_slice: [u8] = rx.view_range(req_start, req_start + head.head_len)
+    let req: Request = Request.from_parsed(head_slice, head, decoded_body)
+    if head.is_gzip {
+        req.is_gzip = false
+    }
+    let resp: Response = App.handle(req)
+    (resp, false)
+}
+
+priv fn accept_all(
+    listener: std.os.Fd,
+    mut poller: std.sys.Poller,
+    mut conns: Vec<Conn>,
+    mut free_slots: Vec<u64>,
+    cfg: ServerConfig,
+) needs { std.sys.Net, std.sys.Poll, Metrics } {
+    let read_interest: std.sys.Interest = std.sys.Interest.of(.Readable)
+    while true {
+        let acc: Result<std.os.Fd, std.sys.IoError> = try {
+            .Ok(std.sys.Net.accept_nonblocking(listener)?)
+        } catch {
+            e => .Err(e),
+        }
+        match acc {
+            .Ok(client_fd) => {
+                let slot: u64 = if free_slots.len() > 0u64 {
+                    free_slots.pop() ?? conns.len()
+                } else if conns.len() < cfg.max_conns_per_shard {
+                    let idx: u64 = conns.len()
+                    conns.push(Conn.new(-1i32, cfg.read_buf_size))
+                    conns[idx].active = false
+                    idx
+                } else {
+                    std.sys.Net.close(move client_fd) ?? ()
+                    continue
+                }
+                let raw: i32 = std.os.into_raw(move client_fd)
+                let reg_ok: bool = try {
+                    std.sys.Poll.register(mut poller, raw, std.sys.Token { raw: slot }, read_interest)?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false,
+                }
+                if !reg_ok {
+                    std.sys.Net.close(std.os.from_raw(raw)) ?? ()
+                    free_slots.push(slot)
+                    continue
+                }
+                conns[slot].raw_fd = raw
+                conns[slot].active = true
+                conns[slot].want_write = false
+                conns[slot].close_after_write = false
+                conns[slot].sent_continue = false
+                conns[slot].rx.clear()
+                conns[slot].rx_pos = 0u64
+                conns[slot].tx.clear()
+                conns[slot].tx_pos = 0u64
+                Metrics.on_conn_open()
+            },
+            .Err(e) => {
+                if is_would_block(e) {
+                    break
+                }
+                break
+            },
+        }
+    }
+}
+
+priv fn update_interest(
+    mut c: Conn,
+    slot: u64,
+    mut poller: std.sys.Poller,
+) -> bool needs { std.sys.Net, std.sys.Poll, Metrics } {
+    let need_write: bool = c.tx_pos < c.tx.len()
+    if need_write {
+        if !c.want_write {
+            let rw: std.sys.Interest = std.sys.Interest.of(.Readable).with(.Writable)
+            let ok: bool = try {
+                std.sys.Poll.modify(mut poller, c.raw_fd, std.sys.Token { raw: slot }, rw)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            if !ok {
+                close_conn(mut c, mut poller)
+                return false
+            }
+            c.want_write = true
+        }
+        true
+    } else {
+        if c.close_after_write {
+            close_conn(mut c, mut poller)
+            return false
+        }
+        if c.want_write {
+            let ro: std.sys.Interest = std.sys.Interest.of(.Readable)
+            let ok: bool = try {
+                std.sys.Poll.modify(mut poller, c.raw_fd, std.sys.Token { raw: slot }, ro)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            if !ok {
+                close_conn(mut c, mut poller)
+                return false
+            }
+            c.want_write = false
+        }
+        true
+    }
+}
+
+priv fn handle_client_event(
+    mut c: Conn,
+    slot: u64,
+    ev: std.sys.PollEvent,
+    mut poller: std.sys.Poller,
+    date_bytes: [u8],
+    mut head_buf: std.bytes.Bytes,
+    cfg: ServerConfig,
+) -> bool needs { std.sys.Net, std.sys.Poll, App, Metrics } {
+    if !c.active { return false }
+
+    let total_recv: u64 = 0u64
+    let total_sent: u64 = 0u64
+    let dead: bool = false
+    let peer_eof: bool = false
+    let max_body: u64 = if cfg.max_body_bytes == 0u64 { DEFAULT_MAX_BODY_BYTES } else { cfg.max_body_bytes }
+    let max_rx_limit: u64 = if max_body > std.u64.MAX - MAX_FRAME_OVERHEAD {
+        std.u64.MAX
+    } else {
+        max_body + MAX_FRAME_OVERHEAD
+    }
+
+    // Flush any pending outbound bytes first when writable.
+    if ev.writable && c.tx_pos < c.tx.len() {
+        let (s, d) = flush_tx(mut c)
+        total_sent += s
+        if d { dead = true }
+    }
+
+    if !dead && ev.readable {
+        let fd: std.os.Fd = std.os.from_raw(c.raw_fd)
+        let read_budget: u64 = cfg.read_buf_size
+        while true {
+            let rx_used: u64 = c.rx.len() - c.rx_pos
+            if rx_used >= max_rx_limit {
+                dead = true
+                break
+            }
+            let res: Result<u64, std.sys.IoError> = try {
+                .Ok(std.sys.Net.recv_upto(fd, mut c.rx, read_budget)?)
+            } catch {
+                e => .Err(e),
+            }
+            match res {
+                .Ok(n) => {
+                    if n == 0u64 {
+                        peer_eof = true
+                        break
+                    }
+                    total_recv += n
+                    if n < read_budget {
+                        break
+                    }
+                },
+                .Err(e) => {
+                    if is_would_block(e) {
+                        break
+                    }
+                    dead = true
+                    break
+                },
+            }
+        }
+        let _back: i32 = std.os.into_raw(move fd)
+    }
+
+    if !dead && c.rx_pos < c.rx.len() {
+        let batch_count: u64 = 0u64
+        while !dead && !c.close_after_write && c.rx_pos < c.rx.len() {
+            let total_rx: u64 = c.rx.len()
+            let avail: u64 = total_rx - c.rx_pos
+            let view: [u8] = c.rx.view_range(c.rx_pos, total_rx)
+            match parse_request_head(view) {
+                .Incomplete => {
+                    break
+                },
+                .Invalid(msg) => {
+                    let (s, d) = send_error_response(mut c, 400u16, msg, date_bytes, mut head_buf)
+                    total_sent += s
+                    if d { dead = true }
+                    break
+                },
+                .Complete(head) => {
+                    let req_start: u64 = c.rx_pos
+                    let keep_alive: bool = head.keep_alive
+
+                    // Fast path: check zero-alloc static/ISG cache for bodyless requests before any body allocation.
+                    if !head.is_chunked && head.content_length == 0u64 {
+                        let path_bs: [u8] = c.rx.view_range(req_start + head.path_start, req_start + head.path_end)
+                        let query_bs: [u8] = c.rx.view_range(req_start + head.query_start, req_start + head.query_end)
+                        if App.fast_static(head.method, path_bs, query_bs) is .Some(fast_resp) {
+                            c.rx_pos += head.head_len
+                            c.sent_continue = false
+                            if !keep_alive {
+                                c.close_after_write = true
+                            }
+                            Metrics.on_request(true)
+                            let tx_empty: bool = c.tx_pos >= c.tx.len()
+                            let more_ready: bool = !c.close_after_write && has_complete_request_at(c.rx, c.rx_pos, max_body)
+                            if batch_count == 0u64 && tx_empty && !more_ready {
+                                match fast_resp.prebuilt_wire {
+                                    .Some(wire) => {
+                                        if keep_alive {
+                                            let empty_b: [u8] = []
+                                            let (s, d) = send_zero_copy2(mut c, wire.view_of(), empty_b)
+                                            total_sent += s
+                                            if d { dead = true }
+                                        } else {
+                                            write_prebuilt_wire(wire.view_of(), false, mut c.tx)
+                                            let (s, d) = flush_tx(mut c)
+                                            total_sent += s
+                                            if d { dead = true }
+                                        }
+                                    },
+                                    .None => {
+                                        head_buf.clear()
+                                        write_response_head(
+                                            fast_resp.status,
+                                            fast_resp.content_type,
+                                            fast_resp.extra_headers.view_of(),
+                                            fast_resp.body.len(),
+                                            date_bytes,
+                                            keep_alive,
+                                            mut head_buf,
+                                        )
+                                        let (s, d) = send_zero_copy2(mut c, head_buf.view_of(), fast_resp.body.view_of())
+                                        total_sent += s
+                                        if d { dead = true }
+                                    },
+                                }
+                                break
+                            }
+                            encode_response(fast_resp, date_bytes, keep_alive, mut c.tx)
+                            batch_count += 1u64
+                            if batch_count >= MAX_PIPELINE_BATCH {
+                                break
+                            }
+                            continue
+                        }
+                    }
+
+                    // Resolve request body (either chunked or Content-Length).
+                    let raw_body: Vec<u8> = Vec.new()
+                    let need: u64 = 0u64
+                    if head.is_chunked {
+                        match check_chunked_complete(view, head.head_len, max_body) {
+                            .Incomplete => {
+                                if head.expect_continue && !c.sent_continue {
+                                    c.sent_continue = true
+                                    let cont_bs: [u8] = CONTINUE_100
+                                    let empty_b: [u8] = []
+                                    let (s, d) = send_zero_copy2(mut c, cont_bs, empty_b)
+                                    total_sent += s
+                                    if d { dead = true }
+                                }
+                                break
+                            },
+                            .TooLarge => {
+                                let (s, d) = send_error_response(mut c, 413u16, "payload too large", date_bytes, mut head_buf)
+                                total_sent += s
+                                if d { dead = true }
+                                break
+                            },
+                            .Invalid(msg) => {
+                                let (s, d) = send_error_response(mut c, 400u16, msg, date_bytes, mut head_buf)
+                                total_sent += s
+                                if d { dead = true }
+                                break
+                            },
+                            .Complete { consumed, decoded_len: _ } => {
+                                match decode_chunked_body_bounded(view, head.head_len, max_body) {
+                                    .Complete { body: b, consumed: _ } => {
+                                        raw_body = b
+                                        need = head.head_len + consumed
+                                    },
+                                    .Incomplete => {
+                                        break
+                                    },
+                                    .Invalid(msg) => {
+                                        let (s, d) = send_error_response(mut c, 400u16, msg, date_bytes, mut head_buf)
+                                        total_sent += s
+                                        if d { dead = true }
+                                        break
+                                    },
+                                }
+                            },
+                        }
+                    } else {
+                        if head.content_length > max_body {
+                            let (s, d) = send_error_response(mut c, 413u16, "payload too large", date_bytes, mut head_buf)
+                            total_sent += s
+                            if d { dead = true }
+                            break
+                        }
+                        need = head.head_len + head.content_length
+                        if avail < need {
+                            if head.expect_continue && !c.sent_continue {
+                                c.sent_continue = true
+                                let cont_bs: [u8] = CONTINUE_100
+                                let empty_b: [u8] = []
+                                let (s, d) = send_zero_copy2(mut c, cont_bs, empty_b)
+                                total_sent += s
+                                if d { dead = true }
+                            }
+                            break
+                        }
+                        if head.content_length > 0u64 {
+                            let b: Vec<u8> = Vec.with_capacity(head.content_length)
+                            let body_start: u64 = req_start + head.head_len
+                            for i in 0..head.content_length {
+                                b.push(c.rx.byte(body_start + i))
+                            }
+                            raw_body = b
+                        }
+                    }
+
+                    c.rx_pos += need
+                    c.sent_continue = false
+                    if !keep_alive {
+                        c.close_after_write = true
+                    }
+
+                    // Transparently decompress Content-Encoding: gzip bodies (e.g. git-upload-pack).
+                    let final_body: Vec<u8> = if head.is_gzip && !raw_body.is_empty() {
+                        match decompress_gzip_body(raw_body.view_of(), max_body) {
+                            .Ok(uncompressed) => uncompressed,
+                            .Err(msg) => {
+                                let status: u16 = if msg == "payload too large" { 413u16 } else { 400u16 }
+                                let (s, d) = send_error_response(mut c, status, msg, date_bytes, mut head_buf)
+                                total_sent += s
+                                if d { dead = true }
+                                break
+                            },
+                        }
+                    } else {
+                        raw_body
+                    }
+
+                    let (resp, fast_hit) = dispatch_one(c.rx, req_start, head, final_body)
+                    Metrics.on_request(fast_hit)
+
+                    let tx_empty: bool = c.tx_pos >= c.tx.len()
+                    let more_ready: bool = !c.close_after_write && has_complete_request_at(c.rx, c.rx_pos, max_body)
+
+                    if batch_count == 0u64 && tx_empty && !more_ready {
+                        match resp.prebuilt_wire {
+                            .Some(wire) => {
+                                if keep_alive {
+                                    let empty_b: [u8] = []
+                                    let (s, d) = send_zero_copy2(mut c, wire.view_of(), empty_b)
+                                    total_sent += s
+                                    if d { dead = true }
+                                } else {
+                                    write_prebuilt_wire(wire.view_of(), false, mut c.tx)
+                                    let (s, d) = flush_tx(mut c)
+                                    total_sent += s
+                                    if d { dead = true }
+                                }
+                            },
+                            .None => {
+                                head_buf.clear()
+                                write_response_head(
+                                    resp.status,
+                                    resp.content_type,
+                                    resp.extra_headers.view_of(),
+                                    resp.body.len(),
+                                    date_bytes,
+                                    keep_alive,
+                                    mut head_buf,
+                                )
+                                let (s, d) = send_zero_copy2(mut c, head_buf.view_of(), resp.body.view_of())
+                                total_sent += s
+                                if d { dead = true }
+                            },
+                        }
+                        break
+                    }
+
+                    encode_response(resp, date_bytes, keep_alive, mut c.tx)
+                    batch_count += 1u64
+                    if batch_count >= MAX_PIPELINE_BATCH {
+                        break
+                    }
+                },
+            }
+        }
+        if !dead && batch_count > 0u64 {
+            if batch_count > 1u64 {
+                Metrics.on_pipeline_batch()
+            }
+            if c.tx_pos < c.tx.len() {
+                let (s, d) = flush_tx(mut c)
+                total_sent += s
+                if d { dead = true }
+            }
+        }
+        if c.rx_pos >= c.rx.len() {
+            c.rx.clear()
+            c.rx_pos = 0u64
+            if c.rx.cap() > IDLE_SHRINK_THRESHOLD {
+                c.rx = std.bytes.Bytes.with_capacity(cfg.read_buf_size)
+            }
+        } else if c.rx_pos > 0u64 {
+            c.rx.consume(c.rx_pos)
+            c.rx_pos = 0u64
+        }
+    }
+
+    if total_recv > 0u64 || total_sent > 0u64 {
+        Metrics.on_bytes(total_recv, total_sent)
+    }
+
+    if dead || (peer_eof && c.tx_pos >= c.tx.len()) {
+        close_conn(mut c, mut poller)
+        return false
+    }
+    if peer_eof || (ev.hangup && c.tx_pos >= c.tx.len() && c.rx_pos >= c.rx.len()) {
+        c.close_after_write = true
+    }
+    if ev.error && !ev.readable && !ev.writable {
+        close_conn(mut c, mut poller)
+        return false
+    }
+    update_interest(mut c, slot, mut poller)
+}
+
+pub fn serve_loop_on(
+    move listener: std.os.Fd,
+    stop_flag: std.sync.Shared<std.sync.Atomic<u64>>,
+    cfg: ServerConfig,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, App, Metrics } fails { std.sys.IoError } {
+    defer { std.sys.Net.close(move listener) ?? () }
+    std.sys.Net.set_nonblocking(listener, true)?
+
+    let poller: std.sys.Poller = std.sys.Poll.open()?
+    defer { std.sys.Poll.close(mut poller) ?? () }
+
+    let l_tok: std.sys.Token = std.sys.Token { raw: LISTENER_TOKEN }
+    std.sys.Poll.register_fd(mut poller, std.os.Fd.borrow(listener), l_tok, std.sys.Interest.of(.Readable))?
+
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(std.sys.POLL_BATCH)
+    let conns: Vec<Conn> = Vec.with_capacity(256u64)
+    let free_slots: Vec<u64> = Vec.with_capacity(256u64)
+    let head_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512u64)
+    let date_cache: DateCache = DateCache.new()
+    let last_date_ns: u64 = std.sys.Clock.now()
+    DateCache.refresh(mut date_cache, std.time.wall_ns() / 1_000_000_000i64)
+
+    while !should_stop(stop_flag) {
+        let count: u64 = try {
+            std.sys.Poll.wait(mut poller, mut events, .Some(POLL_TIMEOUT_NS))?
+        } catch {
+            e => {
+                if e.kind == .Invalid { break }
+                0u64
+            },
+        }
+        let now_ns: u64 = std.sys.Clock.now()
+        if now_ns < last_date_ns || now_ns - last_date_ns >= ONE_SEC_NS {
+            last_date_ns = now_ns
+            DateCache.refresh(mut date_cache, std.time.wall_ns() / 1_000_000_000i64)
+        }
+        if count == 0u64 {
+            continue
+        }
+        for i in 0..count {
+            let ev: std.sys.PollEvent = events[i]
+            let tok: u64 = ev.token.raw
+            if tok == LISTENER_TOKEN {
+                accept_all(listener, mut poller, mut conns, mut free_slots, cfg)
+            } else if tok < conns.len() {
+                if conns[tok].active {
+                    let alive: bool = handle_client_event(
+                        mut conns[tok],
+                        tok,
+                        ev,
+                        mut poller,
+                        date_cache.cached.view_of(),
+                        mut head_buf,
+                        cfg,
+                    )
+                    if !alive {
+                        free_slots.push(tok)
+                    }
+                }
+            }
+        }
+    }
+
+    close_all_conns(mut conns, mut poller)
+}
+
+priv fn atomic_sub_one(s: std.sync.Shared<std.sync.Atomic<u64>>) {
+    std.sync.Shared.with(s) { a => { let _ = a.fetch_sub(1u64, .AcqRel) } }
+}
+
+priv fn atomic_is_nonzero(s: std.sync.Shared<std.sync.Atomic<u64>>) -> bool {
+    std.sync.Shared.with(s) { a => a.load(.Acquire) > 0u64 }
+}
+
+priv fn atomic_set_one(s: std.sync.Shared<std.sync.Atomic<u64>>) {
+    std.sync.Shared.with(s) { a => a.store(1u64, .Release) }
+}
+
+priv fn run_shard(
+    lraw: i32,
+    move s_stop: std.sync.Shared<std.sync.Atomic<u64>>,
+    move s_active: std.sync.Shared<std.sync.Atomic<u64>>,
+    cfg: ServerConfig,
+) needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    App,
+    Metrics,
+} fails { std.sys.IoError } {
+    defer {
+        atomic_sub_one(s_active)
+        std.sync.Shared.release_atomic<u64>(move s_active)
+        std.sync.Shared.release_atomic<u64>(move s_stop)
+    }
+    let lfd: std.os.Fd = std.os.from_raw(lraw)
+    serve_loop_on(move lfd, s_stop, cfg)?
+}
+
+pub fn serve(cfg: ServerConfig) needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Signals,
+    std.tasks.Tasks,
+    std.sys.Stdio,
+    App,
+    Metrics,
+} fails { std.sys.IoError } {
+    let shards: u64 = if cfg.shards == 0u64 { 1u64 } else { cfg.shards }
+    let opts: std.sys.ListenOptions = std.sys.ListenOptions {
+        reuse_addr: true,
+        reuse_port: shards > 1u64,
+        backlog: cfg.backlog,
+    }
+    let addr: std.sys.SocketAddr = std.sys.SocketAddr.unspecified(cfg.port)
+
+    let raw_listeners: Vec<i32> = Vec.with_capacity(shards)
+    for _i in 0..shards {
+        let fd: std.os.Fd = try {
+            std.sys.Net.listen(addr, opts)?
+        } catch {
+            e => {
+                for j in 0..raw_listeners.len() {
+                    std.sys.Net.close(std.os.from_raw(raw_listeners[j])) ?? ()
+                }
+                fail e
+            },
+        }
+        raw_listeners.push(std.os.into_raw(move fd))
+    }
+
+    let sigs: Vec<std.sys.Signal> = Vec.new()
+    sigs.push(.Int)
+    sigs.push(.Term)
+    let watcher: std.sys.SignalWatcher = try {
+        std.sys.Signals.open(sigs)?
+    } catch {
+        e => {
+            for j in 0..raw_listeners.len() {
+                std.sys.Net.close(std.os.from_raw(raw_listeners[j])) ?? ()
+            }
+            fail e
+        },
+    }
+    defer { std.sys.Signals.close(move watcher) ?? () }
+
+    let banner: str = "bloodgit forge.http listening on 0.0.0.0:${cfg.port} (${shards} shard(s), backlog=${cfg.backlog}, max_body=${cfg.max_body_bytes})\n"
+    let banner_bs: [u8] = banner
+    std.sys.Stdio.write_out(banner_bs) ?? ()
+
+    let stop: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic<u64>(0u64)
+    defer std.sync.Shared.release_atomic<u64>(move stop)
+
+    let active_shards: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic<u64>(shards)
+    defer std.sync.Shared.release_atomic<u64>(move active_shards)
+
+    scope {
+        let tasks: Vec<std.tasks.Task<(), std.sys.IoError>> = Vec.new_linear<std.tasks.Task<(), std.sys.IoError>>()
+        for i in 0..shards {
+            let lraw: i32 = raw_listeners[i]
+            let t: std.tasks.Task<(), std.sys.IoError> = fork {
+                let s_stop: std.sync.Shared<std.sync.Atomic<u64>> = stop.share()
+                let s_active: std.sync.Shared<std.sync.Atomic<u64>> = active_shards.share()
+                run_shard(lraw, move s_stop, move s_active, cfg)?
+            }
+            tasks.push_linear(move t)
+        }
+
+        while atomic_is_nonzero(active_shards) {
+            let got: Option<std.sys.Signal> = std.sys.Signals.wait(watcher, .Some(100_000_000u64)) ?? .None
+            if got is .Some(_) {
+                atomic_set_one(stop)
+                break
+            }
+        }
+
+        for t in move tasks {
+            let _ = std.tasks.Task.join(move t)
+        }
+    }
+}

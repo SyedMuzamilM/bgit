@@ -1,0 +1,1284 @@
+namespace bgit
+
+pub fn cmd_branch(ctx: CliCtx, args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let delete_mode = false
+    let force_delete = false
+    let rename_mode = false
+    let show_current = false
+    let list_all = false
+    let list_remotes = false
+    let positional: Vec<str> = []
+
+    for i in 0..args.len() {
+        let a = args[i]
+        if a == "-d" || a == "--delete" {
+            delete_mode = true
+        } else if a == "-D" {
+            delete_mode = true
+            force_delete = true
+        } else if a == "-m" || a == "-M" || a == "--move" {
+            rename_mode = true
+        } else if a == "--show-current" {
+            show_current = true
+        } else if a == "-a" || a == "--all" {
+            list_all = true
+        } else if a == "-r" || a == "--remotes" {
+            list_remotes = true
+        } else if a == "-l" || a == "--list" {
+            // default
+        } else if a.starts_with("-") {
+            std.sys.Stdio.eprintln("bgit branch: unknown option: ${a}")
+            return 1u8
+        } else {
+            positional.push(a.clone())
+        }
+    }
+
+    let .Some(repo) = open_repo_ctx(ctx) else { return 1u8 }
+
+    if show_current {
+        if repo.current_branch() is .Some(b) {
+            return if write_stdout_str("${b}\n") { 0u8 } else { 1u8 }
+        }
+        return 0u8
+    }
+
+    if delete_mode {
+        if positional.is_empty() {
+            std.sys.Stdio.eprintln("bgit branch: branch name required")
+            return 1u8
+        }
+        let cur = repo.current_branch()
+        for i in 0..positional.len() {
+            let name = positional[i]
+            if cur == .Some(name.clone()) {
+                std.sys.Stdio.eprintln("bgit branch: cannot delete checked-out branch '${name}'")
+                return 1u8
+            }
+            let refname = "refs/heads/${name}"
+            let .Some(oid) = repo.resolve_ref(refname) else {
+                std.sys.Stdio.eprintln("bgit branch: branch '${name}' not found")
+                return 1u8
+            }
+            let _ = force_delete
+            let ok = try { repo.delete_ref(refname)?; true } catch { _ => false }
+            if !ok {
+                std.sys.Stdio.eprintln("bgit branch: failed to delete '${name}'")
+                return 1u8
+            }
+            let _ = write_stdout_str("Deleted branch ${name} (was ${oid.short_hex()}).\n")
+        }
+        return 0u8
+    }
+
+    if rename_mode {
+        let (old_name, new_name) = if positional.len() == 1 {
+            let .Some(cur) = repo.current_branch() else {
+                std.sys.Stdio.eprintln("bgit branch: HEAD is detached")
+                return 1u8
+            }
+            (cur, positional[0].clone())
+        } else if positional.len() == 2 {
+            (positional[0].clone(), positional[1].clone())
+        } else {
+            std.sys.Stdio.eprintln("usage: bgit branch -m [<oldbranch>] <newbranch>")
+            return 1u8
+        }
+        let .Some(oid) = repo.resolve_ref("refs/heads/${old_name}") else {
+            std.sys.Stdio.eprintln("bgit branch: branch '${old_name}' not found")
+            return 1u8
+        }
+        let ok = try {
+            repo.update_ref("refs/heads/${new_name}", oid)?
+            if repo.current_branch() == .Some(old_name.clone()) {
+                repo.set_head_symref("refs/heads/${new_name}")?
+            }
+            if old_name != new_name {
+                repo.delete_ref("refs/heads/${old_name}")?
+            }
+            true
+        } catch { _ => false }
+        return if ok { 0u8 } else { 1u8 }
+    }
+
+    // Create branch: `bgit branch <name> [<start-point>]`
+    if positional.len() >= 1 {
+        let name = positional[0]
+        let start = if positional.len() >= 2 { positional[1].clone() } else { "HEAD" }
+        let sess = git.odb.OdbSession.open(repo)
+        defer git.odb.OdbSession.close(move sess)
+        let .Some(oid) = sess.resolve_rev(start) else {
+            std.sys.Stdio.eprintln("bgit branch: not a valid start point: ${start}")
+            return 1u8
+        }
+        let ok = try { repo.update_ref("refs/heads/${name}", oid)?; true } catch { _ => false }
+        if !ok {
+            std.sys.Stdio.eprintln("bgit branch: invalid branch name: ${name}")
+            return 1u8
+        }
+        return 0u8
+    }
+
+    // List branches.
+    let cur = repo.current_branch()
+    let refs = repo.list_all_refs()
+    let use_color = std.sys.Stdio.is_tty(1i32)
+    let out = std.bytes.Bytes.new()
+
+    if !list_remotes {
+        for i in 0..refs.len() {
+            let r = refs[i]
+            if r.name.starts_with("refs/heads/") {
+                let short = r.name[11..r.name.len()]
+                let is_cur = cur == .Some(short.clone())
+                if is_cur {
+                    out.push_str("* ")
+                    if use_color { out.push_str("\x1b[32m") }
+                    out.push_str(short)
+                    if use_color { out.push_str("\x1b[0m") }
+                } else {
+                    out.push_str("  ")
+                    out.push_str(short)
+                }
+                out.push_byte('\n')
+            }
+        }
+    }
+    if list_all || list_remotes {
+        for i in 0..refs.len() {
+            let r = refs[i]
+            if r.name.starts_with("refs/remotes/") {
+                let short = r.name[13..r.name.len()]
+                out.push_str("  ")
+                if use_color { out.push_str("\x1b[31m") }
+                if list_all { out.push_str("remotes/") }
+                out.push_str(short)
+                if use_color { out.push_str("\x1b[0m") }
+                out.push_byte('\n')
+            }
+        }
+    }
+    if write_stdout_bytes(out.view_of()) { 0u8 } else { 1u8 }
+}
+
+priv fn do_checkout_target(
+    ctx: CliCtx,
+    target: str,
+    create_branch: Option<str>,
+    detach: bool,
+    force: bool,
+) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let .Some(repo) = open_repo_ctx(ctx) else { return 1u8 }
+    let sess = git.odb.OdbSession.open(repo)
+    defer git.odb.OdbSession.close(move sess)
+
+    let old_head = sess.resolve_ref("HEAD") ?? git.core.Oid.zero()
+    let prev_label = repo.current_branch() ?? old_head.short_hex()
+
+    let target_oid_opt = sess.resolve_rev(target)
+    let .Some(raw_oid) = target_oid_opt else {
+        std.sys.Stdio.eprintln("bgit: pathspec or revision '${target}' did not match any known ref or commit")
+        return 1u8
+    }
+    let .Some(commit_oid) = sess.peel_to_commit(raw_oid) else {
+        std.sys.Stdio.eprintln("bgit: '${target}' is not a commit")
+        return 1u8
+    }
+    let .Some(tree_oid) = sess.peel_to_tree(commit_oid) else { return 1u8 }
+
+    let checkout_res: Option<Result<(), Vec<str>>> = try {
+        .Some(sess.checkout_tree(tree_oid, force)?)
+    } catch {
+        std.sys.IoError { path, .. } => {
+            std.sys.Stdio.eprintln("bgit: checkout failed: ${path}")
+            .None
+        },
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("bgit: corrupt git object during checkout")
+            .None
+        },
+    }
+    let .Some(cres) = checkout_res else { return 1u8 }
+    if cres is .Err(dirty) {
+        std.sys.Stdio.eprintln("error: Your local changes to the following files would be overwritten by checkout:")
+        for i in 0..dirty.len() {
+            std.sys.Stdio.eprintln("\t${dirty[i]}")
+        }
+        std.sys.Stdio.eprintln("Please commit your changes or stash them before you switch branches.")
+        return 1u8
+    }
+
+    let sig = resolve_signature(repo, ctx)
+    if create_branch is .Some(new_br) {
+        let ok = try {
+            repo.update_ref("refs/heads/${new_br}", commit_oid)?
+            repo.set_head_symref("refs/heads/${new_br}")?
+            true
+        } catch { _ => false }
+        if !ok { return 1u8 }
+        repo.append_reflog("HEAD", old_head, commit_oid, sig, "checkout: moving from ${prev_label} to ${new_br}")
+        std.sys.Stdio.eprintln("Switched to a new branch '${new_br}'")
+        return 0u8
+    }
+
+    let is_local_branch = !detach && repo.resolve_ref("refs/heads/${target}").is_some()
+    if is_local_branch {
+        let ok = try { repo.set_head_symref("refs/heads/${target}")?; true } catch { _ => false }
+        if !ok { return 1u8 }
+        repo.append_reflog("HEAD", old_head, commit_oid, sig, "checkout: moving from ${prev_label} to ${target}")
+        std.sys.Stdio.eprintln("Switched to branch '${target}'")
+    } else {
+        let ok = try { repo.set_head_detached(commit_oid)?; true } catch { _ => false }
+        if !ok { return 1u8 }
+        repo.append_reflog("HEAD", old_head, commit_oid, sig, "checkout: moving from ${prev_label} to ${commit_oid.to_hex()}")
+        std.sys.Stdio.eprintln("HEAD is now at ${commit_oid.short_hex()}")
+    }
+    0u8
+}
+
+priv fn restore_files(ctx: CliCtx, source_opt: Option<str>, staged: bool, worktree: bool, raw_paths: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let .Some(repo) = open_repo_ctx(ctx) else { return 1u8 }
+    let .Some(work_dir) = repo.work_dir else {
+        std.sys.Stdio.eprintln("bgit restore: must be run in a work tree")
+        return 1u8
+    }
+    let sess = git.odb.OdbSession.open(repo)
+    defer git.odb.OdbSession.close(move sess)
+
+    let index = repo.read_index() catch { _ => return 1u8 }
+
+    // Load source tree map if restoring from a commit/ref or `--staged`.
+    let src_map: Map<str, (u32, git.core.Oid)> = Map.new()
+    let use_tree_src = staged || source_opt.is_some()
+    if use_tree_src {
+        let spec = source_opt ?? "HEAD"
+        if sess.resolve_rev(spec) is .Some(oid) {
+            if sess.peel_to_tree(oid) is .Some(toid) {
+                let _ = (try sess.flatten_tree_modes(toid, "", mut src_map)).ok()
+            }
+        }
+    }
+
+    let specs: Vec<str> = []
+    for i in 0..raw_paths.len() {
+        let .Some(rp) = to_repo_rel_path(work_dir, ctx.repo_dir, raw_paths[i]) else { return 1u8 }
+        specs.push(rp)
+    }
+
+    let idx_changed = false
+    if staged {
+        // Restore index entries from source_opt (default HEAD).
+        let pset: Set<str> = Set.new()
+        let sk = src_map.keys_view()
+        for i in 0..sk.len() { if matches_pathspecs(sk[i], specs.view_of()) { pset.insert(sk[i].clone()) } }
+        for i in 0..index.entries.len() { if matches_pathspecs(index.entries[i].path, specs.view_of()) { pset.insert(index.entries[i].path.clone()) } }
+        let pv = pset.items_view()
+        for i in 0..pv.len() {
+            let p = pv[i]
+            match src_map.lookup(p) {
+                .None => {
+                    if index.remove(p) { idx_changed = true }
+                },
+                .Some((mode, oid)) => {
+                    let entry = git.core.IndexEntry {
+                        ctime_s: 0u32, ctime_ns: 0u32, mtime_s: 0u32, mtime_ns: 0u32,
+                        dev: 0u32, ino: 0u32, mode, uid: 0u32, gid: 0u32, file_size: 0u32,
+                        oid, stage: 0u8, path: p.clone(),
+                    }
+                    index.upsert(move entry)
+                    idx_changed = true
+                },
+            }
+        }
+    }
+
+    if worktree {
+        if source_opt.is_some() {
+            let sk = src_map.keys_view()
+            for i in 0..sk.len() {
+                let p = sk[i]
+                if matches_pathspecs(p, specs.view_of()) {
+                    if src_map.lookup(p) is .Some((mode, oid)) {
+                        let _ = (try sess.materialize_file(work_dir, p, mode, oid)).ok()
+                    }
+                }
+            }
+        } else {
+            // Restore working tree files from `.git/index`.
+            let to_restore: Vec<(str, u32, git.core.Oid)> = []
+            for i in 0..index.entries.len() {
+                let e = index.entries[i]
+                if e.stage == 0u8 && matches_pathspecs(e.path, specs.view_of()) {
+                    to_restore.push((e.path.clone(), e.mode, e.oid))
+                }
+            }
+            for i in 0..to_restore.len() {
+                let (p, mode, oid) = to_restore[i]
+                if (try sess.materialize_file(work_dir, p, mode, oid)).ok() is .Some(fresh) {
+                    index.upsert(move fresh)
+                    idx_changed = true
+                }
+            }
+        }
+    }
+
+    if idx_changed {
+        index.sort()
+        let _ = (try repo.write_index(index)).ok()
+    }
+    0u8
+}
+
+pub fn cmd_checkout(ctx: CliCtx, args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let new_br: Option<str> = .None
+    let force = false
+    let detach = false
+    let positional: Vec<str> = []
+    let dash_files: Vec<str> = []
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--" {
+            for j in (i + 1)..args.len() { dash_files.push(args[j].clone()) }
+            break
+        } else if a == "-b" || a == "-B" {
+            if i + 1 >= args.len() {
+                std.sys.Stdio.eprintln("bgit checkout: -b requires a branch name")
+                return 1u8
+            }
+            new_br = .Some(args[i + 1].clone())
+            i += 2
+        } else if a == "-f" || a == "--force" {
+            force = true
+            i += 1
+        } else if a == "--detach" || a == "-d" {
+            detach = true
+            i += 1
+        } else if a.starts_with("-") {
+            std.sys.Stdio.eprintln("bgit checkout: unknown option: ${a}")
+            return 1u8
+        } else {
+            positional.push(a.clone())
+            i += 1
+        }
+    }
+
+    // `bgit checkout [<rev>] -- <files...>`
+    if !dash_files.is_empty() {
+        let src: Option<str> = if positional.len() == 1 { .Some(positional[0].clone()) } else { .None }
+        return restore_files(ctx, src, false, true, dash_files.view_of())
+    }
+    if new_br.is_some() {
+        let start = if positional.len() >= 1 { positional[0].clone() } else { "HEAD" }
+        return do_checkout_target(ctx, start, new_br, detach, force)
+    }
+    if positional.is_empty() {
+        std.sys.Stdio.eprintln("usage: bgit checkout [-b <branch>] <branch-or-commit> | -- <paths...>")
+        return 1u8
+    }
+    do_checkout_target(ctx, positional[0], .None, detach, force)
+}
+
+pub fn cmd_switch(ctx: CliCtx, args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let new_br: Option<str> = .None
+    let detach = false
+    let force = false
+    let positional: Vec<str> = []
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "-c" || a == "-C" || a == "--create" {
+            if i + 1 >= args.len() {
+                std.sys.Stdio.eprintln("bgit switch: -c requires a branch name")
+                return 1u8
+            }
+            new_br = .Some(args[i + 1].clone())
+            i += 2
+        } else if a == "-d" || a == "--detach" {
+            detach = true
+            i += 1
+        } else if a == "-f" || a == "--force" {
+            force = true
+            i += 1
+        } else if a.starts_with("-") {
+            std.sys.Stdio.eprintln("bgit switch: unknown option: ${a}")
+            return 1u8
+        } else {
+            positional.push(a.clone())
+            i += 1
+        }
+    }
+    if new_br.is_some() {
+        let start = if positional.len() >= 1 { positional[0].clone() } else { "HEAD" }
+        return do_checkout_target(ctx, start, new_br, detach, force)
+    }
+    if positional.is_empty() {
+        std.sys.Stdio.eprintln("usage: bgit switch [-c <new-branch>] <branch>")
+        return 1u8
+    }
+    do_checkout_target(ctx, positional[0], .None, detach, force)
+}
+
+pub fn cmd_restore(ctx: CliCtx, args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let staged = false
+    let worktree = false
+    let source: Option<str> = .None
+    let paths: Vec<str> = []
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--" {
+            for j in (i + 1)..args.len() { paths.push(args[j].clone()) }
+            break
+        } else if a == "--staged" || a == "-S" {
+            staged = true
+            i += 1
+        } else if a == "--worktree" || a == "-W" {
+            worktree = true
+            i += 1
+        } else if a == "--source" || a == "-s" {
+            if i + 1 >= args.len() { return 1u8 }
+            source = .Some(args[i + 1].clone())
+            i += 2
+        } else if a.starts_with("--source=") {
+            source = .Some(a[9..a.len()].clone())
+            i += 1
+        } else if a.starts_with("-") {
+            std.sys.Stdio.eprintln("bgit restore: unknown option: ${a}")
+            return 1u8
+        } else {
+            paths.push(a.clone())
+            i += 1
+        }
+    }
+    if paths.is_empty() {
+        std.sys.Stdio.eprintln("usage: bgit restore [--staged] [--source=<rev>] <paths...>")
+        return 1u8
+    }
+    if !staged && !worktree {
+        worktree = true
+    }
+    restore_files(ctx, source, staged, worktree, paths.view_of())
+}
+
+pub fn cmd_reset(ctx: CliCtx, args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let mode = "mixed"
+    let positional: Vec<str> = []
+    let dash_files: Vec<str> = []
+    for i in 0..args.len() {
+        let a = args[i]
+        if a == "--" {
+            for j in (i + 1)..args.len() { dash_files.push(args[j].clone()) }
+            break
+        } else if a == "--soft" {
+            mode = "soft"
+        } else if a == "--mixed" {
+            mode = "mixed"
+        } else if a == "--hard" {
+            mode = "hard"
+        } else if a.starts_with("-") {
+            std.sys.Stdio.eprintln("bgit reset: unknown option: ${a}")
+            return 1u8
+        } else {
+            positional.push(a.clone())
+        }
+    }
+
+    // `bgit reset [HEAD] -- <files...>` or `bgit reset HEAD <file>`
+    if !dash_files.is_empty() {
+        let src: Option<str> = if positional.len() == 1 { .Some(positional[0].clone()) } else { .Some("HEAD") }
+        return restore_files(ctx, src, true, false, dash_files.view_of())
+    }
+    if positional.len() >= 2 && mode == "mixed" {
+        return restore_files(ctx, .Some(positional[0].clone()), true, false, positional[1..positional.len()])
+    }
+
+    let .Some(repo) = open_repo_ctx(ctx) else { return 1u8 }
+    let sess = git.odb.OdbSession.open(repo)
+    defer git.odb.OdbSession.close(move sess)
+
+    // Check if single positional arg is a file path instead of a rev.
+    if positional.len() == 1 && sess.resolve_rev(positional[0]).is_none() {
+        return restore_files(ctx, .Some("HEAD"), true, false, [positional[0].clone()])
+    }
+
+    let target_spec = if positional.len() == 1 { positional[0].clone() } else { "HEAD" }
+    let .Some(raw_oid) = sess.resolve_rev(target_spec) else {
+        std.sys.Stdio.eprintln("bgit reset: unknown revision: ${target_spec}")
+        return 1u8
+    }
+    let .Some(target_oid) = sess.peel_to_commit(raw_oid) else { return 1u8 }
+    let .Some(target_tree) = sess.peel_to_tree(target_oid) else { return 1u8 }
+    let old_head = sess.resolve_ref("HEAD") ?? git.core.Oid.zero()
+
+    let head_ref = repo.head_ref() catch { std.sys.IoError { .. } => "refs/heads/main" }
+    let ok = try {
+        if head_ref.starts_with("refs/") {
+            repo.update_ref(head_ref, target_oid)?
+        } else {
+            repo.set_head_detached(target_oid)?
+        }
+        true
+    } catch { _ => false }
+    if !ok { return 1u8 }
+
+    let sig = resolve_signature(repo, ctx)
+    repo.append_reflog("HEAD", old_head, target_oid, sig.clone(), "reset: moving to ${target_spec}")
+    if head_ref.starts_with("refs/") {
+        repo.append_reflog(head_ref, old_head, target_oid, sig, "reset: moving to ${target_spec}")
+    }
+
+    if mode == "hard" {
+        let _ = (try sess.checkout_tree(target_tree, true)).ok()
+        let obj = sess.read_object(target_oid) catch { _ => return 0u8 }
+        let c = git.core.parse_commit(obj.payload.view_of()) catch { _ => return 0u8 }
+        let _ = write_stdout_str("HEAD is now at ${target_oid.short_hex()} ${c.subject()}\n")
+    } else if mode == "mixed" {
+        // Reset index to target_tree without touching working tree files!
+        let tmap: Map<str, (u32, git.core.Oid)> = Map.new()
+        let _ = (try sess.flatten_tree_modes(target_tree, "", mut tmap)).ok()
+        let entries: Vec<git.core.IndexEntry> = []
+        let keys = tmap.keys_view()
+        for i in 0..keys.len() {
+            let p = keys[i]
+            if tmap.lookup(p) is .Some((m, o)) {
+                entries.push(git.core.IndexEntry {
+                    ctime_s: 0u32, ctime_ns: 0u32, mtime_s: 0u32, mtime_ns: 0u32,
+                    dev: 0u32, ino: 0u32, mode: m, uid: 0u32, gid: 0u32, file_size: 0u32,
+                    oid: o, stage: 0u8, path: p.clone(),
+                })
+            }
+        }
+        let next_idx = git.core.GitIndex { version: 2u32, entries }
+        next_idx.sort()
+        let _ = (try repo.write_index(next_idx)).ok()
+    }
+    0u8
+}
+
+pub fn cmd_merge(ctx: CliCtx, args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let ff_only = false
+    let no_ff = false
+    let squash = false
+    let abort = false
+    let custom_msg: Option<str> = .None
+    let source_opt: Option<str> = .None
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--ff-only" {
+            ff_only = true
+            i += 1
+        } else if a == "--no-ff" {
+            no_ff = true
+            i += 1
+        } else if a == "--squash" {
+            squash = true
+            i += 1
+        } else if a == "--abort" {
+            abort = true
+            i += 1
+        } else if a == "-m" {
+            if i + 1 >= args.len() { return 1u8 }
+            custom_msg = .Some(args[i + 1].clone())
+            i += 2
+        } else if a.starts_with("-") {
+            std.sys.Stdio.eprintln("bgit merge: unknown option: ${a}")
+            return 1u8
+        } else if source_opt.is_none() {
+            source_opt = .Some(a.clone())
+            i += 1
+        } else {
+            i += 1
+        }
+    }
+
+    let .Some(repo) = open_repo_ctx(ctx) else { return 1u8 }
+    let .Some(work_dir) = repo.work_dir else {
+        std.sys.Stdio.eprintln("bgit merge: must be run in a work tree")
+        return 1u8
+    }
+    let sess = git.odb.OdbSession.open(repo)
+    defer git.odb.OdbSession.close(move sess)
+
+    if abort {
+        let _ = (try std.sys.Fs.remove(std.path.join(repo.git_dir, "MERGE_HEAD"))).ok()
+        let _ = (try std.sys.Fs.remove(std.path.join(repo.git_dir, "MERGE_MSG"))).ok()
+        if sess.resolve_ref("HEAD") is .Some(hoid) {
+            if sess.peel_to_tree(hoid) is .Some(htree) {
+                let _ = (try sess.checkout_tree(htree, true)).ok()
+            }
+        }
+        return 0u8
+    }
+
+    let .Some(src_spec) = source_opt else {
+        std.sys.Stdio.eprintln("usage: bgit merge [--ff-only|--no-ff|--squash|--abort] <branch>")
+        return 1u8
+    }
+    let .Some(head_oid) = sess.resolve_ref("HEAD") else {
+        std.sys.Stdio.eprintln("bgit merge: unborn HEAD")
+        return 1u8
+    }
+    let .Some(raw_src) = sess.resolve_rev(src_spec) else {
+        std.sys.Stdio.eprintln("bgit merge: unknown revision: ${src_spec}")
+        return 1u8
+    }
+    let .Some(src_oid) = sess.peel_to_commit(raw_src) else { return 1u8 }
+    if head_oid == src_oid {
+        let _ = write_stdout_str("Already up to date.\n")
+        return 0u8
+    }
+
+    let base_oid = sess.find_merge_base(head_oid, src_oid)
+    if base_oid == .Some(src_oid) {
+        let _ = write_stdout_str("Already up to date.\n")
+        return 0u8
+    }
+
+    let sig = resolve_signature(repo, ctx)
+    let head_ref = repo.head_ref() catch { std.sys.IoError { .. } => "refs/heads/main" }
+
+    // Fast-forward merge!
+    if base_oid == .Some(head_oid) && !no_ff && !squash {
+        let .Some(src_tree) = sess.peel_to_tree(src_oid) else { return 1u8 }
+        let cres = sess.checkout_tree(src_tree, false) catch { _ => return 1u8 }
+        if cres is .Err(dirty) {
+            std.sys.Stdio.eprintln("bgit merge: local changes would be overwritten: ${dirty[0]}")
+            return 1u8
+        }
+        let ok = try {
+            if head_ref.starts_with("refs/") {
+                repo.update_ref(head_ref, src_oid)?
+            } else {
+                repo.set_head_detached(src_oid)?
+            }
+            true
+        } catch { _ => false }
+        if !ok { return 1u8 }
+        repo.append_reflog("HEAD", head_oid, src_oid, sig, "merge ${src_spec}: Fast-forward")
+        let _ = write_stdout_str("Updating ${head_oid.short_hex()}..${src_oid.short_hex()}\nFast-forward\n")
+        return 0u8
+    }
+    if ff_only {
+        std.sys.Stdio.eprintln("fatal: Not possible to fast-forward, aborting.")
+        return 1u8
+    }
+
+    // Full line-level 3-way merge!
+    let base_map: Map<str, (u32, git.core.Oid)> = Map.new()
+    if base_oid is .Some(bo) {
+        if sess.peel_to_tree(bo) is .Some(bt) {
+            let _ = (try sess.flatten_tree_modes(bt, "", mut base_map)).ok()
+        }
+    }
+    let ours_map: Map<str, (u32, git.core.Oid)> = Map.new()
+    if sess.peel_to_tree(head_oid) is .Some(ot) {
+        let _ = (try sess.flatten_tree_modes(ot, "", mut ours_map)).ok()
+    }
+    let theirs_map: Map<str, (u32, git.core.Oid)> = Map.new()
+    if sess.peel_to_tree(src_oid) is .Some(tt) {
+        let _ = (try sess.flatten_tree_modes(tt, "", mut theirs_map)).ok()
+    }
+
+    let pset: Set<str> = Set.new()
+    let ok_keys = ours_map.keys_view()
+    for k in 0..ok_keys.len() { pset.insert(ok_keys[k].clone()) }
+    let tk_keys = theirs_map.keys_view()
+    for k in 0..tk_keys.len() { pset.insert(tk_keys[k].clone()) }
+    let paths: Vec<str> = []
+    let pv = pset.items_view()
+    for k in 0..pv.len() { paths.push(pv[k].clone()) }
+    paths.sort()
+
+    let index = git.core.GitIndex.empty()
+    let conflicts: Vec<str> = []
+    let ours_label = repo.current_branch() ?? "HEAD"
+
+    for k in 0..paths.len() {
+        let p = paths[k]
+        let b_opt = base_map.lookup(p)
+        let o_opt = ours_map.lookup(p)
+        let t_opt = theirs_map.lookup(p)
+        if o_opt == t_opt {
+            if o_opt is .Some((m, oid)) {
+                if (try sess.materialize_file(work_dir, p, m, oid)).ok() is .Some(e) {
+                    index.entries.push(e)
+                }
+            }
+        } else if o_opt == b_opt {
+            match t_opt {
+                .Some((m, oid)) => {
+                    if (try sess.materialize_file(work_dir, p, m, oid)).ok() is .Some(e) {
+                        index.entries.push(e)
+                    }
+                },
+                .None => {
+                    let _ = (try std.sys.Fs.remove(std.path.join(work_dir, p))).ok()
+                },
+            }
+        } else if t_opt == b_opt {
+            match o_opt {
+                .Some((m, oid)) => {
+                    if (try sess.materialize_file(work_dir, p, m, oid)).ok() is .Some(e) {
+                        index.entries.push(e)
+                    }
+                },
+                .None => {
+                    let _ = (try std.sys.Fs.remove(std.path.join(work_dir, p))).ok()
+                },
+            }
+        } else {
+            // Both sides changed — attempt line-level 3-way merge!
+            let base_txt = match b_opt {
+                .Some((_, bo)) => {
+                    let o = sess.read_object(bo) catch { _ => git.core.LooseObject { kind: .Blob, payload: [] } }
+                    std.text.from_utf8_slice(o.payload.view_of()) catch { std.Malformed { .. } => "" }
+                },
+                .None => "",
+            }
+            let ours_txt = match o_opt {
+                .Some((_, oo)) => {
+                    let o = sess.read_object(oo) catch { _ => git.core.LooseObject { kind: .Blob, payload: [] } }
+                    std.text.from_utf8_slice(o.payload.view_of()) catch { std.Malformed { .. } => "" }
+                },
+                .None => "",
+            }
+            let theirs_txt = match t_opt {
+                .Some((_, to)) => {
+                    let o = sess.read_object(to) catch { _ => git.core.LooseObject { kind: .Blob, payload: [] } }
+                    std.text.from_utf8_slice(o.payload.view_of()) catch { std.Malformed { .. } => "" }
+                },
+                .None => "",
+            }
+            let (merged_txt, has_conf) = git.core.merge_3way_text(base_txt, ours_txt, theirs_txt, ours_label, src_spec)
+            let abs = std.path.join(work_dir, p)
+            if (try std.path.parent(abs)).ok() is .Some(par) {
+                let _ = (try std.sys.Fs.make_dir_all(par)).ok()
+            }
+            let mb = std.bytes.of_str(merged_txt)
+            let _ = (try std.sys.Fs.write_atomic(abs, mb.view_of())).ok()
+            if has_conf {
+                conflicts.push(p.clone())
+                // Write conflict stages 1, 2, 3 into `.git/index`!
+                if b_opt is .Some((bm, bo)) {
+                    index.entries.push(git.core.IndexEntry { ctime_s: 0u32, ctime_ns: 0u32, mtime_s: 0u32, mtime_ns: 0u32, dev: 0u32, ino: 0u32, mode: bm, uid: 0u32, gid: 0u32, file_size: 0u32, oid: bo, stage: 1u8, path: p.clone() })
+                }
+                if o_opt is .Some((om, oo)) {
+                    index.entries.push(git.core.IndexEntry { ctime_s: 0u32, ctime_ns: 0u32, mtime_s: 0u32, mtime_ns: 0u32, dev: 0u32, ino: 0u32, mode: om, uid: 0u32, gid: 0u32, file_size: 0u32, oid: oo, stage: 2u8, path: p.clone() })
+                }
+                if t_opt is .Some((tm, to)) {
+                    index.entries.push(git.core.IndexEntry { ctime_s: 0u32, ctime_ns: 0u32, mtime_s: 0u32, mtime_ns: 0u32, dev: 0u32, ino: 0u32, mode: tm, uid: 0u32, gid: 0u32, file_size: 0u32, oid: to, stage: 3u8, path: p.clone() })
+                }
+            } else {
+                if (try repo.stage_file_to_entry(work_dir, p)).ok() is .Some(e) {
+                    index.entries.push(e)
+                }
+            }
+        }
+    }
+
+    index.sort()
+    let _ = (try repo.write_index(index)).ok()
+
+    if conflicts.len() > 0 {
+        let mh = std.bytes.of_str("${src_oid.to_hex()}\n")
+        let _ = (try std.sys.Fs.write_atomic(std.path.join(repo.git_dir, "MERGE_HEAD"), mh.view_of())).ok()
+        for k in 0..conflicts.len() {
+            let _ = write_stdout_str("CONFLICT (content): Merge conflict in ${conflicts[k]}\n")
+        }
+        let _ = write_stdout_str("Automatic merge failed; fix conflicts and then commit the result.\n")
+        return 1u8
+    }
+
+    if squash {
+        let _ = write_stdout_str("Squash commit -- not updating HEAD\nAutomatic squash went well; stopped before committing as requested\n")
+        return 0u8
+    }
+
+    let tree_oid = repo.write_tree_from_index(index) catch { _ => return 1u8 }
+    let merge_msg = custom_msg ?? "Merge branch '${src_spec}' into ${ours_label}\n"
+    let commit = git.core.Commit {
+        tree: tree_oid,
+        parents: [head_oid, src_oid],
+        author: sig.clone(),
+        committer: sig.clone(),
+        message: merge_msg,
+    }
+    let new_oid = repo.write_object(.Commit, git.core.encode_commit(commit).view_of()) catch { _ => return 1u8 }
+    let _ = try {
+        if head_ref.starts_with("refs/") { repo.update_ref(head_ref, new_oid)? } else { repo.set_head_detached(new_oid)? }
+    } catch { _ => {} }
+    repo.append_reflog("HEAD", head_oid, new_oid, sig, "merge ${src_spec}: Merge made by the 'ort' strategy.")
+    let _ = write_stdout_str("Merge made by the 'ort' strategy.\n")
+    0u8
+}
+
+pub fn cmd_tag(ctx: CliCtx, args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let delete_mode = false
+    let annotated = false
+    let msg_opt: Option<str> = .None
+    let positional: Vec<str> = []
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "-d" || a == "--delete" {
+            delete_mode = true
+            i += 1
+        } else if a == "-a" {
+            annotated = true
+            i += 1
+        } else if a == "-m" {
+            if i + 1 >= args.len() { return 1u8 }
+            annotated = true
+            msg_opt = .Some(args[i + 1].clone())
+            i += 2
+        } else if a == "-l" || a == "--list" {
+            i += 1
+        } else if a.starts_with("-") {
+            std.sys.Stdio.eprintln("bgit tag: unknown option: ${a}")
+            return 1u8
+        } else {
+            positional.push(a.clone())
+            i += 1
+        }
+    }
+
+    let .Some(repo) = open_repo_ctx(ctx) else { return 1u8 }
+
+    if delete_mode {
+        for k in 0..positional.len() {
+            let name = positional[k]
+            let refname = "refs/tags/${name}"
+            if repo.resolve_ref(refname).is_none() {
+                std.sys.Stdio.eprintln("bgit tag: tag '${name}' not found")
+                return 1u8
+            }
+            let _ = (try repo.delete_ref(refname)).ok()
+            let _ = write_stdout_str("Deleted tag '${name}'\n")
+        }
+        return 0u8
+    }
+
+    if positional.is_empty() {
+        let refs = repo.list_refs()
+        let out = std.bytes.Bytes.new()
+        for k in 0..refs.len() {
+            if refs[k].name.starts_with("refs/tags/") {
+                out.push_str(refs[k].name[10..refs[k].name.len()])
+                out.push_byte('\n')
+            }
+        }
+        return if write_stdout_bytes(out.view_of()) { 0u8 } else { 1u8 }
+    }
+
+    let tag_name = positional[0]
+    let target_spec = if positional.len() >= 2 { positional[1].clone() } else { "HEAD" }
+    let sess = git.odb.OdbSession.open(repo)
+    defer git.odb.OdbSession.close(move sess)
+    let .Some(target_oid) = sess.resolve_rev(target_spec) else {
+        std.sys.Stdio.eprintln("bgit tag: unknown target: ${target_spec}")
+        return 1u8
+    }
+
+    let final_oid = if annotated {
+        let sig = resolve_signature(repo, ctx)
+        let msg = msg_opt ?? ""
+        let obj = sess.read_object(target_oid) catch { _ => return 1u8 }
+        let tag_body = "object ${target_oid.to_hex()}\ntype ${obj.kind.as_str()}\ntag ${tag_name}\ntagger ${sig.name} <${sig.email}> ${sig.timestamp} ${sig.tz}\n\n${msg}\n"
+        let tb = std.bytes.of_str(tag_body)
+        repo.write_object(.Tag, tb.view_of()) catch { _ => return 1u8 }
+    } else {
+        target_oid
+    }
+    let ok = try { repo.update_ref("refs/tags/${tag_name}", final_oid)?; true } catch { _ => false }
+    if ok { 0u8 } else { 1u8 }
+}
+
+pub fn cmd_stash(ctx: CliCtx, args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let sub = if args.is_empty() { "push" } else { args[0].clone() }
+    let .Some(repo) = open_repo_ctx(ctx) else { return 1u8 }
+    let sess = git.odb.OdbSession.open(repo)
+    defer git.odb.OdbSession.close(move sess)
+
+    if sub == "list" {
+        let entries = repo.read_reflog("refs/stash")
+        let out = std.bytes.Bytes.new()
+        for i in 0..entries.len() {
+            out.push_str("stash@{")
+            out.push_u64(i)
+            out.push_str("}: ")
+            out.push_str(entries[i].message)
+            out.push_byte('\n')
+        }
+        return if write_stdout_bytes(out.view_of()) { 0u8 } else { 1u8 }
+    }
+
+    if sub == "push" || sub == "save" {
+        let msg = ""
+        let k: u64 = 1
+        while k < args.len() {
+            if args[k] == "-m" && k + 1 < args.len() {
+                msg = args[k + 1].clone()
+                k += 2
+            } else {
+                if !args[k].starts_with("-") { msg = args[k].clone() }
+                k += 1
+            }
+        }
+        let sig = resolve_signature(repo, ctx)
+        let res = sess.stash_push(sig, msg) catch { _ => return 1u8 }
+        if res.is_none() {
+            let _ = write_stdout_str("No local changes to save\n")
+            return 0u8
+        }
+        let _ = write_stdout_str("Saved working directory and index state\n")
+        return 0u8
+    }
+
+    if sub == "apply" || sub == "pop" {
+        let .Some(stash_oid) = sess.resolve_ref("refs/stash") else {
+            std.sys.Stdio.eprintln("bgit stash: no stash entries found.")
+            return 1u8
+        }
+        let conflicts = sess.stash_apply(stash_oid) catch { _ => return 1u8 }
+        if !conflicts.is_empty() {
+            for i in 0..conflicts.len() {
+                let _ = write_stdout_str("CONFLICT (content): Merge conflict in ${conflicts[i]}\n")
+            }
+            return 1u8
+        }
+        if sub == "pop" {
+            let _ = (try repo.stash_drop_top()).ok()
+            let _ = write_stdout_str("Dropped refs/stash@{0} (${stash_oid.to_hex()})\n")
+        }
+        return 0u8
+    }
+
+    if sub == "drop" {
+        let dropped = repo.stash_drop_top() catch { _ => false }
+        if !dropped {
+            std.sys.Stdio.eprintln("bgit stash: no stash entries found.")
+            return 1u8
+        }
+        let _ = write_stdout_str("Dropped stash@{0}\n")
+        return 0u8
+    }
+
+    std.sys.Stdio.eprintln("bgit stash: unknown subcommand: ${sub}")
+    1u8
+}
+
+pub fn cmd_blame(ctx: CliCtx, args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if args.is_empty() {
+        std.sys.Stdio.eprintln("usage: bgit blame [<rev>] <file>")
+        return 1u8
+    }
+    let (rev, raw_file) = if args.len() >= 2 {
+        (args[0].clone(), args[1].clone())
+    } else {
+        ("HEAD", args[0].clone())
+    }
+    let .Some(repo) = open_repo_ctx(ctx) else { return 1u8 }
+    let file_rel = if repo.work_dir is .Some(wd) {
+        to_repo_rel_path(wd, ctx.repo_dir, raw_file) ?? raw_file
+    } else {
+        raw_file
+    }
+    let lines = repo.blame_file(rev, file_rel) catch {
+        _ => {
+            std.sys.Stdio.eprintln("bgit blame: failed for ${file_rel}")
+            return 1u8
+        },
+    }
+    let out = std.bytes.Bytes.new()
+    for i in 0..lines.len() {
+        let b = lines[i]
+        out.push_str(b.oid_short)
+        out.push_str(" (")
+        out.push_str(b.author)
+        out.push_byte(' ')
+        out.push_u64(b.line_num)
+        out.push_str(") ")
+        out.push_str(b.text)
+        out.push_byte('\n')
+    }
+    if write_stdout_bytes(out.view_of()) { 0u8 } else { 1u8 }
+}
+
+pub fn cmd_grep(ctx: CliCtx, args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let show_line_nums = false
+    let files_only = false
+    let pattern: Option<str> = .None
+    for i in 0..args.len() {
+        let a = args[i]
+        if a == "-n" || a == "--line-number" {
+            show_line_nums = true
+        } else if a == "-l" || a == "--files-with-matches" {
+            files_only = true
+        } else if a == "-i" || a == "--ignore-case" {
+            // search_code is already case-insensitive
+        } else if !a.starts_with("-") && pattern.is_none() {
+            pattern = .Some(a.clone())
+        }
+    }
+    let .Some(pat) = pattern else {
+        std.sys.Stdio.eprintln("usage: bgit grep [-n] [-l] <pattern>")
+        return 1u8
+    }
+    let .Some(repo) = open_repo_ctx(ctx) else { return 1u8 }
+    let hits = repo.search_code("HEAD", pat, 1000)
+    if hits.is_empty() {
+        return 1u8
+    }
+    let out = std.bytes.Bytes.new()
+    let seen_files: Set<str> = Set.new()
+    for i in 0..hits.len() {
+        let h = hits[i]
+        if files_only {
+            if seen_files.insert(h.path.clone()) {
+                out.push_str(h.path)
+                out.push_byte('\n')
+            }
+        } else {
+            out.push_str(h.path)
+            out.push_byte(':')
+            if show_line_nums {
+                out.push_u64(h.line_num)
+                out.push_byte(':')
+            }
+            out.push_str(h.line_text)
+            out.push_byte('\n')
+        }
+    }
+    if write_stdout_bytes(out.view_of()) { 0u8 } else { 1u8 }
+}
+
+pub fn cmd_config(ctx: CliCtx, args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let global = false
+    let list = false
+    let unset = false
+    let positional: Vec<str> = []
+    for i in 0..args.len() {
+        let a = args[i]
+        if a == "--global" {
+            global = true
+        } else if a == "--local" {
+            global = false
+        } else if a == "-l" || a == "--list" {
+            list = true
+        } else if a == "--unset" {
+            unset = true
+        } else if a == "--get" {
+            // default for 1 arg
+        } else if a.starts_with("-") {
+            std.sys.Stdio.eprintln("bgit config: unknown option: ${a}")
+            return 1u8
+        } else {
+            positional.push(a.clone())
+        }
+    }
+
+    if list {
+        let cfg = if global {
+            if ctx.home_dir is .Some(h) {
+                let t = std.sys.Fs.read_text(std.path.join(h, ".gitconfig")) catch { _ => "" }
+                git.core.parse_config(t)
+            } else {
+                git.core.GitConfig.empty()
+            }
+        } else {
+            let .Some(repo) = open_repo_ctx(ctx) else { return 1u8 }
+            repo.load_effective_config(ctx.home_dir)
+        }
+        let out = std.bytes.Bytes.new()
+        for i in 0..cfg.entries.len() {
+            let e = cfg.entries[i]
+            out.push_str(e.full_key())
+            out.push_byte('=')
+            out.push_str(e.value)
+            out.push_byte('\n')
+        }
+        return if write_stdout_bytes(out.view_of()) { 0u8 } else { 1u8 }
+    }
+
+    if positional.is_empty() {
+        std.sys.Stdio.eprintln("usage: bgit config [--global] [--list|--unset] <key> [<value>]")
+        return 1u8
+    }
+
+    let key = positional[0]
+    if unset {
+        if global {
+            let .Some(h) = ctx.home_dir else { return 1u8 }
+            let p = std.path.join(h, ".gitconfig")
+            let t = std.sys.Fs.read_text(p) catch { _ => "" }
+            let cfg = git.core.parse_config(t)
+            let _ = cfg.unset(key)
+            let b = std.bytes.of_str(cfg.to_text())
+            let ok = try { std.sys.Fs.write_atomic(p, b.view_of())?; true } catch { _ => false }
+            return if ok { 0u8 } else { 1u8 }
+        }
+        let .Some(repo) = open_repo_ctx(ctx) else { return 1u8 }
+        let cfg = repo.read_config()
+        let _ = cfg.unset(key)
+        let ok = try { repo.write_config(cfg)?; true } catch { _ => false }
+        return if ok { 0u8 } else { 1u8 }
+    }
+
+    if positional.len() == 1 {
+        let val_opt: Option<str> = if global {
+            if ctx.home_dir is .Some(h) {
+                let t = std.sys.Fs.read_text(std.path.join(h, ".gitconfig")) catch { _ => "" }
+                git.core.parse_config(t).get(key)
+            } else {
+                .None
+            }
+        } else {
+            let .Some(repo) = open_repo_ctx(ctx) else { return 1u8 }
+            repo.load_effective_config(ctx.home_dir).get(key)
+        }
+        let .Some(v) = val_opt else { return 1u8 }
+        return if write_stdout_str("${v}\n") { 0u8 } else { 1u8 }
+    }
+
+    let val = positional[1]
+    if global {
+        let .Some(h) = ctx.home_dir else { return 1u8 }
+        let p = std.path.join(h, ".gitconfig")
+        let t = std.sys.Fs.read_text(p) catch { _ => "" }
+        let cfg = git.core.parse_config(t)
+        if !cfg.set(key, val) { return 1u8 }
+        let b = std.bytes.of_str(cfg.to_text())
+        let ok = try { std.sys.Fs.write_atomic(p, b.view_of())?; true } catch { _ => false }
+        return if ok { 0u8 } else { 1u8 }
+    }
+    let .Some(repo) = open_repo_ctx(ctx) else { return 1u8 }
+    let cfg = repo.read_config()
+    if !cfg.set(key, val) { return 1u8 }
+    let ok = try { repo.write_config(cfg)?; true } catch { _ => false }
+    if ok { 0u8 } else { 1u8 }
+}
+
+pub fn cmd_remote(ctx: CliCtx, args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let .Some(repo) = open_repo_ctx(ctx) else { return 1u8 }
+    let cfg = repo.read_config()
+
+    if args.is_empty() || args[0] == "-v" || args[0] == "--verbose" {
+        let verbose = args.len() > 0
+        let names = cfg.subsections("remote")
+        let out = std.bytes.Bytes.new()
+        for i in 0..names.len() {
+            let n = names[i]
+            if verbose {
+                let url = cfg.get("remote.${n}.url") ?? ""
+                out.push_str("${n}\t${url} (fetch)\n${n}\t${url} (push)\n")
+            } else {
+                out.push_str("${n}\n")
+            }
+        }
+        return if write_stdout_bytes(out.view_of()) { 0u8 } else { 1u8 }
+    }
+
+    let sub = args[0]
+    if sub == "add" && args.len() == 3 {
+        let name = args[1]
+        let url = args[2]
+        let _ = cfg.set("remote.${name}.url", url)
+        let _ = cfg.set("remote.${name}.fetch", "+refs/heads/*:refs/remotes/${name}/*")
+        let ok = try { repo.write_config(cfg)?; true } catch { _ => false }
+        return if ok { 0u8 } else { 1u8 }
+    }
+    if (sub == "remove" || sub == "rm") && args.len() == 2 {
+        let name = args[1]
+        if !cfg.remove_section("remote", .Some(name.clone())) {
+            std.sys.Stdio.eprintln("bgit remote: no such remote: ${name}")
+            return 1u8
+        }
+        let ok = try { repo.write_config(cfg)?; true } catch { _ => false }
+        return if ok { 0u8 } else { 1u8 }
+    }
+    if sub == "get-url" && args.len() == 2 {
+        let .Some(url) = cfg.get("remote.${args[1]}.url") else { return 1u8 }
+        return if write_stdout_str("${url}\n") { 0u8 } else { 1u8 }
+    }
+    if sub == "set-url" && args.len() == 3 {
+        let _ = cfg.set("remote.${args[1]}.url", args[2])
+        let ok = try { repo.write_config(cfg)?; true } catch { _ => false }
+        return if ok { 0u8 } else { 1u8 }
+    }
+    std.sys.Stdio.eprintln("usage: bgit remote [-v | add <name> <url> | remove <name> | get-url <name> | set-url <name> <url>]")
+    1u8
+}
+
+pub fn cmd_clean(ctx: CliCtx, args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let dry_run = false
+    let force = false
+    for i in 0..args.len() {
+        let a = args[i]
+        if a == "-n" || a == "--dry-run" { dry_run = true }
+        else if a == "-f" || a == "--force" { force = true }
+        else if a == "-fd" || a == "-df" { force = true }
+        else if a == "-nd" || a == "-dn" { dry_run = true }
+        else if a == "-d" { }
+    }
+    if !dry_run && !force {
+        std.sys.Stdio.eprintln("fatal: clean requires -f or -n")
+        return 1u8
+    }
+    let .Some(repo) = open_repo_ctx(ctx) else { return 1u8 }
+    let .Some(work_dir) = repo.work_dir else { return 1u8 }
+    let sess = git.odb.OdbSession.open(repo)
+    defer git.odb.OdbSession.close(move sess)
+    let st = sess.status(ctx.home_dir, true) catch { _ => return 1u8 }
+    let out = std.bytes.Bytes.new()
+    for i in 0..st.untracked.len() {
+        let p = st.untracked[i]
+        if dry_run {
+            out.push_str("Would remove ${p}\n")
+        } else {
+            let _ = (try std.sys.Fs.remove(std.path.join(work_dir, p))).ok()
+            out.push_str("Removing ${p}\n")
+        }
+    }
+    if write_stdout_bytes(out.view_of()) { 0u8 } else { 1u8 }
+}
+
+pub fn cmd_reflog(ctx: CliCtx, args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let refname = "HEAD"
+    let max_count: u64 = 50
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "show" {
+            i += 1
+        } else if a == "-n" && i + 1 < args.len() {
+            max_count = std.num.parse_u64(args[i + 1]) catch { _ => 50 }
+            i += 2
+        } else if !a.starts_with("-") {
+            refname = a.clone()
+            i += 1
+        } else {
+            i += 1
+        }
+    }
+    let .Some(repo) = open_repo_ctx(ctx) else { return 1u8 }
+    let entries = repo.read_reflog(refname)
+    let lim = std.num.min<u64>(entries.len(), max_count)
+    let out = std.bytes.Bytes.new()
+    for k in 0..lim {
+        let e = entries[k]
+        out.push_str("${e.new_oid.short_hex()} ${refname}@{${k}}: ${e.message}\n")
+    }
+    if write_stdout_bytes(out.view_of()) { 0u8 } else { 1u8 }
+}
+
+pub fn cmd_repack(ctx: CliCtx) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let .Some(repo) = open_repo_ctx(ctx) else { return 1u8 }
+    let res: Option<(git.core.Oid, u64)> = try { .Some(repo.repack()?) } catch { _ => .None }
+    let .Some((pack_oid, count)) = res else {
+        std.sys.Stdio.eprintln("bgit repack: failed")
+        return 1u8
+    }
+    if write_stdout_str("Packed ${count} objects into pack-${pack_oid.to_hex()}.pack\n") { 0u8 } else { 1u8 }
+}

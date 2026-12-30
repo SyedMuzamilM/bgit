@@ -1,0 +1,2452 @@
+namespace forge.ssr
+
+/// Pure view model for a user profile page.
+pub struct UserView {
+    pub username: str,
+    pub display_name: str,
+    pub bio: str,
+    pub location: str,
+    pub website: str,
+}
+
+/// Pure view model for an organization summary or profile banner.
+pub struct OrgView {
+    pub slug: str,
+    pub display_name: str,
+    pub description: str,
+    pub website: str,
+    pub member_count: u64,
+    pub repo_count: u64,
+}
+
+/// Pure view model for an organization member card.
+pub struct OrgMemberView {
+    pub username: str,
+    pub role: str,
+}
+
+/// Pure view model for an organization team card.
+pub struct TeamView {
+    pub slug: str,
+    pub name: str,
+    pub permission: str,
+    pub members: Vec<str>,
+}
+
+/// Pure view model for a repository branch row.
+pub struct BranchView {
+    pub name: str,
+    pub oid_short: str,
+    pub subject: str,
+    pub author: str,
+    pub is_default: bool,
+}
+
+/// Pure view model for a repository label pill.
+pub struct LabelView {
+    pub name: str,
+    pub color: str,
+    pub description: str,
+}
+
+/// Pure view model for a repository milestone and progress bar.
+pub struct MilestoneView {
+    pub number: u64,
+    pub title: str,
+    pub description: str,
+    pub due_on: str,
+    pub state: str,
+    pub open_count: u64,
+    pub closed_count: u64,
+}
+
+/// Pure view model for an issue or pull request comment.
+pub struct CommentView {
+    pub author: str,
+    pub body: str,
+    pub created_at_ms: u64,
+}
+
+/// Pure view model for a pull request review verdict.
+pub struct ReviewView {
+    pub author: str,
+    pub verdict: str,
+    pub body: str,
+    pub commit_short: str,
+    pub created_at_ms: u64,
+}
+
+/// Pure view model for an inline diff comment on a pull request.
+pub struct InlineCommentView {
+    pub path: str,
+    pub line: u64,
+    pub side: str,
+    pub author: str,
+    pub body: str,
+    pub created_at_ms: u64,
+}
+
+/// Aggregated emoji reaction count on an issue or pull request.
+pub struct ReactionSummary {
+    pub emoji: str,
+    pub count: u64,
+}
+
+/// Pure view model for a tagged repository release.
+pub struct ReleaseView {
+    pub tag_name: str,
+    pub title: str,
+    pub body: str,
+    pub author: str,
+    pub prerelease: bool,
+    pub created_at_ms: u64,
+}
+
+/// Pure view model for a single line in a git blame view.
+pub struct BlameRow {
+    pub line_num: u64,
+    pub oid_hex: str,
+    pub oid_short: str,
+    pub author: str,
+    pub text: str,
+}
+
+/// Pure view model for a repository wiki page.
+pub struct WikiView {
+    pub slug: str,
+    pub title: str,
+    pub body: str,
+    pub author: str,
+}
+
+/// Pure view model for a code search hit card.
+pub struct CodeHitView {
+    pub repo_key: str,
+    pub path: str,
+    pub line_num: u64,
+    pub line_text: str,
+}
+
+/// Pure view model for an activity feed entry.
+pub struct ActivityView {
+    pub actor: str,
+    pub action: str,
+    pub repo_key: str,
+    pub target_url: str,
+    pub summary: str,
+}
+
+/// Pure view model for repository settings metadata.
+pub struct RepoMetaView {
+    pub visibility: str,
+    pub topics: Vec<str>,
+    pub forked_from: Option<str>,
+    pub archived: bool,
+    pub license: str,
+    pub watchers: u64,
+}
+
+/// Aggregated view model for the full GitHub-style Pull Request detail page.
+pub struct PrDetailData {
+    pub repo: RepoCard,
+    pub pr: PrView,
+    pub active_tab: str,
+    pub diff_mode: str,
+    pub mergeable: bool,
+    pub conflict_files: Vec<str>,
+    pub comments: Vec<CommentView>,
+    pub reviews: Vec<ReviewView>,
+    pub inline_comments: Vec<InlineCommentView>,
+    pub commits: Vec<CommitRow>,
+    pub files: Vec<DiffFileView>,
+    pub labels: Vec<LabelView>,
+    pub assignees: Vec<str>,
+    pub milestone: Option<MilestoneView>,
+    pub reactions: Vec<ReactionSummary>,
+}
+
+@derive(Copy)
+priv struct TimelineEntry {
+    priv kind: u8,
+    priv idx: u64,
+    priv ts: u64,
+}
+
+priv fn compare_timeline(a: TimelineEntry, b: TimelineEntry) -> Ordering {
+    if a.ts < b.ts {
+        .Less
+    } else if a.ts > b.ts {
+        .Greater
+    } else if a.kind < b.kind {
+        .Less
+    } else if a.kind > b.kind {
+        .Greater
+    } else if a.idx < b.idx {
+        .Less
+    } else if a.idx > b.idx {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+priv fn format_timestamp_ms(ms: u64) -> str {
+    if ms == 0 {
+        return ""
+    }
+    format_timestamp((ms / 1000).to_i64())
+}
+
+priv fn eq_ci(a: str, lower_lit: str) -> bool {
+    let ab: [u8] = a
+    eq_ascii_ci(ab, lower_lit)
+}
+
+priv fn sanitize_hex_color(raw: str) -> str {
+    let rb: [u8] = raw
+    let start: u64 = 0
+    if rb.len() > 0 && rb[0] == '#' {
+        start = 1
+    }
+    let hex_len = rb.len() - start
+    if hex_len != 3 && hex_len != 6 {
+        return "#dc1f3a"
+    }
+    for i in start..rb.len() {
+        if !is_hex_digit(rb[i]) {
+            return "#dc1f3a"
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(hex_len + 1)
+    out.push_byte('#')
+    out.push_bytes(rb[start..rb.len()])
+    out.to_str() catch { std.Malformed { .. } => "#dc1f3a" }
+}
+
+priv fn monogram_str(name: str) -> str {
+    let nb: [u8] = name
+    if nb.len() == 0 {
+        return "?"
+    }
+    let c = nb[0]
+    if c >= 'a' && c <= 'z' {
+        c = c - 32u8
+    }
+    let buf = std.bytes.Bytes.with_capacity(1)
+    buf.push_byte(c)
+    buf.to_str() catch { std.Malformed { .. } => "?" }
+}
+
+priv fn push_avatar(mut b: HtmlBuf, name: str, large: bool) {
+    let cls = if large { "avatar avatar-lg" } else { "avatar" }
+    b.elem("span", cls, monogram_str(name))
+}
+
+priv fn push_label_pill(mut b: HtmlBuf, lbl: LabelView) {
+    let color = sanitize_hex_color(lbl.color)
+    b.push_raw("<span class=\"label-pill\"")
+    if lbl.description.len() > 0 {
+        b.push_attr("title", lbl.description)
+    }
+    b.push_raw(">")
+    b.push_raw("<span class=\"label-dot\" style=\"background:")
+    b.push_raw(color)
+    b.push_raw("\"></span>")
+    b.push_text(lbl.name)
+    b.close("span")
+}
+
+priv fn milestone_pct(ms: MilestoneView) -> u64 {
+    let total = ms.open_count + ms.closed_count
+    if total == 0 {
+        return 0
+    }
+    (ms.closed_count * 100) / total
+}
+
+priv fn push_milestone_bar(mut b: HtmlBuf, ms: MilestoneView) {
+    let pct = milestone_pct(ms)
+    b.open_class("div", "progress-track")
+    b.push_raw("<div class=\"progress-fill\" style=\"width:")
+    b.push_u64(pct)
+    b.push_raw("%\"></div>")
+    b.close("div")
+    b.open_class("div", "list-sub")
+    b.open_class("span", "mono")
+    b.push_u64(pct)
+    b.push_text("% complete")
+    b.close("span")
+    b.push_raw("<span>·</span>")
+    b.open_class("span", "")
+    b.push_u64(ms.closed_count)
+    b.push_text(" closed / ")
+    b.push_u64(ms.open_count)
+    b.push_text(" open")
+    b.close("span")
+    b.close("div")
+}
+
+priv fn find_reaction_count(reactions: [ReactionSummary], emoji: str) -> u64 {
+    for i in 0..reactions.len() {
+        if reactions[i].emoji == emoji {
+            return reactions[i].count
+        }
+    }
+    0
+}
+
+priv fn push_reaction_button(mut b: HtmlBuf, action_url: str, emoji: str, label: str, count: u64) {
+    b.push_raw("<form class=\"inline-form-btn\" method=\"POST\"")
+    b.push_attr("action", action_url)
+    b.push_raw("><input type=\"hidden\" name=\"emoji\"")
+    b.push_attr("value", emoji)
+    b.push_raw("><button type=\"submit\" class=\"reaction-pill\">")
+    b.push_text(label)
+    if count > 0 {
+        b.push_raw(" <strong>")
+        b.push_u64(count)
+        b.push_raw("</strong>")
+    }
+    b.push_raw("</button></form>")
+}
+
+priv fn push_reactions_bar(mut b: HtmlBuf, action_url: str, reactions: [ReactionSummary]) {
+    b.open_class("div", "reactions")
+    push_reaction_button(mut b, action_url, "+1", "+1", find_reaction_count(reactions, "+1"))
+    push_reaction_button(mut b, action_url, "heart", "heart", find_reaction_count(reactions, "heart"))
+    push_reaction_button(mut b, action_url, "rocket", "rocket", find_reaction_count(reactions, "rocket"))
+    for i in 0..reactions.len() {
+        let em = reactions[i].emoji
+        if em != "+1" && em != "heart" && em != "rocket" {
+            push_reaction_button(mut b, action_url, em, em, reactions[i].count)
+        }
+    }
+    b.close("div")
+}
+
+priv fn push_safe_link(mut b: HtmlBuf, cls: str, url: str) {
+    let ub: [u8] = url
+    let safe = is_safe_url(ub)
+    b.push_raw("<a")
+    if cls.len() > 0 {
+        b.push_attr("class", cls)
+    }
+    b.push_attr("href", if safe { url } else { "#" })
+    b.push_raw(">")
+    b.push_text(if safe { url } else { "#" })
+    b.close("a")
+}
+
+priv fn push_repo_card(mut b: HtmlBuf, r: RepoCard) {
+    let href = "/${r.owner}/${r.name}"
+    b.push_raw("<a")
+    b.push_attr("class", "repo-card")
+    b.push_attr("href", href)
+    b.push_raw(">")
+    b.open_class("div", "repo-card-title")
+    b.elem("span", "repo-owner", r.owner)
+    b.elem("span", "repo-sep", "/")
+    b.elem("span", "repo-name", r.name)
+    b.close("div")
+    b.elem("p", "repo-desc", if r.description.len() > 0 { r.description } else { "No description provided." })
+    b.open_class("div", "repo-meta")
+    b.elem("span", "pill mono", r.default_branch)
+    b.open_class("span", "repo-meta-item")
+    b.push_raw("★ ")
+    b.push_u64(r.stars)
+    b.close("span")
+    b.open_class("span", "repo-meta-item")
+    b.push_u64(r.commit_count)
+    b.push_text(" commits")
+    b.close("span")
+    b.open_class("span", "repo-meta-item")
+    b.push_u64(r.open_issues)
+    b.push_text(" issues")
+    b.close("span")
+    if r.head_short_oid.len() > 0 {
+        b.elem("span", "oid-chip", r.head_short_oid)
+    }
+    b.close("div")
+    b.close("a")
+}
+
+priv fn review_verdict_label(verdict: str) -> str {
+    if eq_ci(verdict, "approved") {
+        "Approved"
+    } else if eq_ci(verdict, "changes_requested") {
+        "Changes requested"
+    } else {
+        "Commented"
+    }
+}
+
+priv fn review_card_class(verdict: str) -> str {
+    if eq_ci(verdict, "approved") {
+        "tl-card review-approved"
+    } else if eq_ci(verdict, "changes_requested") {
+        "tl-card review-changes"
+    } else {
+        "tl-card"
+    }
+}
+
+priv fn review_dot_class(verdict: str) -> str {
+    if eq_ci(verdict, "approved") {
+        "tl-dot approved"
+    } else if eq_ci(verdict, "changes_requested") {
+        "tl-dot changes"
+    } else {
+        "tl-dot"
+    }
+}
+
+priv fn review_pill_class(verdict: str) -> str {
+    if eq_ci(verdict, "approved") {
+        "pill open"
+    } else if eq_ci(verdict, "changes_requested") {
+        "pill closed"
+    } else {
+        "pill"
+    }
+}
+
+priv fn push_reviewer_sidebar(mut b: HtmlBuf, reviews: [ReviewView]) {
+    let authors: Vec<str> = []
+    let verdicts: Vec<str> = []
+    for i in 0..reviews.len() {
+        let rev = reviews[i]
+        let found: Option<u64> = .None
+        for j in 0..authors.len() {
+            if authors[j] == rev.author {
+                found = .Some(j)
+                break
+            }
+        }
+        if found is .Some(j) {
+            verdicts[j] = rev.verdict.clone()
+        } else {
+            authors.push(rev.author.clone())
+            verdicts.push(rev.verdict.clone())
+        }
+    }
+    if authors.len() == 0 {
+        b.elem("div", "sidebar-empty", "No reviews yet.")
+        return
+    }
+    for i in 0..authors.len() {
+        let v = verdicts[i]
+        let icon_cls = if eq_ci(v, "approved") {
+            "rev-icon approved"
+        } else if eq_ci(v, "changes_requested") {
+            "rev-icon changes"
+        } else {
+            "rev-icon commented"
+        }
+        let icon_txt = if eq_ci(v, "approved") {
+            "✓"
+        } else if eq_ci(v, "changes_requested") {
+            "!"
+        } else {
+            "•"
+        }
+        b.open_class("div", "sidebar-row")
+        b.open_class("span", "sidebar-user")
+        push_avatar(mut b, authors[i], false)
+        b.push_text(authors[i])
+        b.close("span")
+        b.push_raw("<span")
+        b.push_attr("class", icon_cls)
+        b.push_attr("title", review_verdict_label(v))
+        b.push_raw(">")
+        b.push_text(icon_txt)
+        b.close("span")
+        b.close("div")
+    }
+}
+
+priv fn push_inline_comment_form(mut b: HtmlBuf, action_url: str, path: str, line: u64, side: str) {
+    if line == 0 {
+        return
+    }
+    b.push_raw("<details class=\"inline-add\"><summary title=\"Add inline comment\">+</summary>")
+    b.push_raw("<form class=\"inline-form form-stack\" method=\"POST\"")
+    b.push_attr("action", action_url)
+    b.push_raw(">")
+    b.push_raw("<input type=\"hidden\" name=\"path\"")
+    b.push_attr("value", path)
+    b.push_raw(">")
+    b.push_raw("<input type=\"hidden\" name=\"line\"")
+    b.push_attr("value", "$line")
+    b.push_raw(">")
+    b.push_raw("<input type=\"hidden\" name=\"side\"")
+    b.push_attr("value", side)
+    b.push_raw(">")
+    b.push_raw("<textarea class=\"textarea\" name=\"body\" placeholder=\"Leave a comment on line ")
+    b.push_u64(line)
+    b.push_raw("...\" required></textarea>")
+    b.push_raw("<div class=\"form-row\"><button type=\"submit\" class=\"btn btn-primary btn-sm\">Add comment</button></div>")
+    b.push_raw("</form></details>")
+}
+
+priv fn inline_matches_line(ic: InlineCommentView, path: str, old_ln: u64, new_ln: u64) -> bool {
+    if ic.path != path {
+        return false
+    }
+    if eq_ci(ic.side, "left") || eq_ci(ic.side, "old") {
+        old_ln > 0 && ic.line == old_ln
+    } else {
+        new_ln > 0 && ic.line == new_ln
+    }
+}
+
+priv fn push_inline_comments_for_line(
+    mut b: HtmlBuf,
+    comments: [InlineCommentView],
+    path: str,
+    old_ln: u64,
+    new_ln: u64,
+    colspan: u64,
+) {
+    for i in 0..comments.len() {
+        let ic = comments[i]
+        if inline_matches_line(ic, path, old_ln, new_ln) {
+            b.open_class("tr", "inline-comment-row")
+            b.push_raw("<td")
+            b.push_attr("colspan", "$colspan")
+            b.push_raw(">")
+            b.open_class("div", "inline-comment-card")
+            b.open_class("div", "tl-head")
+            b.open_class("span", "tl-head-left")
+            push_avatar(mut b, ic.author, false)
+            b.elem("strong", "", ic.author)
+            b.elem("span", "pill mono", "${ic.side} L${ic.line}")
+            b.close("span")
+            let ts = format_timestamp_ms(ic.created_at_ms)
+            if ts.len() > 0 {
+                b.elem("span", "mono", ts)
+            }
+            b.close("div")
+            b.open_class("div", "tl-body md")
+            b.push_safe(render_markdown(ic.body))
+            b.close("div")
+            b.close("div")
+            b.close("td")
+            b.close("tr")
+        }
+    }
+}
+
+priv fn push_split_diff_table(
+    mut b: HtmlBuf,
+    fv: DiffFileView,
+    inline_comments: [InlineCommentView],
+    inline_action_url: Option<str>,
+) {
+    let lines = fv.diff.lines.view_of()
+    let n = lines.len()
+    b.open_class("table", "diff-split")
+    b.open("tbody")
+    let i: u64 = 0
+    while i < n {
+        let op = lines[i].op
+        if op == .Context {
+            let dl = lines[i]
+            b.open_class("tr", "diff-ctx")
+            b.open_class("td", "split-ln")
+            if inline_action_url is .Some(url) {
+                push_inline_comment_form(mut b, url, fv.path, dl.old_line, "left")
+            }
+            b.push_u64(dl.old_line)
+            b.close("td")
+            b.elem("td", "split-code", dl.text)
+            b.open_class("td", "split-ln")
+            if inline_action_url is .Some(url) {
+                push_inline_comment_form(mut b, url, fv.path, dl.new_line, "right")
+            }
+            b.push_u64(dl.new_line)
+            b.close("td")
+            b.elem("td", "split-code", dl.text)
+            b.close("tr")
+            if inline_comments.len() > 0 {
+                push_inline_comments_for_line(mut b, inline_comments, fv.path, dl.old_line, dl.new_line, 4)
+            }
+            i += 1
+        } else if op == .Removed {
+            let rem_start = i
+            while i < n && lines[i].op == .Removed {
+                i += 1
+            }
+            let rem_end = i
+            let add_start = i
+            while i < n && lines[i].op == .Added {
+                i += 1
+            }
+            let add_end = i
+            let rem_count = rem_end - rem_start
+            let add_count = add_end - add_start
+            let rows = std.num.max<u64>(rem_count, add_count)
+            for k in 0..rows {
+                let has_rem = k < rem_count
+                let has_add = k < add_count
+                let old_ln: u64 = 0
+                let new_ln: u64 = 0
+                b.open("tr")
+                if has_rem {
+                    let rl = lines[rem_start + k]
+                    old_ln = rl.old_line
+                    b.open_class("td", "split-ln split-del")
+                    if inline_action_url is .Some(url) {
+                        push_inline_comment_form(mut b, url, fv.path, rl.old_line, "left")
+                    }
+                    b.push_u64(rl.old_line)
+                    b.close("td")
+                    b.elem("td", "split-code split-del", rl.text)
+                } else {
+                    b.elem("td", "split-ln split-empty", "")
+                    b.elem("td", "split-code split-empty", "")
+                }
+                if has_add {
+                    let al = lines[add_start + k]
+                    new_ln = al.new_line
+                    b.open_class("td", "split-ln split-add")
+                    if inline_action_url is .Some(url) {
+                        push_inline_comment_form(mut b, url, fv.path, al.new_line, "right")
+                    }
+                    b.push_u64(al.new_line)
+                    b.close("td")
+                    b.elem("td", "split-code split-add", al.text)
+                } else {
+                    b.elem("td", "split-ln split-empty", "")
+                    b.elem("td", "split-code split-empty", "")
+                }
+                b.close("tr")
+                if inline_comments.len() > 0 {
+                    push_inline_comments_for_line(mut b, inline_comments, fv.path, old_ln, new_ln, 4)
+                }
+            }
+        } else {
+            let al = lines[i]
+            b.open("tr")
+            b.elem("td", "split-ln split-empty", "")
+            b.elem("td", "split-code split-empty", "")
+            b.open_class("td", "split-ln split-add")
+            if inline_action_url is .Some(url) {
+                push_inline_comment_form(mut b, url, fv.path, al.new_line, "right")
+            }
+            b.push_u64(al.new_line)
+            b.close("td")
+            b.elem("td", "split-code split-add", al.text)
+            b.close("tr")
+            if inline_comments.len() > 0 {
+                push_inline_comments_for_line(mut b, inline_comments, fv.path, 0, al.new_line, 4)
+            }
+            i += 1
+        }
+    }
+    b.close("tbody")
+    b.close("table")
+}
+
+priv fn push_unified_diff_table(
+    mut b: HtmlBuf,
+    fv: DiffFileView,
+    inline_comments: [InlineCommentView],
+    inline_action_url: Option<str>,
+) {
+    let lines = fv.diff.lines.view_of()
+    b.open_class("table", "diff-table")
+    b.open("tbody")
+    for li in 0..lines.len() {
+        let dl = lines[li]
+        let row_cls = match dl.op {
+            .Added => "diff-add",
+            .Removed => "diff-del",
+            .Context => "diff-ctx",
+        }
+        let sig = match dl.op {
+            .Added => "+",
+            .Removed => "-",
+            .Context => " ",
+        }
+        b.open_class("tr", row_cls)
+        b.open_class("td", "diff-num")
+        if dl.old_line > 0 {
+            b.push_u64(dl.old_line)
+        }
+        b.close("td")
+        b.open_class("td", "diff-num")
+        if dl.new_line > 0 {
+            b.push_u64(dl.new_line)
+        }
+        b.close("td")
+        b.elem("td", "diff-sig", sig)
+        b.open_class("td", "diff-text")
+        if inline_action_url is .Some(url) {
+            let side = if dl.op == .Removed { "left" } else { "right" }
+            let target_ln = if dl.op == .Removed { dl.old_line } else { dl.new_line }
+            push_inline_comment_form(mut b, url, fv.path, target_ln, side)
+        }
+        b.push_text(dl.text)
+        b.close("td")
+        b.close("tr")
+        if inline_comments.len() > 0 {
+            push_inline_comments_for_line(mut b, inline_comments, fv.path, dl.old_line, dl.new_line, 4)
+        }
+    }
+    b.close("tbody")
+    b.close("table")
+}
+
+priv fn push_diff_file_panel(
+    mut b: HtmlBuf,
+    fv: DiffFileView,
+    file_idx: u64,
+    diff_mode: str,
+    inline_comments: [InlineCommentView],
+    inline_action_url: Option<str>,
+) {
+    b.push_raw("<section class=\"panel\"")
+    b.push_attr("id", "diff-$file_idx")
+    b.push_raw(">")
+    b.open_class("div", "panel-head")
+    b.open_class("span", "panel-title mono")
+    b.push_text(fv.path)
+    b.elem("span", "pill", fv.status)
+    b.close("span")
+    b.open_class("div", "diff-summary")
+    b.open_class("span", "pill add")
+    b.push_text("+")
+    b.push_u64(fv.diff.additions)
+    b.close("span")
+    b.open_class("span", "pill del")
+    b.push_text("-")
+    b.push_u64(fv.diff.deletions)
+    b.close("span")
+    b.close("div")
+    b.close("div")
+    b.open_class("div", "code-wrap")
+    if eq_ci(diff_mode, "split") {
+        push_split_diff_table(mut b, fv, inline_comments, inline_action_url)
+    } else {
+        push_unified_diff_table(mut b, fv, inline_comments, inline_action_url)
+    }
+    b.close("div")
+    b.close("section")
+}
+
+priv fn push_diff_sidebar(mut b: HtmlBuf, files: [DiffFileView]) {
+    b.push_raw("<details class=\"diff-sidebar\" open><summary>Changed files (")
+    b.push_u64(files.len())
+    b.push_raw(")</summary>")
+    for fi in 0..files.len() {
+        let fv = files[fi]
+        b.push_raw("<a class=\"diff-file-link\"")
+        b.push_attr("href", "#diff-$fi")
+        b.push_raw(">")
+        b.elem("span", "diff-file-path", fv.path)
+        b.open_class("span", "diff-file-stat")
+        b.open_class("span", "stat-add")
+        b.push_text("+")
+        b.push_u64(fv.diff.additions)
+        b.close("span")
+        b.open_class("span", "stat-del")
+        b.push_text("-")
+        b.push_u64(fv.diff.deletions)
+        b.close("span")
+        b.close("span")
+        b.close("a")
+    }
+    b.push_raw("</details>")
+}
+
+priv fn push_total_diff_pills(mut b: HtmlBuf, files: [DiffFileView]) -> (u64, u64) {
+    let total_add: u64 = 0
+    let total_del: u64 = 0
+    for i in 0..files.len() {
+        total_add += files[i].diff.additions
+        total_del += files[i].diff.deletions
+    }
+    b.open_class("span", "pill add")
+    b.push_text("+")
+    b.push_u64(total_add)
+    b.close("span")
+    b.open_class("span", "pill del")
+    b.push_text("-")
+    b.push_u64(total_del)
+    b.close("span")
+    (total_add, total_del)
+}
+
+/// Renders the Organizations directory page with a Create Organization form.
+pub fn render_orgs_directory(orgs: [OrgView], meta: RenderMeta) -> SafeHtml {
+    let b = HtmlBuf.with_capacity(8192)
+    push_doc_head(mut b, "Organizations")
+
+    b.push_raw("<section class=\"hero\"><div>")
+    b.push_raw("<h1 class=\"hero-title\">Organizations</h1>")
+    b.push_raw("<p class=\"hero-sub\">Manage teams, permissions, and shared repositories across your Forge instance.</p>")
+    b.push_raw("</div></section>")
+
+    if orgs.len() == 0 {
+        b.open_class("section", "panel")
+        b.elem("div", "empty", "No organizations created yet.")
+        b.close("section")
+    } else {
+        b.open_class("section", "card-grid")
+        for i in 0..orgs.len() {
+            let org = orgs[i]
+            b.push_raw("<a class=\"entity-card\"")
+            b.push_attr("href", "/orgs/${org.slug}")
+            b.push_raw(">")
+            b.open_class("div", "entity-card-head")
+            b.open_class("span", "sidebar-user")
+            push_avatar(mut b, org.display_name, false)
+            b.elem("strong", "", org.display_name)
+            b.close("span")
+            b.elem("span", "pill mono", "@${org.slug}")
+            b.close("div")
+            b.elem("p", "repo-desc", if org.description.len() > 0 { org.description } else { "No description provided." })
+            b.open_class("div", "repo-meta")
+            b.open_class("span", "repo-meta-item")
+            b.push_u64(org.repo_count)
+            b.push_text(" repos")
+            b.close("span")
+            b.open_class("span", "repo-meta-item")
+            b.push_u64(org.member_count)
+            b.push_text(" members")
+            b.close("span")
+            b.close("div")
+            b.close("a")
+        }
+        b.close("section")
+    }
+
+    b.open_class("section", "panel")
+    b.open_class("div", "panel-head")
+    b.elem("span", "panel-title", "Create Organization")
+    b.close("div")
+    b.push_raw("<div class=\"tl-body\"><form class=\"form-stack\" method=\"POST\" action=\"/orgs\">")
+    b.open_class("div", "two-col")
+    b.push_raw("<div><label class=\"form-label\">Organization slug</label><input class=\"input\" type=\"text\" name=\"slug\" placeholder=\"blood-lang\" required></div>")
+    b.push_raw("<div><label class=\"form-label\">Display name</label><input class=\"input\" type=\"text\" name=\"display_name\" placeholder=\"Blood Language\" required></div>")
+    b.close("div")
+    b.push_raw("<div><label class=\"form-label\">Description</label><textarea class=\"textarea\" name=\"description\" placeholder=\"What does this organization build?\"></textarea></div>")
+    b.push_raw("<div><label class=\"form-label\">Website</label><input class=\"input\" type=\"url\" name=\"website\" placeholder=\"https://blood-lang.org\"></div>")
+    b.push_raw("<div class=\"form-row\"><button type=\"submit\" class=\"btn btn-primary\">Create organization</button></div>")
+    b.push_raw("</form></div>")
+    b.close("section")
+
+    push_doc_footer(mut b, meta)
+    b.finish()
+}
+
+/// Renders an Organization profile page with Repositories, People, and Teams tabs.
+pub fn render_org_profile(
+    org: OrgView,
+    active_tab: str,
+    repos: [RepoCard],
+    members: [OrgMemberView],
+    teams: [TeamView],
+    meta: RenderMeta,
+) -> SafeHtml {
+    let b = HtmlBuf.with_capacity(12288)
+    let base = "/orgs/${org.slug}"
+    push_doc_head(mut b, org.display_name)
+
+    // Organization header banner
+    b.open_class("section", "org-banner")
+    push_avatar(mut b, org.display_name, true)
+    b.open_class("div", "org-banner-info")
+    b.elem("h1", "org-title", org.display_name)
+    if org.description.len() > 0 {
+        b.elem("p", "repo-desc", org.description)
+    }
+    b.open_class("div", "org-meta")
+    b.elem("span", "pill mono", "@${org.slug}")
+    b.open_class("span", "")
+    b.push_u64(org.repo_count)
+    b.push_text(" repositories")
+    b.close("span")
+    b.open_class("span", "")
+    b.push_u64(org.member_count)
+    b.push_text(" members")
+    b.close("span")
+    if org.website.len() > 0 {
+        push_safe_link(mut b, "", org.website)
+    }
+    b.close("div")
+    b.close("div")
+    b.close("section")
+
+    // Tabs
+    let is_people = eq_ci(active_tab, "people") || eq_ci(active_tab, "members")
+    let is_teams = eq_ci(active_tab, "teams")
+    let is_repos = !is_people && !is_teams
+
+    b.open_class("nav", "tabs")
+    b.push_raw("<a")
+    b.push_attr("class", if is_repos { "tab active" } else { "tab" })
+    b.push_attr("href", "$base?tab=repos")
+    b.push_raw(">Repositories ")
+    b.open_class("span", "tab-count")
+    b.push_u64(repos.len())
+    b.close("span")
+    b.close("a")
+
+    b.push_raw("<a")
+    b.push_attr("class", if is_people { "tab active" } else { "tab" })
+    b.push_attr("href", "$base?tab=people")
+    b.push_raw(">People ")
+    b.open_class("span", "tab-count")
+    b.push_u64(members.len())
+    b.close("span")
+    b.close("a")
+
+    b.push_raw("<a")
+    b.push_attr("class", if is_teams { "tab active" } else { "tab" })
+    b.push_attr("href", "$base?tab=teams")
+    b.push_raw(">Teams ")
+    b.open_class("span", "tab-count")
+    b.push_u64(teams.len())
+    b.close("span")
+    b.close("a")
+    b.close("nav")
+
+    if is_people {
+        b.open_class("section", "card-grid")
+        if members.len() == 0 {
+            b.open_class("div", "panel")
+            b.elem("div", "empty", "No members in this organization yet.")
+            b.close("div")
+        } else {
+            for i in 0..members.len() {
+                let m = members[i]
+                b.open_class("div", "entity-card")
+                b.open_class("div", "entity-card-head")
+                b.push_raw("<a class=\"sidebar-user\"")
+                b.push_attr("href", "/users/${m.username}")
+                b.push_raw(">")
+                push_avatar(mut b, m.username, false)
+                b.elem("strong", "", m.username)
+                b.close("a")
+                b.elem("span", "pill accent", m.role)
+                b.close("div")
+                b.close("div")
+            }
+        }
+        b.close("section")
+
+        b.open_class("section", "panel")
+        b.open_class("div", "panel-head")
+        b.elem("span", "panel-title", "Add Member")
+        b.close("div")
+        b.push_raw("<div class=\"tl-body\"><form class=\"form-row\" method=\"POST\"")
+        b.push_attr("action", "$base/members")
+        b.push_raw(">")
+        b.push_raw("<input class=\"input input-inline\" type=\"text\" name=\"username\" placeholder=\"username\" required>")
+        b.push_raw("<select class=\"select\" name=\"role\"><option value=\"member\">Member</option><option value=\"admin\">Admin</option><option value=\"owner\">Owner</option></select>")
+        b.push_raw("<button type=\"submit\" class=\"btn btn-primary\">Add member</button>")
+        b.push_raw("</form></div>")
+        b.close("section")
+    } else if is_teams {
+        b.open_class("section", "card-grid")
+        if teams.len() == 0 {
+            b.open_class("div", "panel")
+            b.elem("div", "empty", "No teams configured yet.")
+            b.close("div")
+        } else {
+            for i in 0..teams.len() {
+                let t = teams[i]
+                b.open_class("div", "entity-card")
+                b.open_class("div", "entity-card-head")
+                b.elem("strong", "", t.name)
+                b.elem("span", "pill branch mono", t.permission)
+                b.close("div")
+                b.elem("div", "list-sub mono", "@${org.slug}/${t.slug}")
+                b.open_class("div", "repo-meta")
+                if t.members.len() == 0 {
+                    b.elem("span", "sidebar-empty", "No members")
+                } else {
+                    for mi in 0..t.members.len() {
+                        b.elem("span", "pill", t.members[mi])
+                    }
+                }
+                b.close("div")
+                b.close("div")
+            }
+        }
+        b.close("section")
+
+        b.open_class("section", "panel")
+        b.open_class("div", "panel-head")
+        b.elem("span", "panel-title", "Create Team")
+        b.close("div")
+        b.push_raw("<div class=\"tl-body\"><form class=\"form-stack\" method=\"POST\"")
+        b.push_attr("action", "$base/teams")
+        b.push_raw(">")
+        b.open_class("div", "two-col")
+        b.push_raw("<div><label class=\"form-label\">Team slug</label><input class=\"input\" type=\"text\" name=\"slug\" placeholder=\"core-maintainers\" required></div>")
+        b.push_raw("<div><label class=\"form-label\">Team name</label><input class=\"input\" type=\"text\" name=\"name\" placeholder=\"Core Maintainers\" required></div>")
+        b.close("div")
+        b.push_raw("<div class=\"form-row\"><select class=\"select\" name=\"permission\"><option value=\"read\">Read</option><option value=\"write\">Write</option><option value=\"admin\">Admin</option></select><button type=\"submit\" class=\"btn btn-primary\">Create team</button></div>")
+        b.push_raw("</form></div>")
+        b.close("section")
+    } else {
+        if repos.len() == 0 {
+            b.open_class("section", "panel")
+            b.elem("div", "empty", "This organization has no repositories yet.")
+            b.close("section")
+        } else {
+            b.open_class("section", "repo-grid")
+            for i in 0..repos.len() {
+                push_repo_card(mut b, repos[i])
+            }
+            b.close("section")
+        }
+
+        b.open_class("section", "panel")
+        b.open_class("div", "panel-head")
+        b.elem("span", "panel-title", "Create Repository in ${org.display_name}")
+        b.close("div")
+        b.push_raw("<div class=\"tl-body\"><form class=\"form-stack\" method=\"POST\"")
+        b.push_attr("action", "$base/repos")
+        b.push_raw(">")
+        b.open_class("div", "two-col")
+        b.push_raw("<div><label class=\"form-label\">Repository name</label><input class=\"input\" type=\"text\" name=\"name\" placeholder=\"blood-core\" required></div>")
+        b.push_raw("<div><label class=\"form-label\">Visibility</label><select class=\"select\" name=\"visibility\"><option value=\"public\">Public</option><option value=\"private\">Private</option></select></div>")
+        b.close("div")
+        b.push_raw("<div><label class=\"form-label\">Description</label><input class=\"input\" type=\"text\" name=\"description\" placeholder=\"Short repository summary\"></div>")
+        b.push_raw("<div class=\"form-row\"><button type=\"submit\" class=\"btn btn-primary\">Create repository</button></div>")
+        b.push_raw("</form></div>")
+        b.close("section")
+    }
+
+    push_doc_footer(mut b, meta)
+    b.finish()
+}
+
+/// Renders a User profile page with avatar monogram, bio, org memberships, repos, and activity.
+pub fn render_user_profile(
+    user: UserView,
+    repos: [RepoCard],
+    orgs: [OrgView],
+    activity: [ActivityView],
+    meta: RenderMeta,
+) -> SafeHtml {
+    let b = HtmlBuf.with_capacity(10240)
+    push_doc_head(mut b, user.display_name)
+
+    b.open_class("div", "profile-layout")
+    // Left profile card
+    b.open_class("aside", "profile-card")
+    push_avatar(mut b, user.display_name, true)
+    b.open_class("div", "")
+    b.elem("h1", "profile-name", user.display_name)
+    b.elem("p", "profile-handle", "@${user.username}")
+    b.close("div")
+    if user.bio.len() > 0 {
+        b.elem("p", "repo-desc", user.bio)
+    }
+    if user.location.len() > 0 {
+        b.elem("div", "list-sub", user.location)
+    }
+    if user.website.len() > 0 {
+        push_safe_link(mut b, "list-sub", user.website)
+    }
+    if orgs.len() > 0 {
+        b.open_class("div", "sidebar-sec")
+        b.elem("div", "sidebar-title", "Organizations")
+        b.open_class("div", "repo-badges")
+        for i in 0..orgs.len() {
+            b.push_raw("<a class=\"pill\"")
+            b.push_attr("href", "/orgs/${orgs[i].slug}")
+            b.push_raw(">")
+            b.push_text(orgs[i].display_name)
+            b.close("a")
+        }
+        b.close("div")
+        b.close("div")
+    }
+    b.close("aside")
+
+    // Right main column
+    b.open_class("div", "pr-main")
+    b.open_class("section", "panel")
+    b.open_class("div", "panel-head")
+    b.elem("span", "panel-title", "Repositories")
+    b.open_class("span", "tab-count")
+    b.push_u64(repos.len())
+    b.close("span")
+    b.close("div")
+    if repos.len() == 0 {
+        b.elem("div", "empty", "No repositories yet.")
+    } else {
+        b.push_raw("<div class=\"tl-body\"><div class=\"repo-grid\">")
+        for i in 0..repos.len() {
+            push_repo_card(mut b, repos[i])
+        }
+        b.push_raw("</div></div>")
+    }
+    b.close("section")
+
+    b.open_class("section", "panel")
+    b.open_class("div", "panel-head")
+    b.elem("span", "panel-title", "Recent Activity")
+    b.close("div")
+    if activity.len() == 0 {
+        b.elem("div", "empty", "No recent activity.")
+    } else {
+        for i in 0..activity.len() {
+            let act = activity[i]
+            b.open_class("div", "activity-row")
+            push_avatar(mut b, act.actor, false)
+            b.open_class("div", "list-main")
+            b.push_raw("<strong>")
+            b.push_text(act.actor)
+            b.push_raw("</strong> ")
+            b.push_text(act.action)
+            b.push_raw(" <a class=\"mono\"")
+            b.push_attr("href", act.target_url)
+            b.push_raw(">")
+            b.push_text(act.repo_key)
+            b.close("a")
+            if act.summary.len() > 0 {
+                b.elem("div", "list-sub", act.summary)
+            }
+            b.close("div")
+            b.close("div")
+        }
+    }
+    b.close("section")
+    b.close("div")
+    b.close("div")
+
+    push_doc_footer(mut b, meta)
+    b.finish()
+}
+
+/// Renders a full GitHub-grade Pull Request detail page with Conversation, Commits,
+/// Files Changed (Unified & Split Side-by-Side Diff + Inline Comments), Merge Box, and Right Sidebar.
+pub fn render_pr_detail(data: PrDetailData, meta: RenderMeta) -> SafeHtml {
+    let b = HtmlBuf.with_capacity(24576)
+    let base = "/${data.repo.owner}/${data.repo.name}"
+    let pr_url = "$base/pull/${data.pr.number}"
+    push_doc_head(mut b, "PR #${data.pr.number}: ${data.pr.title} · ${data.repo.owner}/${data.repo.name}")
+    push_repo_header(mut b, data.repo, "prs", data.repo.default_branch)
+
+    let total_add: u64 = 0
+    let total_del: u64 = 0
+    for i in 0..data.files.len() {
+        total_add += data.files[i].diff.additions
+        total_del += data.files[i].diff.deletions
+    }
+
+    // PR Header
+    let scls = state_css_class(data.pr.state)
+    b.open_class("div", "pr-header")
+    b.open_class("div", "pr-title-row")
+    b.elem("h1", "pr-title", data.pr.title)
+    b.open_class("span", "pr-num")
+    b.push_text("#")
+    b.push_u64(data.pr.number)
+    b.close("span")
+    b.close("div")
+
+    b.open_class("div", "pr-meta")
+    b.elem("span", "pill $scls", data.pr.state)
+    b.elem("strong", "", data.pr.author)
+    b.push_text(" wants to merge ")
+    b.push_u64(data.commits.len())
+    b.push_text(" commit(s) into ")
+    b.elem("span", "branch-pill", "${data.pr.target_branch} ← ${data.pr.source_branch}")
+    b.open_class("span", "pill add")
+    b.push_text("+")
+    b.push_u64(total_add)
+    b.close("span")
+    b.open_class("span", "pill del")
+    b.push_text("-")
+    b.push_u64(total_del)
+    b.close("span")
+    b.close("div")
+    b.close("div")
+
+    // PR Sub-Tabs
+    let is_commits = eq_ci(data.active_tab, "commits")
+    let is_files = eq_ci(data.active_tab, "files")
+    let is_conv = !is_commits && !is_files
+    let conv_count = data.comments.len() + data.reviews.len() + data.inline_comments.len()
+    let diff_mode = if eq_ci(data.diff_mode, "split") { "split" } else { "unified" }
+
+    b.open_class("nav", "tabs")
+    b.push_raw("<a")
+    b.push_attr("class", if is_conv { "tab active" } else { "tab" })
+    b.push_attr("href", "$pr_url?tab=conversation")
+    b.push_raw(">Conversation ")
+    b.open_class("span", "tab-count")
+    b.push_u64(conv_count)
+    b.close("span")
+    b.close("a")
+
+    b.push_raw("<a")
+    b.push_attr("class", if is_commits { "tab active" } else { "tab" })
+    b.push_attr("href", "$pr_url?tab=commits")
+    b.push_raw(">Commits ")
+    b.open_class("span", "tab-count")
+    b.push_u64(data.commits.len())
+    b.close("span")
+    b.close("a")
+
+    b.push_raw("<a")
+    b.push_attr("class", if is_files { "tab active" } else { "tab" })
+    b.push_attr("href", "$pr_url?tab=files&diff=$diff_mode")
+    b.push_raw(">Files changed ")
+    b.open_class("span", "tab-count")
+    b.push_u64(data.files.len())
+    b.close("span")
+    b.close("a")
+    b.close("nav")
+
+    if is_files {
+        b.open_class("div", "toolbar")
+        b.open_class("div", "diff-summary")
+        b.open_class("span", "pill")
+        b.push_u64(data.files.len())
+        b.push_text(" files changed")
+        b.close("span")
+        b.open_class("span", "pill add")
+        b.push_text("+")
+        b.push_u64(total_add)
+        b.close("span")
+        b.open_class("span", "pill del")
+        b.push_text("-")
+        b.push_u64(total_del)
+        b.close("span")
+        b.close("div")
+
+        b.open_class("div", "toggle-group")
+        b.push_raw("<a")
+        b.push_attr("class", if diff_mode == "unified" { "toggle-pill active" } else { "toggle-pill" })
+        b.push_attr("href", "$pr_url?tab=files&diff=unified")
+        b.push_raw(">Unified</a>")
+        b.push_raw("<a")
+        b.push_attr("class", if diff_mode == "split" { "toggle-pill active" } else { "toggle-pill" })
+        b.push_attr("href", "$pr_url?tab=files&diff=split")
+        b.push_raw(">Split</a>")
+        b.close("div")
+        b.close("div")
+
+        if data.files.len() == 0 {
+            b.open_class("section", "panel")
+            b.elem("div", "empty", "No file changes in this pull request.")
+            b.close("section")
+        } else {
+            b.open_class("div", "diff-layout")
+            push_diff_sidebar(mut b, data.files.view_of())
+            b.open_class("div", "diff-files")
+            let inline_url = "$pr_url/inline-comments"
+            for fi in 0..data.files.len() {
+                push_diff_file_panel(mut b, data.files[fi], fi, diff_mode, data.inline_comments.view_of(), .Some(inline_url.clone()))
+            }
+            b.close("div")
+            b.close("div")
+        }
+    } else if is_commits {
+        b.open_class("section", "panel")
+        b.open_class("div", "panel-head")
+        b.elem("span", "panel-title", "Commits in Pull Request")
+        b.elem("span", "branch-pill", "${data.pr.source_branch} → ${data.pr.target_branch}")
+        b.close("div")
+        if data.commits.len() == 0 {
+            b.elem("div", "empty", "No commits on this pull request.")
+        } else {
+            for i in 0..data.commits.len() {
+                let c = data.commits[i]
+                let href = "$base/commit/${c.oid_hex}"
+                b.open_class("div", "list-row")
+                b.open_class("div", "list-main")
+                b.open_class("div", "list-title")
+                b.push_raw("<a")
+                b.push_attr("href", href)
+                b.push_raw(">")
+                b.push_text(c.subject)
+                b.close("a")
+                b.close("div")
+                b.open_class("div", "list-sub")
+                push_avatar(mut b, c.author_name, false)
+                b.elem("span", "", c.author_name)
+                b.push_raw("<span>·</span>")
+                b.elem("span", "mono", format_timestamp(c.timestamp))
+                b.close("div")
+                b.close("div")
+                b.open_class("div", "list-right")
+                b.push_raw("<a class=\"oid-chip\"")
+                b.push_attr("href", href)
+                b.push_raw(">")
+                b.push_text(c.short_oid)
+                b.close("a")
+                b.close("div")
+                b.close("div")
+            }
+        }
+        b.close("section")
+    } else {
+        // Conversation tab: 2-column layout with sticky right sidebar
+        b.open_class("div", "pr-layout")
+        b.open_class("div", "pr-main")
+
+        // Timeline with vertical connector line
+        b.open_class("div", "timeline")
+
+        // Initial PR description card
+        b.open_class("div", "tl-item")
+        b.elem("span", "tl-dot", "")
+        b.open_class("div", "tl-card")
+        b.open_class("div", "tl-head")
+        b.open_class("span", "tl-head-left")
+        push_avatar(mut b, data.pr.author, false)
+        b.elem("strong", "", data.pr.author)
+        b.push_text(" opened this pull request")
+        b.close("span")
+        b.elem("span", "pill $scls", data.pr.state)
+        b.close("div")
+        b.open_class("div", "tl-body md")
+        if data.pr.body.len() > 0 {
+            b.push_safe(render_markdown(data.pr.body))
+        } else {
+            b.elem("p", "sidebar-empty", "No description provided.")
+        }
+        b.close("div")
+        push_reactions_bar(mut b, "$pr_url/reactions", data.reactions.view_of())
+        b.close("div")
+        b.close("div")
+
+        // Chronologically sorted timeline entries: 0=comment, 1=review, 2=inline preview
+        let entries: Vec<TimelineEntry> = []
+        for i in 0..data.comments.len() {
+            entries.push(TimelineEntry { kind: 0u8, idx: i, ts: data.comments[i].created_at_ms })
+        }
+        for i in 0..data.reviews.len() {
+            entries.push(TimelineEntry { kind: 1u8, idx: i, ts: data.reviews[i].created_at_ms })
+        }
+        for i in 0..data.inline_comments.len() {
+            entries.push(TimelineEntry { kind: 2u8, idx: i, ts: data.inline_comments[i].created_at_ms })
+        }
+        entries.sort_by { a, c => compare_timeline(a, c) }
+
+        for ei in 0..entries.len() {
+            let e = entries[ei]
+            if e.kind == 0u8 {
+                let c = data.comments[e.idx]
+                b.open_class("div", "tl-item")
+                b.elem("span", "tl-dot", "")
+                b.open_class("div", "tl-card")
+                b.open_class("div", "tl-head")
+                b.open_class("span", "tl-head-left")
+                push_avatar(mut b, c.author, false)
+                b.elem("strong", "", c.author)
+                b.push_text(" commented")
+                b.close("span")
+                let ts = format_timestamp_ms(c.created_at_ms)
+                if ts.len() > 0 {
+                    b.elem("span", "mono", ts)
+                }
+                b.close("div")
+                b.open_class("div", "tl-body md")
+                b.push_safe(render_markdown(c.body))
+                b.close("div")
+                b.close("div")
+                b.close("div")
+            } else if e.kind == 1u8 {
+                let r = data.reviews[e.idx]
+                b.open_class("div", "tl-item")
+                b.elem("span", review_dot_class(r.verdict), "")
+                b.open_class("div", review_card_class(r.verdict))
+                b.open_class("div", "tl-head")
+                b.open_class("span", "tl-head-left")
+                push_avatar(mut b, r.author, false)
+                b.elem("strong", "", r.author)
+                b.elem("span", review_pill_class(r.verdict), review_verdict_label(r.verdict))
+                if r.commit_short.len() > 0 {
+                    b.elem("span", "oid-chip", r.commit_short)
+                }
+                b.close("span")
+                let ts = format_timestamp_ms(r.created_at_ms)
+                if ts.len() > 0 {
+                    b.elem("span", "mono", ts)
+                }
+                b.close("div")
+                if r.body.len() > 0 {
+                    b.open_class("div", "tl-body md")
+                    b.push_safe(render_markdown(r.body))
+                    b.close("div")
+                }
+                b.close("div")
+                b.close("div")
+            } else {
+                let ic = data.inline_comments[e.idx]
+                b.open_class("div", "tl-item")
+                b.elem("span", "tl-dot", "")
+                b.open_class("div", "tl-card")
+                b.open_class("div", "tl-head")
+                b.open_class("span", "tl-head-left")
+                push_avatar(mut b, ic.author, false)
+                b.elem("strong", "", ic.author)
+                b.push_text(" reviewed on ")
+                b.push_raw("<a class=\"pill mono\"")
+                b.push_attr("href", "$pr_url?tab=files&diff=$diff_mode")
+                b.push_raw(">")
+                b.push_text("${ic.path}:${ic.line}")
+                b.close("a")
+                b.close("span")
+                let ts = format_timestamp_ms(ic.created_at_ms)
+                if ts.len() > 0 {
+                    b.elem("span", "mono", ts)
+                }
+                b.close("div")
+                b.open_class("div", "tl-body md")
+                b.push_safe(render_markdown(ic.body))
+                b.close("div")
+                b.close("div")
+                b.close("div")
+            }
+        }
+        b.close("div")
+
+        // Merge Box
+        if eq_ci(data.pr.state, "merged") {
+            b.open_class("section", "merge-box merged")
+            b.elem("div", "merge-title", "Pull request successfully merged")
+            b.elem("p", "merge-sub", "${data.pr.source_branch} has been merged into ${data.pr.target_branch}.")
+            b.close("section")
+        } else if eq_ci(data.pr.state, "closed") {
+            b.open_class("section", "merge-box")
+            b.elem("div", "merge-title", "This pull request is closed")
+            b.push_raw("<form method=\"POST\"")
+            b.push_attr("action", "$pr_url/state")
+            b.push_raw("><input type=\"hidden\" name=\"state\" value=\"open\"><button type=\"submit\" class=\"btn\">Reopen pull request</button></form>")
+            b.close("section")
+        } else if !data.mergeable {
+            b.open_class("section", "merge-box conflict")
+            b.elem("div", "merge-title", "This branch has conflicts that must be resolved")
+            b.elem("p", "merge-sub", "Resolve conflicts between ${data.pr.source_branch} and ${data.pr.target_branch} before merging.")
+            if data.conflict_files.len() > 0 {
+                b.open_class("ul", "conflict-list")
+                for ci in 0..data.conflict_files.len() {
+                    b.elem("li", "", data.conflict_files[ci])
+                }
+                b.close("ul")
+            }
+            b.push_raw("<div class=\"form-row\" style=\"margin-top:12px\"><form method=\"POST\"")
+            b.push_attr("action", "$pr_url/state")
+            b.push_raw("><input type=\"hidden\" name=\"state\" value=\"closed\"><button type=\"submit\" class=\"btn btn-danger\">Close pull request</button></form></div>")
+            b.close("section")
+        } else {
+            b.open_class("section", "merge-box ready")
+            b.elem("div", "merge-title", "This branch has no conflicts with the base branch")
+            b.elem("p", "merge-sub", "Choose a merge strategy to integrate ${data.pr.source_branch} into ${data.pr.target_branch}.")
+            b.open_class("div", "merge-controls")
+            b.push_raw("<form class=\"form-row\" method=\"POST\"")
+            b.push_attr("action", "$pr_url/merge")
+            b.push_raw(">")
+            b.push_raw("<select class=\"select\" name=\"mode\">")
+            b.push_raw("<option value=\"merge\">Create a merge commit</option>")
+            b.push_raw("<option value=\"squash\">Squash and merge</option>")
+            b.push_raw("<option value=\"ff\">Fast-forward merge</option>")
+            b.push_raw("</select>")
+            b.push_raw("<button type=\"submit\" class=\"btn btn-merge\">Merge pull request</button>")
+            b.push_raw("</form>")
+            b.push_raw("<form method=\"POST\"")
+            b.push_attr("action", "$pr_url/state")
+            b.push_raw("><input type=\"hidden\" name=\"state\" value=\"closed\"><button type=\"submit\" class=\"btn btn-danger\">Close pull request</button></form>")
+            b.close("div")
+            b.close("section")
+        }
+
+        // Submit Review form
+        b.open_class("section", "panel")
+        b.open_class("div", "panel-head")
+        b.elem("span", "panel-title", "Submit a review")
+        b.close("div")
+        b.push_raw("<div class=\"tl-body\"><form class=\"form-stack\" method=\"POST\"")
+        b.push_attr("action", "$pr_url/reviews")
+        b.push_raw(">")
+        b.push_raw("<textarea class=\"textarea\" name=\"body\" placeholder=\"Leave a review summary (Markdown supported)...\"></textarea>")
+        b.push_raw("<div class=\"form-row\"><select class=\"select\" name=\"verdict\">")
+        b.push_raw("<option value=\"COMMENTED\">Comment</option>")
+        b.push_raw("<option value=\"APPROVED\">Approve</option>")
+        b.push_raw("<option value=\"CHANGES_REQUESTED\">Request changes</option>")
+        b.push_raw("</select><button type=\"submit\" class=\"btn btn-primary\">Submit review</button></div>")
+        b.push_raw("</form></div>")
+        b.close("section")
+
+        // New Comment form
+        b.open_class("section", "panel")
+        b.open_class("div", "panel-head")
+        b.elem("span", "panel-title", "Add a comment")
+        b.close("div")
+        b.push_raw("<div class=\"tl-body\"><form class=\"form-stack\" method=\"POST\"")
+        b.push_attr("action", "$pr_url/comments")
+        b.push_raw(">")
+        b.push_raw("<textarea class=\"textarea\" name=\"body\" placeholder=\"Write a comment (Markdown supported)...\" required></textarea>")
+        b.push_raw("<div class=\"form-row\"><button type=\"submit\" class=\"btn\">Comment</button></div>")
+        b.push_raw("</form></div>")
+        b.close("section")
+        b.close("div")
+
+        // Right Sticky Sidebar
+        b.open_class("aside", "pr-sidebar")
+        b.open_class("div", "sidebar-sec")
+        b.elem("div", "sidebar-title", "Reviewers")
+        push_reviewer_sidebar(mut b, data.reviews.view_of())
+        b.close("div")
+
+        b.open_class("div", "sidebar-sec")
+        b.elem("div", "sidebar-title", "Assignees")
+        if data.assignees.len() == 0 {
+            b.elem("div", "sidebar-empty", "No one assigned")
+        } else {
+            for i in 0..data.assignees.len() {
+                b.open_class("div", "sidebar-row")
+                b.open_class("span", "sidebar-user")
+                push_avatar(mut b, data.assignees[i], false)
+                b.push_text(data.assignees[i])
+                b.close("span")
+                b.close("div")
+            }
+        }
+        b.close("div")
+
+        b.open_class("div", "sidebar-sec")
+        b.elem("div", "sidebar-title", "Labels")
+        if data.labels.len() == 0 {
+            b.elem("div", "sidebar-empty", "None yet")
+        } else {
+            b.open_class("div", "repo-badges")
+            for i in 0..data.labels.len() {
+                push_label_pill(mut b, data.labels[i])
+            }
+            b.close("div")
+        }
+        b.push_raw("<form class=\"form-row\" style=\"margin-top:8px\" method=\"POST\"")
+        b.push_attr("action", "$pr_url/labels")
+        b.push_raw("><input class=\"input\" type=\"text\" name=\"label\" placeholder=\"Add label...\" required></form>")
+        b.close("div")
+
+        b.open_class("div", "sidebar-sec")
+        b.elem("div", "sidebar-title", "Milestone")
+        if data.milestone is .Some(ms) {
+            b.elem("div", "sidebar-row", ms.title)
+            push_milestone_bar(mut b, ms)
+        } else {
+            b.elem("div", "sidebar-empty", "No milestone")
+        }
+        b.close("div")
+
+        b.open_class("div", "sidebar-sec")
+        b.elem("div", "sidebar-title", "Status")
+        b.elem("span", "pill $scls", data.pr.state)
+        b.close("div")
+        b.close("aside")
+        b.close("div")
+    }
+
+    push_doc_footer(mut b, meta)
+    b.finish()
+}
+
+/// Renders an Issue detail page with Markdown body, reactions, comment timeline, and sidebar.
+pub fn render_issue_detail(
+    repo: RepoCard,
+    issue: IssueView,
+    comments: [CommentView],
+    labels: [LabelView],
+    assignees: [str],
+    milestone: Option<MilestoneView>,
+    reactions: [ReactionSummary],
+    meta: RenderMeta,
+) -> SafeHtml {
+    let b = HtmlBuf.with_capacity(12288)
+    let base = "/${repo.owner}/${repo.name}"
+    let iss_url = "$base/issues/${issue.number}"
+    push_doc_head(mut b, "Issue #${issue.number}: ${issue.title} · ${repo.owner}/${repo.name}")
+    push_repo_header(mut b, repo, "issues", repo.default_branch)
+
+    let scls = state_css_class(issue.state)
+    b.open_class("div", "pr-header")
+    b.open_class("div", "pr-title-row")
+    b.elem("h1", "pr-title", issue.title)
+    b.open_class("span", "pr-num")
+    b.push_text("#")
+    b.push_u64(issue.number)
+    b.close("span")
+    b.close("div")
+    b.open_class("div", "pr-meta")
+    b.elem("span", "pill $scls", issue.state)
+    b.elem("strong", "", issue.author)
+    b.push_text(" opened this issue · ")
+    b.push_u64(comments.len())
+    b.push_text(" comments")
+    b.close("div")
+    b.close("div")
+
+    b.open_class("div", "pr-layout")
+    b.open_class("div", "pr-main")
+    b.open_class("div", "timeline")
+
+    // Issue body
+    b.open_class("div", "tl-item")
+    b.elem("span", "tl-dot", "")
+    b.open_class("div", "tl-card")
+    b.open_class("div", "tl-head")
+    b.open_class("span", "tl-head-left")
+    push_avatar(mut b, issue.author, false)
+    b.elem("strong", "", issue.author)
+    b.push_text(" opened this issue")
+    b.close("span")
+    b.elem("span", "pill $scls", issue.state)
+    b.close("div")
+    b.open_class("div", "tl-body md")
+    if issue.body.len() > 0 {
+        b.push_safe(render_markdown(issue.body))
+    } else {
+        b.elem("p", "sidebar-empty", "No description provided.")
+    }
+    b.close("div")
+    push_reactions_bar(mut b, "$iss_url/reactions", reactions)
+    b.close("div")
+    b.close("div")
+
+    for i in 0..comments.len() {
+        let c = comments[i]
+        b.open_class("div", "tl-item")
+        b.elem("span", "tl-dot", "")
+        b.open_class("div", "tl-card")
+        b.open_class("div", "tl-head")
+        b.open_class("span", "tl-head-left")
+        push_avatar(mut b, c.author, false)
+        b.elem("strong", "", c.author)
+        b.push_text(" commented")
+        b.close("span")
+        let ts = format_timestamp_ms(c.created_at_ms)
+        if ts.len() > 0 {
+            b.elem("span", "mono", ts)
+        }
+        b.close("div")
+        b.open_class("div", "tl-body md")
+        b.push_safe(render_markdown(c.body))
+        b.close("div")
+        b.close("div")
+        b.close("div")
+    }
+    b.close("div")
+
+    // Comment form + Close/Reopen
+    b.open_class("section", "panel")
+    b.open_class("div", "panel-head")
+    b.elem("span", "panel-title", "Leave a comment")
+    b.close("div")
+    b.push_raw("<div class=\"tl-body\"><form class=\"form-stack\" method=\"POST\"")
+    b.push_attr("action", "$iss_url/comments")
+    b.push_raw(">")
+    b.push_raw("<textarea class=\"textarea\" name=\"body\" placeholder=\"Write a comment (Markdown supported)...\" required></textarea>")
+    b.push_raw("<div class=\"form-row\"><button type=\"submit\" class=\"btn btn-primary\">Comment</button></div>")
+    b.push_raw("</form>")
+    let next_state = if eq_ci(issue.state, "open") { "closed" } else { "open" }
+    let state_btn_label = if eq_ci(issue.state, "open") { "Close issue" } else { "Reopen issue" }
+    let state_btn_cls = if eq_ci(issue.state, "open") { "btn btn-danger" } else { "btn" }
+    b.push_raw("<form style=\"margin-top:10px\" method=\"POST\"")
+    b.push_attr("action", "$iss_url/state")
+    b.push_raw("><input type=\"hidden\" name=\"state\"")
+    b.push_attr("value", next_state)
+    b.push_raw("><button type=\"submit\"")
+    b.push_attr("class", state_btn_cls)
+    b.push_raw(">")
+    b.push_text(state_btn_label)
+    b.push_raw("</button></form></div>")
+    b.close("section")
+    b.close("div")
+
+    // Sidebar
+    b.open_class("aside", "pr-sidebar")
+    b.open_class("div", "sidebar-sec")
+    b.elem("div", "sidebar-title", "Assignees")
+    if assignees.len() == 0 {
+        b.elem("div", "sidebar-empty", "No one assigned")
+    } else {
+        for i in 0..assignees.len() {
+            b.open_class("div", "sidebar-row")
+            b.open_class("span", "sidebar-user")
+            push_avatar(mut b, assignees[i], false)
+            b.push_text(assignees[i])
+            b.close("span")
+            b.close("div")
+        }
+    }
+    b.close("div")
+
+    b.open_class("div", "sidebar-sec")
+    b.elem("div", "sidebar-title", "Labels")
+    if labels.len() == 0 {
+        b.elem("div", "sidebar-empty", "None yet")
+    } else {
+        b.open_class("div", "repo-badges")
+        for i in 0..labels.len() {
+            push_label_pill(mut b, labels[i])
+        }
+        b.close("div")
+    }
+    b.close("div")
+
+    b.open_class("div", "sidebar-sec")
+    b.elem("div", "sidebar-title", "Milestone")
+    if milestone is .Some(ms) {
+        b.elem("div", "sidebar-row", ms.title)
+        push_milestone_bar(mut b, ms)
+    } else {
+        b.elem("div", "sidebar-empty", "No milestone")
+    }
+    b.close("div")
+    b.close("aside")
+    b.close("div")
+
+    push_doc_footer(mut b, meta)
+    b.finish()
+}
+
+/// Renders the repository branches page with a Create Branch form and Compare links.
+pub fn render_branches(repo: RepoCard, branches: [BranchView], meta: RenderMeta) -> SafeHtml {
+    let b = HtmlBuf.with_capacity(8192)
+    let base = "/${repo.owner}/${repo.name}"
+    push_doc_head(mut b, "Branches · ${repo.owner}/${repo.name}")
+    push_repo_header(mut b, repo, "branches", repo.default_branch)
+
+    b.open_class("section", "panel")
+    b.open_class("div", "panel-head")
+    b.elem("span", "panel-title", "Create Branch")
+    b.close("div")
+    b.push_raw("<div class=\"tl-body\"><form class=\"form-row\" method=\"POST\"")
+    b.push_attr("action", "$base/branches")
+    b.push_raw(">")
+    b.push_raw("<input class=\"input input-inline\" type=\"text\" name=\"name\" placeholder=\"feat/new-branch\" required>")
+    b.push_raw("<input class=\"input input-inline\" type=\"text\" name=\"from\"")
+    b.push_attr("value", repo.default_branch)
+    b.push_raw(" placeholder=\"source ref\" required>")
+    b.push_raw("<button type=\"submit\" class=\"btn btn-primary\">Create branch</button>")
+    b.push_raw("</form></div>")
+    b.close("section")
+
+    b.open_class("section", "panel")
+    b.open_class("div", "panel-head")
+    b.elem("span", "panel-title", "Branches")
+    b.open_class("span", "pill mono")
+    b.push_u64(branches.len())
+    b.push_text(" total")
+    b.close("span")
+    b.close("div")
+
+    if branches.len() == 0 {
+        b.elem("div", "empty", "No branches found.")
+    } else {
+        for i in 0..branches.len() {
+            let br = branches[i]
+            b.open_class("div", "list-row")
+            b.open_class("div", "list-main")
+            b.open_class("div", "list-title")
+            b.push_raw("<a class=\"branch-pill\"")
+            b.push_attr("href", "$base/tree/${br.name}")
+            b.push_raw(">")
+            b.push_text(br.name)
+            b.close("a")
+            if br.is_default {
+                b.push_raw(" ")
+                b.elem("span", "pill open", "default")
+            }
+            b.close("div")
+            b.open_class("div", "list-sub")
+            b.elem("span", "oid-chip", br.oid_short)
+            b.push_text(br.subject)
+            b.push_raw("<span>·</span>")
+            b.elem("span", "", br.author)
+            b.close("div")
+            b.close("div")
+            b.open_class("div", "list-right")
+            if !br.is_default {
+                b.push_raw("<a class=\"btn btn-sm\"")
+                b.push_attr("href", "$base/compare/${repo.default_branch}...${br.name}")
+                b.push_raw(">Compare</a>")
+            }
+            b.push_raw("<a class=\"btn btn-sm\"")
+            b.push_attr("href", "$base/tree/${br.name}")
+            b.push_raw(">Browse</a>")
+            b.close("div")
+            b.close("div")
+        }
+    }
+    b.close("section")
+
+    push_doc_footer(mut b, meta)
+    b.finish()
+}
+
+/// Renders the repository releases page with Markdown release notes and Create Release form.
+pub fn render_releases(repo: RepoCard, releases: [ReleaseView], meta: RenderMeta) -> SafeHtml {
+    let b = HtmlBuf.with_capacity(10240)
+    let base = "/${repo.owner}/${repo.name}"
+    push_doc_head(mut b, "Releases · ${repo.owner}/${repo.name}")
+    push_repo_header(mut b, repo, "releases", repo.default_branch)
+
+    if releases.len() == 0 {
+        b.open_class("section", "panel")
+        b.elem("div", "empty", "No releases published yet.")
+        b.close("section")
+    } else {
+        for i in 0..releases.len() {
+            let rel = releases[i]
+            b.open_class("section", "panel")
+            b.open_class("div", "panel-head")
+            b.open_class("div", "tl-head-left")
+            b.elem("span", "pill accent mono", rel.tag_name)
+            b.elem("span", "panel-title", rel.title)
+            if rel.prerelease {
+                b.elem("span", "pill", "pre-release")
+            } else if i == 0 {
+                b.elem("span", "pill open", "latest")
+            }
+            b.close("div")
+            b.open_class("div", "list-sub")
+            b.elem("span", "", rel.author)
+            let ts = format_timestamp_ms(rel.created_at_ms)
+            if ts.len() > 0 {
+                b.push_raw("<span>·</span>")
+                b.elem("span", "mono", ts)
+            }
+            b.close("div")
+            b.close("div")
+            b.open_class("article", "md")
+            b.push_safe(render_markdown(rel.body))
+            b.close("article")
+            b.close("section")
+        }
+    }
+
+    b.open_class("section", "panel")
+    b.open_class("div", "panel-head")
+    b.elem("span", "panel-title", "Draft a new release")
+    b.close("div")
+    b.push_raw("<div class=\"tl-body\"><form class=\"form-stack\" method=\"POST\"")
+    b.push_attr("action", "$base/releases")
+    b.push_raw(">")
+    b.open_class("div", "two-col")
+    b.push_raw("<div><label class=\"form-label\">Tag name</label><input class=\"input\" type=\"text\" name=\"tag_name\" placeholder=\"v0.1.0\" required></div>")
+    b.push_raw("<div><label class=\"form-label\">Release title</label><input class=\"input\" type=\"text\" name=\"title\" placeholder=\"Initial Release\" required></div>")
+    b.close("div")
+    b.push_raw("<div><label class=\"form-label\">Release notes (Markdown)</label><textarea class=\"textarea\" name=\"body\" placeholder=\"Describe changes in this release...\"></textarea></div>")
+    b.push_raw("<div class=\"form-row\"><label class=\"repo-meta-item\"><input type=\"checkbox\" name=\"prerelease\" value=\"1\"> Pre-release</label><button type=\"submit\" class=\"btn btn-primary\">Publish release</button></div>")
+    b.push_raw("</form></div>")
+    b.close("section")
+
+    push_doc_footer(mut b, meta)
+    b.finish()
+}
+
+/// Renders a branch/commit comparison view with unified or split diff and pre-filled Open PR form.
+pub fn render_compare(
+    repo: RepoCard,
+    base_ref: str,
+    head_ref: str,
+    diff_mode: str,
+    commits: [CommitRow],
+    files: [DiffFileView],
+    meta: RenderMeta,
+) -> SafeHtml {
+    let b = HtmlBuf.with_capacity(16384)
+    let base = "/${repo.owner}/${repo.name}"
+    let mode = if eq_ci(diff_mode, "split") { "split" } else { "unified" }
+    push_doc_head(mut b, "Compare $base_ref...$head_ref · ${repo.owner}/${repo.name}")
+    push_repo_header(mut b, repo, "prs", head_ref)
+
+    // Pre-filled Open PR card
+    b.open_class("section", "panel")
+    b.open_class("div", "panel-head")
+    b.open_class("span", "panel-title")
+    b.push_text("Comparing ")
+    b.elem("span", "branch-pill", "$base_ref ← $head_ref")
+    b.close("span")
+    b.open_class("div", "diff-summary")
+    let _ = push_total_diff_pills(mut b, files)
+    b.close("div")
+    b.close("div")
+    b.push_raw("<div class=\"tl-body\"><form class=\"form-stack\" method=\"POST\"")
+    b.push_attr("action", "$base/pulls")
+    b.push_raw(">")
+    b.open_class("div", "form-row")
+    b.push_raw("<input class=\"input input-inline\" type=\"text\" name=\"target_branch\"")
+    b.push_attr("value", base_ref)
+    b.push_raw(" required>")
+    b.elem("span", "repo-sep", "←")
+    b.push_raw("<input class=\"input input-inline\" type=\"text\" name=\"source_branch\"")
+    b.push_attr("value", head_ref)
+    b.push_raw(" required>")
+    b.close("div")
+    b.push_raw("<input class=\"input\" type=\"text\" name=\"title\" placeholder=\"Pull request title\" required>")
+    b.push_raw("<textarea class=\"textarea\" name=\"body\" placeholder=\"Describe your changes...\"></textarea>")
+    b.push_raw("<div class=\"form-row\"><button type=\"submit\" class=\"btn btn-primary\">Open pull request</button></div>")
+    b.push_raw("</form></div>")
+    b.close("section")
+
+    // Commits
+    b.open_class("section", "panel")
+    b.open_class("div", "panel-head")
+    b.elem("span", "panel-title", "Commits")
+    b.open_class("span", "tab-count")
+    b.push_u64(commits.len())
+    b.close("span")
+    b.close("div")
+    if commits.len() == 0 {
+        b.elem("div", "empty", "No commits between $base_ref and $head_ref.")
+    } else {
+        for i in 0..commits.len() {
+            let c = commits[i]
+            b.open_class("div", "list-row")
+            b.open_class("div", "list-main")
+            b.elem("div", "list-title", c.subject)
+            b.open_class("div", "list-sub")
+            b.elem("span", "", c.author_name)
+            b.push_raw("<span>·</span>")
+            b.elem("span", "mono", format_timestamp(c.timestamp))
+            b.close("div")
+            b.close("div")
+            b.elem("a", "oid-chip", c.short_oid)
+            b.close("div")
+        }
+    }
+    b.close("section")
+
+    // Diff toolbar + toggle
+    b.open_class("div", "toolbar")
+    b.open_class("span", "pill")
+    b.push_u64(files.len())
+    b.push_text(" changed files")
+    b.close("span")
+    b.open_class("div", "toggle-group")
+    b.push_raw("<a")
+    b.push_attr("class", if mode == "unified" { "toggle-pill active" } else { "toggle-pill" })
+    b.push_attr("href", "$base/compare/$base_ref...$head_ref?diff=unified")
+    b.push_raw(">Unified</a>")
+    b.push_raw("<a")
+    b.push_attr("class", if mode == "split" { "toggle-pill active" } else { "toggle-pill" })
+    b.push_attr("href", "$base/compare/$base_ref...$head_ref?diff=split")
+    b.push_raw(">Split</a>")
+    b.close("div")
+    b.close("div")
+
+    let no_inline: Vec<InlineCommentView> = []
+    for fi in 0..files.len() {
+        push_diff_file_panel(mut b, files[fi], fi, mode, no_inline.view_of(), .None)
+    }
+
+    push_doc_footer(mut b, meta)
+    b.finish()
+}
+
+/// Renders a line-by-line git blame view with commit/author gutter and syntax-highlighted code.
+pub fn render_blame(
+    repo: RepoCard,
+    ref_name: str,
+    path: str,
+    rows: [BlameRow],
+    meta: RenderMeta,
+) -> SafeHtml {
+    let b = HtmlBuf.with_capacity(12288)
+    let base = "/${repo.owner}/${repo.name}"
+    push_doc_head(mut b, "Blame $path · ${repo.owner}/${repo.name}")
+    push_repo_header(mut b, repo, "code", ref_name)
+
+    b.open_class("div", "toolbar")
+    push_path_breadcrumbs(mut b, base, ref_name, path, true)
+    b.open_class("div", "repo-badges")
+    b.push_raw("<a class=\"btn\"")
+    b.push_attr("href", "$base/blob/$ref_name/$path")
+    b.push_raw(">View code</a>")
+    b.push_raw("<a class=\"btn\"")
+    b.push_attr("href", "$base/raw/$ref_name/$path")
+    b.push_raw(">Raw</a>")
+    b.close("div")
+    b.close("div")
+
+    b.open_class("section", "panel")
+    b.open_class("div", "panel-head")
+    b.elem("span", "panel-title mono", "Blame · $path")
+    b.open_class("span", "pill mono")
+    b.push_u64(rows.len())
+    b.push_text(" lines")
+    b.close("span")
+    b.close("div")
+
+    if rows.len() == 0 {
+        b.elem("div", "empty", "No blame information available for this file.")
+    } else {
+        b.open_class("div", "code-wrap")
+        b.open_class("table", "blame-table")
+        b.open("tbody")
+        for i in 0..rows.len() {
+            let r = rows[i]
+            b.open("tr")
+            b.open_class("td", "blame-gutter")
+            b.open_class("div", "blame-meta")
+            b.push_raw("<a class=\"oid-chip\"")
+            b.push_attr("href", "$base/commit/${r.oid_hex}")
+            b.push_raw(">")
+            b.push_text(r.oid_short)
+            b.close("a")
+            b.elem("span", "", r.author)
+            b.close("div")
+            b.close("td")
+            b.open_class("td", "line-num")
+            b.push_u64(r.line_num)
+            b.close("td")
+            b.elem("td", "line-code", r.text)
+            b.close("tr")
+        }
+        b.close("tbody")
+        b.close("table")
+        b.close("div")
+    }
+    b.close("section")
+
+    push_doc_footer(mut b, meta)
+    b.finish()
+}
+
+/// Renders the combined Labels and Milestones management page.
+pub fn render_labels_milestones(
+    repo: RepoCard,
+    labels: [LabelView],
+    milestones: [MilestoneView],
+    meta: RenderMeta,
+) -> SafeHtml {
+    let b = HtmlBuf.with_capacity(10240)
+    let base = "/${repo.owner}/${repo.name}"
+    push_doc_head(mut b, "Labels & Milestones · ${repo.owner}/${repo.name}")
+    push_repo_header(mut b, repo, "issues", repo.default_branch)
+
+    b.open_class("div", "two-col")
+    // Labels panel
+    b.open_class("section", "panel")
+    b.open_class("div", "panel-head")
+    b.elem("span", "panel-title", "Labels")
+    b.open_class("span", "tab-count")
+    b.push_u64(labels.len())
+    b.close("span")
+    b.close("div")
+    if labels.len() == 0 {
+        b.elem("div", "empty", "No labels created yet.")
+    } else {
+        for i in 0..labels.len() {
+            let lbl = labels[i]
+            b.open_class("div", "list-row")
+            b.open_class("div", "list-main")
+            push_label_pill(mut b, lbl)
+            if lbl.description.len() > 0 {
+                b.elem("p", "list-body-preview", lbl.description)
+            }
+            b.close("div")
+            b.elem("span", "pill mono", sanitize_hex_color(lbl.color))
+            b.close("div")
+        }
+    }
+    b.push_raw("<div class=\"tl-body\"><form class=\"form-stack\" method=\"POST\"")
+    b.push_attr("action", "$base/labels")
+    b.push_raw(">")
+    b.push_raw("<div class=\"form-row\"><input class=\"input input-inline\" type=\"text\" name=\"name\" placeholder=\"bug\" required><input class=\"input input-inline\" type=\"text\" name=\"color\" value=\"#dc1f3a\" placeholder=\"#dc1f3a\"></div>")
+    b.push_raw("<input class=\"input\" type=\"text\" name=\"description\" placeholder=\"Description\">")
+    b.push_raw("<button type=\"submit\" class=\"btn btn-primary\">Create label</button>")
+    b.push_raw("</form></div>")
+    b.close("section")
+
+    // Milestones panel
+    b.open_class("section", "panel")
+    b.open_class("div", "panel-head")
+    b.elem("span", "panel-title", "Milestones")
+    b.open_class("span", "tab-count")
+    b.push_u64(milestones.len())
+    b.close("span")
+    b.close("div")
+    if milestones.len() == 0 {
+        b.elem("div", "empty", "No milestones created yet.")
+    } else {
+        for i in 0..milestones.len() {
+            let ms = milestones[i]
+            let scls = state_css_class(ms.state)
+            b.open_class("div", "list-row")
+            b.open_class("div", "list-main")
+            b.open_class("div", "list-title")
+            b.push_text(ms.title)
+            b.push_raw(" ")
+            b.elem("span", "pill $scls", ms.state)
+            b.close("div")
+            if ms.description.len() > 0 {
+                b.elem("p", "list-body-preview", ms.description)
+            }
+            if ms.due_on.len() > 0 {
+                b.elem("div", "list-sub mono", "Due ${ms.due_on}")
+            }
+            push_milestone_bar(mut b, ms)
+            b.close("div")
+            b.close("div")
+        }
+    }
+    b.push_raw("<div class=\"tl-body\"><form class=\"form-stack\" method=\"POST\"")
+    b.push_attr("action", "$base/milestones")
+    b.push_raw(">")
+    b.push_raw("<div class=\"form-row\"><input class=\"input input-inline\" type=\"text\" name=\"title\" placeholder=\"v1.0\" required><input class=\"input input-inline\" type=\"date\" name=\"due_on\"></div>")
+    b.push_raw("<input class=\"input\" type=\"text\" name=\"description\" placeholder=\"Milestone goals\">")
+    b.push_raw("<button type=\"submit\" class=\"btn btn-primary\">Create milestone</button>")
+    b.push_raw("</form></div>")
+    b.close("section")
+    b.close("div")
+
+    push_doc_footer(mut b, meta)
+    b.finish()
+}
+
+/// Renders the 2-column repository Wiki page with Markdown rendering and page editor form.
+pub fn render_wiki(
+    repo: RepoCard,
+    pages: [WikiView],
+    active: Option<WikiView>,
+    meta: RenderMeta,
+) -> SafeHtml {
+    let b = HtmlBuf.with_capacity(10240)
+    let base = "/${repo.owner}/${repo.name}"
+    push_doc_head(mut b, "Wiki · ${repo.owner}/${repo.name}")
+    push_repo_header(mut b, repo, "wiki", repo.default_branch)
+
+    b.open_class("div", "wiki-layout")
+    // Main content
+    b.open_class("div", "pr-main")
+    b.open_class("section", "panel")
+    if active is .Some(pg) {
+        b.open_class("div", "panel-head")
+        b.elem("span", "panel-title", pg.title)
+        b.elem("span", "pill", "by ${pg.author}")
+        b.close("div")
+        b.open_class("article", "md")
+        b.push_safe(render_markdown(pg.body))
+        b.close("article")
+    } else {
+        b.open_class("div", "panel-head")
+        b.elem("span", "panel-title", "Wiki")
+        b.close("div")
+        b.elem("div", "empty", "Select a wiki page or create one below.")
+    }
+    b.close("section")
+
+    b.open_class("section", "panel")
+    b.open_class("div", "panel-head")
+    b.elem("span", "panel-title", "Create or Edit Wiki Page")
+    b.close("div")
+    b.push_raw("<div class=\"tl-body\"><form class=\"form-stack\" method=\"POST\"")
+    b.push_attr("action", "$base/wiki")
+    b.push_raw(">")
+    b.open_class("div", "two-col")
+    b.push_raw("<div><label class=\"form-label\">Slug</label><input class=\"input\" type=\"text\" name=\"slug\" placeholder=\"home\" required></div>")
+    b.push_raw("<div><label class=\"form-label\">Title</label><input class=\"input\" type=\"text\" name=\"title\" placeholder=\"Home\" required></div>")
+    b.close("div")
+    b.push_raw("<div><label class=\"form-label\">Content (Markdown)</label><textarea class=\"textarea\" name=\"body\" placeholder=\"Write documentation...\"></textarea></div>")
+    b.push_raw("<div class=\"form-row\"><button type=\"submit\" class=\"btn btn-primary\">Save page</button></div>")
+    b.push_raw("</form></div>")
+    b.close("section")
+    b.close("div")
+
+    // Right wiki sidebar
+    b.open_class("aside", "panel")
+    b.open_class("div", "panel-head")
+    b.elem("span", "panel-title", "Pages")
+    b.open_class("span", "tab-count")
+    b.push_u64(pages.len())
+    b.close("span")
+    b.close("div")
+    if pages.len() == 0 {
+        b.elem("div", "empty", "No pages yet.")
+    } else {
+        let active_slug = if active is .Some(a) { a.slug } else { "" }
+        for i in 0..pages.len() {
+            let p = pages[i]
+            let cls = if p.slug == active_slug { "wiki-nav-link active" } else { "wiki-nav-link" }
+            b.push_raw("<a")
+            b.push_attr("class", cls)
+            b.push_attr("href", "$base/wiki/${p.slug}")
+            b.push_raw(">")
+            b.push_text(p.title)
+            b.close("a")
+        }
+    }
+    b.close("aside")
+    b.close("div")
+
+    push_doc_footer(mut b, meta)
+    b.finish()
+}
+
+/// Renders the repository Settings page including general metadata, topics, and danger zone.
+pub fn render_repo_settings(
+    repo: RepoCard,
+    settings: RepoMetaView,
+    branches: [str],
+    meta: RenderMeta,
+) -> SafeHtml {
+    let b = HtmlBuf.with_capacity(8192)
+    let base = "/${repo.owner}/${repo.name}"
+    push_doc_head(mut b, "Settings · ${repo.owner}/${repo.name}")
+    push_repo_header(mut b, repo, "settings", repo.default_branch)
+
+    b.open_class("section", "panel")
+    b.open_class("div", "panel-head")
+    b.elem("span", "panel-title", "General Settings")
+    b.open_class("div", "repo-badges")
+    b.elem("span", "pill", settings.visibility)
+    if settings.archived {
+        b.elem("span", "pill closed", "archived")
+    }
+    if settings.license.len() > 0 {
+        b.elem("span", "pill mono", settings.license)
+    }
+    b.open_class("span", "pill")
+    b.push_u64(settings.watchers)
+    b.push_text(" watchers")
+    b.close("span")
+    b.close("div")
+    b.close("div")
+
+    b.push_raw("<div class=\"tl-body\"><form class=\"form-stack\" method=\"POST\"")
+    b.push_attr("action", "$base/settings")
+    b.push_raw(">")
+    if settings.forked_from is .Some(parent) {
+        b.elem("div", "list-sub", "Forked from $parent")
+    }
+    b.push_raw("<div><label class=\"form-label\">Description</label><input class=\"input\" type=\"text\" name=\"description\"")
+    b.push_attr("value", repo.description)
+    b.push_raw("></div>")
+    b.open_class("div", "two-col")
+    b.push_raw("<div><label class=\"form-label\">Default branch</label><select class=\"select\" name=\"default_branch\">")
+    for i in 0..branches.len() {
+        let br = branches[i]
+        b.push_raw("<option")
+        b.push_attr("value", br)
+        if br == repo.default_branch {
+            b.push_raw(" selected")
+        }
+        b.push_raw(">")
+        b.push_text(br)
+        b.push_raw("</option>")
+    }
+    b.push_raw("</select></div>")
+    b.push_raw("<div><label class=\"form-label\">Visibility</label><select class=\"select\" name=\"visibility\">")
+    b.push_raw("<option value=\"public\"")
+    if eq_ci(settings.visibility, "public") { b.push_raw(" selected") }
+    b.push_raw(">Public</option><option value=\"private\"")
+    if eq_ci(settings.visibility, "private") { b.push_raw(" selected") }
+    b.push_raw(">Private</option></select></div>")
+    b.close("div")
+    b.push_raw("<div><label class=\"form-label\">License</label><input class=\"input\" type=\"text\" name=\"license\"")
+    b.push_attr("value", settings.license)
+    b.push_raw("></div>")
+    if settings.topics.len() > 0 {
+        b.open_class("div", "repo-badges")
+        for i in 0..settings.topics.len() {
+            b.elem("span", "topic-pill", settings.topics[i])
+        }
+        b.close("div")
+    }
+    b.push_raw("<div class=\"form-row\"><button type=\"submit\" class=\"btn btn-primary\">Save changes</button></div>")
+    b.push_raw("</form></div>")
+    b.close("section")
+
+    b.open_class("section", "panel danger-zone")
+    b.open_class("div", "panel-head")
+    b.elem("span", "panel-title", "Danger Zone")
+    b.close("div")
+    b.open_class("div", "list-row")
+    b.open_class("div", "list-main")
+    b.elem("div", "list-title", if settings.archived { "Unarchive repository" } else { "Archive repository" })
+    b.elem("div", "list-sub", "Mark this repository as read-only and hide active mutation controls.")
+    b.close("div")
+    b.push_raw("<form method=\"POST\"")
+    b.push_attr("action", "$base/settings/archive")
+    b.push_raw("><button type=\"submit\" class=\"btn btn-danger\">")
+    b.push_text(if settings.archived { "Unarchive" } else { "Archive" })
+    b.push_raw("</button></form>")
+    b.close("div")
+    b.close("section")
+
+    push_doc_footer(mut b, meta)
+    b.finish()
+}
+
+/// Renders global Search results across repositories, issues, and code hits.
+pub fn render_search(
+    query: str,
+    active_type: str,
+    repos: [RepoCard],
+    issues: [IssueView],
+    code_hits: [CodeHitView],
+    meta: RenderMeta,
+) -> SafeHtml {
+    let b = HtmlBuf.with_capacity(10240)
+    push_doc_head(mut b, if query.len() > 0 { "Search: $query" } else { "Search" })
+
+    b.open_class("section", "panel")
+    b.open_class("div", "panel-head")
+    b.elem("span", "panel-title", "Search BloodGit")
+    b.close("div")
+    b.push_raw("<div class=\"tl-body\"><form class=\"form-row\" method=\"GET\" action=\"/search\">")
+    b.push_raw("<input class=\"input\" style=\"flex:1;min-width:220px\" type=\"search\" name=\"q\"")
+    b.push_attr("value", query)
+    b.push_raw(" placeholder=\"Search repositories, issues, or code...\">")
+    b.push_raw("<input type=\"hidden\" name=\"type\"")
+    b.push_attr("value", active_type)
+    b.push_raw(">")
+    b.push_raw("<button type=\"submit\" class=\"btn btn-primary\">Search</button>")
+    b.push_raw("</form></div>")
+    b.close("section")
+
+    let is_issues = eq_ci(active_type, "issues")
+    let is_code = eq_ci(active_type, "code")
+    let is_repos = !is_issues && !is_code
+
+    b.open_class("nav", "tabs")
+    b.push_raw("<a")
+    b.push_attr("class", if is_repos { "tab active" } else { "tab" })
+    b.push_attr("href", "/search?q=$query&type=repos")
+    b.push_raw(">Repositories ")
+    b.open_class("span", "tab-count")
+    b.push_u64(repos.len())
+    b.close("span")
+    b.close("a")
+
+    b.push_raw("<a")
+    b.push_attr("class", if is_issues { "tab active" } else { "tab" })
+    b.push_attr("href", "/search?q=$query&type=issues")
+    b.push_raw(">Issues ")
+    b.open_class("span", "tab-count")
+    b.push_u64(issues.len())
+    b.close("span")
+    b.close("a")
+
+    b.push_raw("<a")
+    b.push_attr("class", if is_code { "tab active" } else { "tab" })
+    b.push_attr("href", "/search?q=$query&type=code")
+    b.push_raw(">Code ")
+    b.open_class("span", "tab-count")
+    b.push_u64(code_hits.len())
+    b.close("span")
+    b.close("a")
+    b.close("nav")
+
+    if is_issues {
+        b.open_class("section", "panel")
+        if issues.len() == 0 {
+            b.elem("div", "empty", "No matching issues found.")
+        } else {
+            for i in 0..issues.len() {
+                let iss = issues[i]
+                b.open_class("div", "list-row")
+                b.open_class("div", "list-main")
+                b.elem("div", "list-title", iss.title)
+                b.open_class("div", "list-sub")
+                b.elem("span", "mono", "#${iss.number}")
+                b.push_raw("<span>·</span>")
+                b.elem("span", "", iss.author)
+                b.close("div")
+                b.close("div")
+                b.elem("span", "pill ${state_css_class(iss.state)}", iss.state)
+                b.close("div")
+            }
+        }
+        b.close("section")
+    } else if is_code {
+        if code_hits.len() == 0 {
+            b.open_class("section", "panel")
+            b.elem("div", "empty", "No matching code lines found.")
+            b.close("section")
+        } else {
+            for i in 0..code_hits.len() {
+                let hit = code_hits[i]
+                b.open_class("div", "search-hit-card")
+                b.open_class("div", "search-hit-head")
+                b.push_raw("<span><strong>")
+                b.push_text(hit.repo_key)
+                b.push_raw("</strong> · ")
+                b.push_text(hit.path)
+                b.push_raw("</span>")
+                b.elem("span", "pill mono", "L${hit.line_num}")
+                b.close("div")
+                b.elem("div", "search-hit-code", hit.line_text)
+                b.close("div")
+            }
+        }
+    } else {
+        if repos.len() == 0 {
+            b.open_class("section", "panel")
+            b.elem("div", "empty", "No matching repositories found.")
+            b.close("section")
+        } else {
+            b.open_class("section", "repo-grid")
+            for i in 0..repos.len() {
+                push_repo_card(mut b, repos[i])
+            }
+            b.close("section")
+        }
+    }
+
+    push_doc_footer(mut b, meta)
+    b.finish()
+}
+
+/// Renders the global platform Activity Feed page.
+pub fn render_activity(items: [ActivityView], meta: RenderMeta) -> SafeHtml {
+    let b = HtmlBuf.with_capacity(8192)
+    push_doc_head(mut b, "Activity")
+
+    b.push_raw("<section class=\"hero\"><div>")
+    b.push_raw("<h1 class=\"hero-title\">Activity Feed</h1>")
+    b.push_raw("<p class=\"hero-sub\">Recent pushes, pull requests, reviews, and issues across BloodGit.</p>")
+    b.push_raw("</div></section>")
+
+    b.open_class("section", "panel")
+    b.open_class("div", "panel-head")
+    b.elem("span", "panel-title", "Recent Events")
+    b.open_class("span", "tab-count")
+    b.push_u64(items.len())
+    b.close("span")
+    b.close("div")
+    if items.len() == 0 {
+        b.elem("div", "empty", "No activity recorded yet.")
+    } else {
+        for i in 0..items.len() {
+            let act = items[i]
+            b.open_class("div", "activity-row")
+            push_avatar(mut b, act.actor, false)
+            b.open_class("div", "list-main")
+            b.push_raw("<strong>")
+            b.push_text(act.actor)
+            b.push_raw("</strong> ")
+            b.push_text(act.action)
+            b.push_raw(" <a class=\"mono\"")
+            b.push_attr("href", act.target_url)
+            b.push_raw(">")
+            b.push_text(act.repo_key)
+            b.close("a")
+            if act.summary.len() > 0 {
+                b.elem("div", "list-sub", act.summary)
+            }
+            b.close("div")
+            b.close("div")
+        }
+    }
+    b.close("section")
+
+    push_doc_footer(mut b, meta)
+    b.finish()
+}

@@ -1,0 +1,144 @@
+namespace forge.db
+
+@derive(std.Json, Eq, Show)
+pub struct UserRecord {
+    pub username: str,
+    pub display_name: str,
+    pub bio: str,
+    pub email: str,
+    pub location: str,
+    pub website: str,
+    pub created_at_ms: u64,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct OrgRecord {
+    pub slug: str,
+    pub display_name: str,
+    pub description: str,
+    pub website: str,
+    pub created_at_ms: u64,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct OrgMember {
+    pub org_slug: str,
+    pub username: str,
+    pub role: str,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct TeamRecord {
+    pub org_slug: str,
+    pub slug: str,
+    pub name: str,
+    pub permission: str,
+    pub members: Vec<str>,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct RepoSettings {
+    pub repo_key: str,
+    pub visibility: str,
+    pub topics: Vec<str>,
+    pub forked_from: Option<str>,
+    pub archived: bool,
+    pub license: str,
+    pub watchers: u64,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct LabelRecord {
+    pub repo_key: str,
+    pub name: str,
+    pub color: str,
+    pub description: str,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct MilestoneRecord {
+    pub repo_key: str,
+    pub number: u64,
+    pub title: str,
+    pub description: str,
+    pub due_on: str,
+    pub state: str,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct IssueMeta {
+    pub repo_key: str,
+    pub target_kind: str,
+    pub target_number: u64,
+    pub labels: Vec<str>,
+    pub assignees: Vec<str>,
+    pub milestone_number: Option<u64>,
+    pub draft: bool,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ReviewRecord {
+    pub id: u64,
+    pub repo_key: str,
+    pub pr_number: u64,
+    pub author: str,
+    pub verdict: str,
+    pub body: str,
+    pub commit_oid: str,
+    pub created_at_ms: u64,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct InlineCommentRecord {
+    pub id: u64,
+    pub repo_key: str,
+    pub pr_number: u64,
+    pub path: str,
+    pub line: u64,
+    pub side: str,
+    pub author: str,
+    pub body: str,
+    pub created_at_ms: u64,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ReleaseRecord {
+    pub id: u64,
+    pub repo_key: str,
+    pub tag_name: str,
+    pub title: str,
+    pub body: str,
+    pub author: str,
+    pub prerelease: bool,
+    pub created_at_ms: u64,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ReactionRecord {
+    pub repo_key: str,
+    pub target_kind: str,
+    pub target_number: u64,
+    pub emoji: str,
+    pub author: str,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct WikiPageRecord {
+    pub repo_key: str,
+    pub slug: str,
+    pub title: str,
+    pub body: str,
+    pub author: str,
+    pub updated_at_ms: u64,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ActivityRecord {
+    pub id: u64,
+    pub actor: str,
+    pub action: str,
+    pub repo_key: str,
+    pub target_url: str,
+    pub summary: str,
+    pub created_at_ms: u64,
+}

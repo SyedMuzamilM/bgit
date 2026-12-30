@@ -1,0 +1,1297 @@
+namespace forge.ssr
+
+@derive(Eq, Show, Copy)
+priv enum Lang {
+    Plain,
+    Blood,
+    Rust,
+    C,
+    Go,
+    Js,
+    Python,
+    Json,
+    Shell,
+}
+
+@derive(Copy)
+priv struct LineSpan {
+    priv start: u64,
+    priv end: u64,
+}
+
+priv fn split_line_spans(src: [u8]) -> Vec<LineSpan> {
+    let spans: Vec<LineSpan> = []
+    let n = src.len()
+    if n == 0 {
+        return spans
+    }
+    let start: u64 = 0
+    let i: u64 = 0
+    while i <= n {
+        if i == n || src[i] == '\n' {
+            let end = i
+            if end > start && src[end - 1] == '\r' {
+                end -= 1
+            }
+            spans.push(LineSpan { start: start, end: end })
+            start = i + 1
+        }
+        i += 1
+    }
+    spans
+}
+
+priv fn trim_span(src: [u8], s: u64, e: u64) -> LineSpan {
+    let a = s
+    let b = e
+    while a < b && (src[a] == ' ' || src[a] == '\t') {
+        a += 1
+    }
+    while b > a && (src[b - 1] == ' ' || src[b - 1] == '\t') {
+        b -= 1
+    }
+    LineSpan { start: a, end: b }
+}
+
+priv fn span_is_blank(src: [u8], sp: LineSpan) -> bool {
+    let t = trim_span(src, sp.start, sp.end)
+    t.start == t.end
+}
+
+@inline(always)
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+@inline(always)
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+@inline(always)
+priv fn is_ident_start(b: u8) -> bool {
+    is_ascii_alpha(b) || b == '_'
+}
+
+@inline(always)
+priv fn is_ident_cont(b: u8) -> bool {
+    is_ascii_alpha(b) || is_ascii_digit(b) || b == '_'
+}
+
+@inline(always)
+priv fn is_hex_digit(b: u8) -> bool {
+    is_ascii_digit(b) || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+priv fn bytes_to_str(bs: [u8]) -> str {
+    std.text.from_utf8_lossy(bs)
+}
+
+priv fn bytes_eq_str(bs: [u8], s: str) -> bool {
+    let sb: [u8] = s
+    if bs.len() != sb.len() {
+        return false
+    }
+    for i in 0..bs.len() {
+        if bs[i] != sb[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn bytes_eq_ci_str(bs: [u8], lower_lit: str) -> bool {
+    let lb: [u8] = lower_lit
+    eq_ascii_ci(bs, lb)
+}
+
+priv fn detect_lang_from_tag(tag: [u8]) -> Lang {
+    if bytes_eq_ci_str(tag, "blood") { return .Blood }
+    if bytes_eq_ci_str(tag, "rs") || bytes_eq_ci_str(tag, "rust") { return .Rust }
+    if bytes_eq_ci_str(tag, "c")
+        || bytes_eq_ci_str(tag, "h")
+        || bytes_eq_ci_str(tag, "cpp")
+        || bytes_eq_ci_str(tag, "cc")
+        || bytes_eq_ci_str(tag, "cxx")
+        || bytes_eq_ci_str(tag, "hpp")
+        || bytes_eq_ci_str(tag, "c++")
+    {
+        return .C
+    }
+    if bytes_eq_ci_str(tag, "go") || bytes_eq_ci_str(tag, "golang") { return .Go }
+    if bytes_eq_ci_str(tag, "js")
+        || bytes_eq_ci_str(tag, "javascript")
+        || bytes_eq_ci_str(tag, "jsx")
+        || bytes_eq_ci_str(tag, "mjs")
+        || bytes_eq_ci_str(tag, "cjs")
+        || bytes_eq_ci_str(tag, "ts")
+        || bytes_eq_ci_str(tag, "typescript")
+        || bytes_eq_ci_str(tag, "tsx")
+    {
+        return .Js
+    }
+    if bytes_eq_ci_str(tag, "py") || bytes_eq_ci_str(tag, "python") { return .Python }
+    if bytes_eq_ci_str(tag, "json") { return .Json }
+    if bytes_eq_ci_str(tag, "sh")
+        || bytes_eq_ci_str(tag, "bash")
+        || bytes_eq_ci_str(tag, "zsh")
+        || bytes_eq_ci_str(tag, "shell")
+    {
+        return .Shell
+    }
+    .Plain
+}
+
+priv fn detect_lang_from_filename(filename: str) -> Lang {
+    let fb: [u8] = filename
+    let n = fb.len()
+    let dot_pos = n
+    let i = n
+    while i > 0 {
+        i -= 1
+        let b = fb[i]
+        if b == '/' {
+            break
+        }
+        if b == '.' {
+            dot_pos = i
+            break
+        }
+    }
+    if dot_pos < n && dot_pos + 1 < n {
+        let ext = fb[(dot_pos + 1)..n]
+        let lang = detect_lang_from_tag(ext)
+        if lang != .Plain {
+            return lang
+        }
+    }
+    detect_lang_from_tag(fb)
+}
+
+priv fn is_blood_kw(w: [u8]) -> bool {
+    bytes_eq_str(w, "fn") || bytes_eq_str(w, "pub") || bytes_eq_str(w, "priv")
+        || bytes_eq_str(w, "let") || bytes_eq_str(w, "mut") || bytes_eq_str(w, "move")
+        || bytes_eq_str(w, "view") || bytes_eq_str(w, "linear") || bytes_eq_str(w, "struct")
+        || bytes_eq_str(w, "enum") || bytes_eq_str(w, "service") || bytes_eq_str(w, "layer")
+        || bytes_eq_str(w, "trait") || bytes_eq_str(w, "impl") || bytes_eq_str(w, "type")
+        || bytes_eq_str(w, "const") || bytes_eq_str(w, "namespace") || bytes_eq_str(w, "use")
+        || bytes_eq_str(w, "if") || bytes_eq_str(w, "else") || bytes_eq_str(w, "match")
+        || bytes_eq_str(w, "for") || bytes_eq_str(w, "in") || bytes_eq_str(w, "while")
+        || bytes_eq_str(w, "loop") || bytes_eq_str(w, "break") || bytes_eq_str(w, "continue")
+        || bytes_eq_str(w, "return") || bytes_eq_str(w, "try") || bytes_eq_str(w, "catch")
+        || bytes_eq_str(w, "fail") || bytes_eq_str(w, "fails") || bytes_eq_str(w, "needs")
+        || bytes_eq_str(w, "provide") || bytes_eq_str(w, "requires") || bytes_eq_str(w, "ensures")
+        || bytes_eq_str(w, "where") || bytes_eq_str(w, "with") || bytes_eq_str(w, "fork")
+        || bytes_eq_str(w, "defer") || bytes_eq_str(w, "errdefer") || bytes_eq_str(w, "test")
+        || bytes_eq_str(w, "true") || bytes_eq_str(w, "false") || bytes_eq_str(w, "self")
+        || bytes_eq_str(w, "is") || bytes_eq_str(w, "shareable") || bytes_eq_str(w, "unsafe")
+}
+
+priv fn is_rust_kw(w: [u8]) -> bool {
+    bytes_eq_str(w, "fn") || bytes_eq_str(w, "pub") || bytes_eq_str(w, "let")
+        || bytes_eq_str(w, "mut") || bytes_eq_str(w, "struct") || bytes_eq_str(w, "enum")
+        || bytes_eq_str(w, "impl") || bytes_eq_str(w, "trait") || bytes_eq_str(w, "type")
+        || bytes_eq_str(w, "const") || bytes_eq_str(w, "static") || bytes_eq_str(w, "mod")
+        || bytes_eq_str(w, "use") || bytes_eq_str(w, "crate") || bytes_eq_str(w, "self")
+        || bytes_eq_str(w, "Self") || bytes_eq_str(w, "super") || bytes_eq_str(w, "if")
+        || bytes_eq_str(w, "else") || bytes_eq_str(w, "match") || bytes_eq_str(w, "for")
+        || bytes_eq_str(w, "in") || bytes_eq_str(w, "while") || bytes_eq_str(w, "loop")
+        || bytes_eq_str(w, "break") || bytes_eq_str(w, "continue") || bytes_eq_str(w, "return")
+        || bytes_eq_str(w, "where") || bytes_eq_str(w, "async") || bytes_eq_str(w, "await")
+        || bytes_eq_str(w, "move") || bytes_eq_str(w, "ref") || bytes_eq_str(w, "unsafe")
+        || bytes_eq_str(w, "extern") || bytes_eq_str(w, "as") || bytes_eq_str(w, "dyn")
+        || bytes_eq_str(w, "true") || bytes_eq_str(w, "false")
+}
+
+priv fn is_c_kw(w: [u8]) -> bool {
+    bytes_eq_str(w, "int") || bytes_eq_str(w, "char") || bytes_eq_str(w, "void")
+        || bytes_eq_str(w, "float") || bytes_eq_str(w, "double") || bytes_eq_str(w, "long")
+        || bytes_eq_str(w, "short") || bytes_eq_str(w, "unsigned") || bytes_eq_str(w, "signed")
+        || bytes_eq_str(w, "const") || bytes_eq_str(w, "static") || bytes_eq_str(w, "extern")
+        || bytes_eq_str(w, "struct") || bytes_eq_str(w, "union") || bytes_eq_str(w, "enum")
+        || bytes_eq_str(w, "typedef") || bytes_eq_str(w, "sizeof") || bytes_eq_str(w, "return")
+        || bytes_eq_str(w, "if") || bytes_eq_str(w, "else") || bytes_eq_str(w, "for")
+        || bytes_eq_str(w, "while") || bytes_eq_str(w, "do") || bytes_eq_str(w, "switch")
+        || bytes_eq_str(w, "case") || bytes_eq_str(w, "default") || bytes_eq_str(w, "break")
+        || bytes_eq_str(w, "continue") || bytes_eq_str(w, "goto") || bytes_eq_str(w, "class")
+        || bytes_eq_str(w, "namespace") || bytes_eq_str(w, "template") || bytes_eq_str(w, "auto")
+        || bytes_eq_str(w, "bool") || bytes_eq_str(w, "true") || bytes_eq_str(w, "false")
+        || bytes_eq_str(w, "nullptr") || bytes_eq_str(w, "NULL") || bytes_eq_str(w, "volatile")
+        || bytes_eq_str(w, "inline") || bytes_eq_str(w, "public") || bytes_eq_str(w, "private")
+}
+
+priv fn is_go_kw(w: [u8]) -> bool {
+    bytes_eq_str(w, "package") || bytes_eq_str(w, "import") || bytes_eq_str(w, "func")
+        || bytes_eq_str(w, "type") || bytes_eq_str(w, "struct") || bytes_eq_str(w, "interface")
+        || bytes_eq_str(w, "map") || bytes_eq_str(w, "chan") || bytes_eq_str(w, "var")
+        || bytes_eq_str(w, "const") || bytes_eq_str(w, "if") || bytes_eq_str(w, "else")
+        || bytes_eq_str(w, "for") || bytes_eq_str(w, "range") || bytes_eq_str(w, "switch")
+        || bytes_eq_str(w, "case") || bytes_eq_str(w, "default") || bytes_eq_str(w, "select")
+        || bytes_eq_str(w, "return") || bytes_eq_str(w, "break") || bytes_eq_str(w, "continue")
+        || bytes_eq_str(w, "go") || bytes_eq_str(w, "defer") || bytes_eq_str(w, "nil")
+        || bytes_eq_str(w, "true") || bytes_eq_str(w, "false") || bytes_eq_str(w, "fallthrough")
+}
+
+priv fn is_js_kw(w: [u8]) -> bool {
+    bytes_eq_str(w, "function") || bytes_eq_str(w, "const") || bytes_eq_str(w, "let")
+        || bytes_eq_str(w, "var") || bytes_eq_str(w, "if") || bytes_eq_str(w, "else")
+        || bytes_eq_str(w, "for") || bytes_eq_str(w, "while") || bytes_eq_str(w, "do")
+        || bytes_eq_str(w, "switch") || bytes_eq_str(w, "case") || bytes_eq_str(w, "default")
+        || bytes_eq_str(w, "break") || bytes_eq_str(w, "continue") || bytes_eq_str(w, "return")
+        || bytes_eq_str(w, "try") || bytes_eq_str(w, "catch") || bytes_eq_str(w, "finally")
+        || bytes_eq_str(w, "throw") || bytes_eq_str(w, "new") || bytes_eq_str(w, "class")
+        || bytes_eq_str(w, "extends") || bytes_eq_str(w, "import") || bytes_eq_str(w, "export")
+        || bytes_eq_str(w, "from") || bytes_eq_str(w, "async") || bytes_eq_str(w, "await")
+        || bytes_eq_str(w, "typeof") || bytes_eq_str(w, "instanceof") || bytes_eq_str(w, "in")
+        || bytes_eq_str(w, "of") || bytes_eq_str(w, "type") || bytes_eq_str(w, "interface")
+        || bytes_eq_str(w, "true") || bytes_eq_str(w, "false") || bytes_eq_str(w, "null")
+        || bytes_eq_str(w, "undefined") || bytes_eq_str(w, "this") || bytes_eq_str(w, "super")
+}
+
+priv fn is_python_kw(w: [u8]) -> bool {
+    bytes_eq_str(w, "def") || bytes_eq_str(w, "class") || bytes_eq_str(w, "return")
+        || bytes_eq_str(w, "if") || bytes_eq_str(w, "elif") || bytes_eq_str(w, "else")
+        || bytes_eq_str(w, "for") || bytes_eq_str(w, "while") || bytes_eq_str(w, "in")
+        || bytes_eq_str(w, "not") || bytes_eq_str(w, "and") || bytes_eq_str(w, "or")
+        || bytes_eq_str(w, "is") || bytes_eq_str(w, "import") || bytes_eq_str(w, "from")
+        || bytes_eq_str(w, "as") || bytes_eq_str(w, "pass") || bytes_eq_str(w, "break")
+        || bytes_eq_str(w, "continue") || bytes_eq_str(w, "try") || bytes_eq_str(w, "except")
+        || bytes_eq_str(w, "finally") || bytes_eq_str(w, "raise") || bytes_eq_str(w, "with")
+        || bytes_eq_str(w, "yield") || bytes_eq_str(w, "lambda") || bytes_eq_str(w, "async")
+        || bytes_eq_str(w, "await") || bytes_eq_str(w, "True") || bytes_eq_str(w, "False")
+        || bytes_eq_str(w, "None") || bytes_eq_str(w, "self")
+}
+
+priv fn is_json_kw(w: [u8]) -> bool {
+    bytes_eq_str(w, "true") || bytes_eq_str(w, "false") || bytes_eq_str(w, "null")
+}
+
+priv fn is_shell_kw(w: [u8]) -> bool {
+    bytes_eq_str(w, "if") || bytes_eq_str(w, "then") || bytes_eq_str(w, "else")
+        || bytes_eq_str(w, "elif") || bytes_eq_str(w, "fi") || bytes_eq_str(w, "for")
+        || bytes_eq_str(w, "while") || bytes_eq_str(w, "do") || bytes_eq_str(w, "done")
+        || bytes_eq_str(w, "case") || bytes_eq_str(w, "esac") || bytes_eq_str(w, "in")
+        || bytes_eq_str(w, "function") || bytes_eq_str(w, "export") || bytes_eq_str(w, "local")
+        || bytes_eq_str(w, "return") || bytes_eq_str(w, "exit") || bytes_eq_str(w, "echo")
+        || bytes_eq_str(w, "set") || bytes_eq_str(w, "unset") || bytes_eq_str(w, "source")
+        || bytes_eq_str(w, "true") || bytes_eq_str(w, "false")
+}
+
+priv fn is_lang_kw(lang: Lang, w: [u8]) -> bool {
+    match lang {
+        .Blood => is_blood_kw(w),
+        .Rust => is_rust_kw(w),
+        .C => is_c_kw(w),
+        .Go => is_go_kw(w),
+        .Js => is_js_kw(w),
+        .Python => is_python_kw(w),
+        .Json => is_json_kw(w),
+        .Shell => is_shell_kw(w),
+        .Plain => false,
+    }
+}
+
+priv fn lang_uses_slash_comments(lang: Lang) -> bool {
+    match lang {
+        .Blood | .Rust | .C | .Go | .Js => true,
+        _ => false,
+    }
+}
+
+priv fn lang_uses_block_comments(lang: Lang) -> bool {
+    match lang {
+        .Rust | .C | .Go | .Js => true,
+        _ => false,
+    }
+}
+
+priv fn lang_uses_hash_comments(lang: Lang) -> bool {
+    match lang {
+        .Python | .Shell => true,
+        _ => false,
+    }
+}
+
+priv fn lang_uses_at_ann(lang: Lang) -> bool {
+    match lang {
+        .Blood | .Python | .Js => true,
+        _ => false,
+    }
+}
+
+/// Highlights a single line of source code with 100% SIMD HTML escaping.
+/// Returns `true` if a multi-line `/* ... */` block comment remains open at end of line.
+priv fn highlight_line_state(
+    mut out: std.bytes.Bytes,
+    src: [u8],
+    start: u64,
+    end: u64,
+    lang: Lang,
+    in_block_cmt: bool,
+) -> bool {
+    if lang == .Plain {
+        if end > start {
+            push_escaped_bytes(mut out, src[start..end])
+        }
+        return false
+    }
+
+    let i = start
+    let block_open = in_block_cmt
+
+    if block_open {
+        let j = i
+        let closed = false
+        while j + 1 < end {
+            if src[j] == '*' && src[j + 1] == '/' {
+                j += 2
+                closed = true
+                break
+            }
+            j += 1
+        }
+        if !closed {
+            out.push_str("<span class=\"cmt\">")
+            push_escaped_bytes(mut out, src[i..end])
+            out.push_str("</span>")
+            return true
+        }
+        out.push_str("<span class=\"cmt\">")
+        push_escaped_bytes(mut out, src[i..j])
+        out.push_str("</span>")
+        i = j
+        block_open = false
+    }
+
+    while i < end {
+        let b = src[i]
+
+        // C/Rust/Go/JS block comment /* ... */
+        if lang_uses_block_comments(lang) && b == '/' && i + 1 < end && src[i + 1] == '*' {
+            let j = i + 2
+            let closed = false
+            while j + 1 < end {
+                if src[j] == '*' && src[j + 1] == '/' {
+                    j += 2
+                    closed = true
+                    break
+                }
+                j += 1
+            }
+            if !closed {
+                out.push_str("<span class=\"cmt\">")
+                push_escaped_bytes(mut out, src[i..end])
+                out.push_str("</span>")
+                return true
+            }
+            out.push_str("<span class=\"cmt\">")
+            push_escaped_bytes(mut out, src[i..j])
+            out.push_str("</span>")
+            i = j
+            continue
+        }
+
+        // Line comment //
+        if lang_uses_slash_comments(lang) && b == '/' && i + 1 < end && src[i + 1] == '/' {
+            out.push_str("<span class=\"cmt\">")
+            push_escaped_bytes(mut out, src[i..end])
+            out.push_str("</span>")
+            return false
+        }
+
+        // Line comment # (Python, Shell)
+        if lang_uses_hash_comments(lang) && b == '#' {
+            out.push_str("<span class=\"cmt\">")
+            push_escaped_bytes(mut out, src[i..end])
+            out.push_str("</span>")
+            return false
+        }
+
+        // C preprocessor directive (#include, #define, etc.)
+        if lang == .C && b == '#' {
+            let j = i + 1
+            while j < end && (is_ident_cont(src[j]) || src[j] == ' ' || src[j] == '\t') {
+                if src[j] == ' ' || src[j] == '\t' {
+                    break
+                }
+                j += 1
+            }
+            out.push_str("<span class=\"ann\">")
+            push_escaped_bytes(mut out, src[i..j])
+            out.push_str("</span>")
+            i = j
+            continue
+        }
+
+        // Rust attribute #[...]
+        if lang == .Rust && b == '#' && i + 1 < end && src[i + 1] == '[' {
+            let j = i + 2
+            let depth: u64 = 1
+            while j < end && depth > 0 {
+                if src[j] == '[' { depth += 1 } else if src[j] == ']' { depth -= 1 }
+                j += 1
+            }
+            out.push_str("<span class=\"ann\">")
+            push_escaped_bytes(mut out, src[i..j])
+            out.push_str("</span>")
+            i = j
+            continue
+        }
+
+        // Annotation @ident (Blood, Python, JS/TS)
+        if lang_uses_at_ann(lang) && b == '@' && i + 1 < end && is_ident_start(src[i + 1]) {
+            let j = i + 2
+            while j < end && is_ident_cont(src[j]) {
+                j += 1
+            }
+            out.push_str("<span class=\"ann\">")
+            push_escaped_bytes(mut out, src[i..j])
+            out.push_str("</span>")
+            i = j
+            continue
+        }
+
+        // Raw string r"..." (Blood, Rust)
+        if (lang == .Blood || lang == .Rust) && b == 'r' && i + 1 < end && src[i + 1] == '"' {
+            let j = i + 2
+            while j < end && src[j] != '"' {
+                j += 1
+            }
+            if j < end {
+                j += 1
+            }
+            out.push_str("<span class=\"str\">")
+            push_escaped_bytes(mut out, src[i..j])
+            out.push_str("</span>")
+            i = j
+            continue
+        }
+
+        // Double-quoted string "..."
+        if b == '"' {
+            let j = i + 1
+            while j < end {
+                if src[j] == '\\' && j + 1 < end {
+                    j += 2
+                    continue
+                }
+                if src[j] == '"' {
+                    j += 1
+                    break
+                }
+                j += 1
+            }
+            let cls = if lang == .Json {
+                let k = j
+                while k < end && (src[k] == ' ' || src[k] == '\t') {
+                    k += 1
+                }
+                if k < end && src[k] == ':' { "ann" } else { "str" }
+            } else {
+                "str"
+            }
+            out.push_str("<span class=\"")
+            out.push_str(cls)
+            out.push_str("\">")
+            push_escaped_bytes(mut out, src[i..j])
+            out.push_str("</span>")
+            i = j
+            continue
+        }
+
+        // Single-quoted string (Python/JS/Shell) or char literal (Blood/Rust/C/Go)
+        if b == '\'' {
+            if lang == .Python || lang == .Js || lang == .Shell {
+                let j = i + 1
+                while j < end {
+                    if src[j] == '\\' && j + 1 < end {
+                        j += 2
+                        continue
+                    }
+                    if src[j] == '\'' {
+                        j += 1
+                        break
+                    }
+                    j += 1
+                }
+                out.push_str("<span class=\"str\">")
+                push_escaped_bytes(mut out, src[i..j])
+                out.push_str("</span>")
+                i = j
+                continue
+            } else if lang != .Json {
+                let j = i + 1
+                if j < end && src[j] == '\\' && j + 1 < end {
+                    j += 2
+                } else if j < end {
+                    j += 1
+                }
+                if j < end && src[j] == '\'' {
+                    j += 1
+                    out.push_str("<span class=\"str\">")
+                    push_escaped_bytes(mut out, src[i..j])
+                    out.push_str("</span>")
+                    i = j
+                    continue
+                }
+            }
+        }
+
+        // Backtick literal (JS/Go)
+        if b == '`' && (lang == .Js || lang == .Go) {
+            let j = i + 1
+            while j < end {
+                if src[j] == '\\' && j + 1 < end && lang == .Js {
+                    j += 2
+                    continue
+                }
+                if src[j] == '`' {
+                    j += 1
+                    break
+                }
+                j += 1
+            }
+            out.push_str("<span class=\"str\">")
+            push_escaped_bytes(mut out, src[i..j])
+            out.push_str("</span>")
+            i = j
+            continue
+        }
+
+        // Shell variable $VAR or ${VAR}
+        if lang == .Shell && b == '$' && i + 1 < end && (is_ident_start(src[i + 1]) || src[i + 1] == '{') {
+            let j = i + 1
+            if src[j] == '{' {
+                j += 1
+                while j < end && src[j] != '}' {
+                    j += 1
+                }
+                if j < end {
+                    j += 1
+                }
+            } else {
+                while j < end && is_ident_cont(src[j]) {
+                    j += 1
+                }
+            }
+            out.push_str("<span class=\"ann\">")
+            push_escaped_bytes(mut out, src[i..j])
+            out.push_str("</span>")
+            i = j
+            continue
+        }
+
+        // Number literal
+        if is_ascii_digit(b) {
+            let j = i + 1
+            if b == '0' && j < end && (src[j] == 'x' || src[j] == 'X') {
+                j += 1
+                while j < end && (is_hex_digit(src[j]) || src[j] == '_') {
+                    j += 1
+                }
+            } else {
+                while j < end && (is_ascii_digit(src[j]) || src[j] == '_' || src[j] == '.') {
+                    if src[j] == '.' && (j + 1 >= end || !is_ascii_digit(src[j + 1])) {
+                        break
+                    }
+                    j += 1
+                }
+            }
+            if (lang == .Blood || lang == .Rust) && j < end && (src[j] == 'u' || src[j] == 'i' || src[j] == 'f') {
+                let s = j + 1
+                while s < end && is_ascii_digit(src[s]) {
+                    s += 1
+                }
+                if s > j + 1 {
+                    j = s
+                }
+            }
+            out.push_str("<span class=\"num\">")
+            push_escaped_bytes(mut out, src[i..j])
+            out.push_str("</span>")
+            i = j
+            continue
+        }
+
+        // Identifier or keyword
+        if is_ident_start(b) {
+            let j = i + 1
+            while j < end && is_ident_cont(src[j]) {
+                j += 1
+            }
+            let word = src[i..j]
+            if is_lang_kw(lang, word) {
+                out.push_str("<span class=\"kw\">")
+                out.push_bytes(word)
+                out.push_str("</span>")
+            } else {
+                out.push_bytes(word)
+            }
+            i = j
+            continue
+        }
+
+        // Plain byte (escaped)
+        push_escaped_bytes(mut out, src[i..(i + 1)])
+        i += 1
+    }
+
+    false
+}
+
+/// Highlights source code for the language inferred from `filename` (extension or tag)
+/// with 100% SIMD HTML escaping.
+pub fn highlight_code(code: str, filename: str) -> SafeHtml {
+    let src: [u8] = code
+    let lang = detect_lang_from_filename(filename)
+    let out = std.bytes.Bytes.with_capacity(src.len() + (src.len() >> 1) + 32)
+    let lines = split_line_spans(src)
+    let in_cmt = false
+    for idx in 0..lines.len() {
+        let sp = lines[idx]
+        if idx > 0 {
+            out.push_byte('\n')
+        }
+        in_cmt = highlight_line_state(mut out, src, sp.start, sp.end, lang, in_cmt)
+    }
+    if src.len() > 0 && src[src.len() - 1] == '\n' {
+        out.push_byte('\n')
+    }
+    let raw: Vec<u8> = std.bytes.Bytes.into_vec(move out)
+    SafeHtml.raw_trusted(std.text.from_utf8_lossy(raw.view_of()))
+}
+
+/// Checks if a line is a horizontal rule (`---`, `***`, `___`).
+priv fn is_hr(src: [u8], sp: LineSpan) -> bool {
+    let t = trim_span(src, sp.start, sp.end)
+    if t.end - t.start < 3 {
+        return false
+    }
+    let ch = src[t.start]
+    if ch != '-' && ch != '*' && ch != '_' {
+        return false
+    }
+    let count: u64 = 0
+    let i = t.start
+    while i < t.end {
+        let b = src[i]
+        if b == ch {
+            count += 1
+        } else if b != ' ' && b != '\t' {
+            return false
+        }
+        i += 1
+    }
+    count >= 3
+}
+
+/// Parses ATX heading level (1..=6) and returns `(level, content_start)`.
+priv fn parse_heading(src: [u8], sp: LineSpan) -> (u8, u64) {
+    let i = sp.start
+    while i < sp.end && i - sp.start < 3 && src[i] == ' ' {
+        i += 1
+    }
+    let hash_start = i
+    while i < sp.end && src[i] == '#' {
+        i += 1
+    }
+    let level = i - hash_start
+    if level == 0 || level > 6 {
+        return (0u8, sp.start)
+    }
+    if i < sp.end && src[i] != ' ' && src[i] != '\t' {
+        return (0u8, sp.start)
+    }
+    while i < sp.end && (src[i] == ' ' || src[i] == '\t') {
+        i += 1
+    }
+    (level.to_u8(), i)
+}
+
+/// Parses opening code fence (```` ``` ```` or `~~~`).
+priv fn parse_fence_open(src: [u8], sp: LineSpan) -> (u8, u64, LineSpan) {
+    let i = sp.start
+    while i < sp.end && i - sp.start < 3 && src[i] == ' ' {
+        i += 1
+    }
+    if i >= sp.end {
+        return (0u8, 0, LineSpan { start: 0, end: 0 })
+    }
+    let ch = src[i]
+    if ch != '`' && ch != '~' {
+        return (0u8, 0, LineSpan { start: 0, end: 0 })
+    }
+    let fence_start = i
+    while i < sp.end && src[i] == ch {
+        i += 1
+    }
+    let flen = i - fence_start
+    if flen < 3 {
+        return (0u8, 0, LineSpan { start: 0, end: 0 })
+    }
+    while i < sp.end && (src[i] == ' ' || src[i] == '\t') {
+        i += 1
+    }
+    let lang_start = i
+    while i < sp.end && src[i] != ' ' && src[i] != '\t' {
+        if ch == '`' && src[i] == '`' {
+            return (0u8, 0, LineSpan { start: 0, end: 0 })
+        }
+        i += 1
+    }
+    (ch, flen, LineSpan { start: lang_start, end: i })
+}
+
+priv fn is_fence_close(src: [u8], sp: LineSpan, fence_ch: u8, min_len: u64) -> bool {
+    let i = sp.start
+    while i < sp.end && i - sp.start < 3 && src[i] == ' ' {
+        i += 1
+    }
+    let start = i
+    while i < sp.end && src[i] == fence_ch {
+        i += 1
+    }
+    if i - start < min_len {
+        return false
+    }
+    while i < sp.end {
+        if src[i] != ' ' && src[i] != '\t' {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn is_blockquote(src: [u8], sp: LineSpan) -> bool {
+    let t = trim_span(src, sp.start, sp.end)
+    t.start < t.end && src[t.start] == '>'
+}
+
+priv fn strip_blockquote(src: [u8], sp: LineSpan) -> LineSpan {
+    let i = sp.start
+    while i < sp.end && (src[i] == ' ' || src[i] == '\t') {
+        i += 1
+    }
+    if i < sp.end && src[i] == '>' {
+        i += 1
+        if i < sp.end && src[i] == ' ' {
+            i += 1
+        }
+    }
+    LineSpan { start: i, end: sp.end }
+}
+
+priv fn match_ul_item(src: [u8], sp: LineSpan) -> Option<u64> {
+    let i = sp.start
+    while i < sp.end && i - sp.start < 3 && src[i] == ' ' {
+        i += 1
+    }
+    if i + 1 >= sp.end {
+        return .None
+    }
+    let b = src[i]
+    if (b == '-' || b == '*' || b == '+') && (src[i + 1] == ' ' || src[i + 1] == '\t') {
+        let j = i + 2
+        while j < sp.end && (src[j] == ' ' || src[j] == '\t') {
+            j += 1
+        }
+        return .Some(j)
+    }
+    .None
+}
+
+priv fn match_ol_item(src: [u8], sp: LineSpan) -> Option<u64> {
+    let i = sp.start
+    while i < sp.end && i - sp.start < 3 && src[i] == ' ' {
+        i += 1
+    }
+    let dstart = i
+    while i < sp.end && is_ascii_digit(src[i]) {
+        i += 1
+    }
+    if i == dstart || i - dstart > 9 {
+        return .None
+    }
+    if i + 1 >= sp.end {
+        return .None
+    }
+    if src[i] == '.' && (src[i + 1] == ' ' || src[i + 1] == '\t') {
+        let j = i + 2
+        while j < sp.end && (src[j] == ' ' || src[j] == '\t') {
+            j += 1
+        }
+        return .Some(j)
+    }
+    .None
+}
+
+priv fn span_contains_byte(src: [u8], sp: LineSpan, needle: u8) -> bool {
+    let i = sp.start
+    while i < sp.end {
+        if src[i] == needle {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn is_table_sep(src: [u8], sp: LineSpan) -> bool {
+    let t = trim_span(src, sp.start, sp.end)
+    if t.start == t.end {
+        return false
+    }
+    let has_dash = false
+    let has_pipe = false
+    let i = t.start
+    while i < t.end {
+        let b = src[i]
+        if b == '-' {
+            has_dash = true
+        } else if b == '|' {
+            has_pipe = true
+        } else if b != ':' && b != ' ' && b != '\t' {
+            return false
+        }
+        i += 1
+    }
+    has_dash && has_pipe
+}
+
+priv fn split_table_cells(src: [u8], sp: LineSpan) -> Vec<LineSpan> {
+    let cells: Vec<LineSpan> = []
+    let t = trim_span(src, sp.start, sp.end)
+    let a = t.start
+    let b = t.end
+    if a < b && src[a] == '|' {
+        a += 1
+    }
+    if b > a && src[b - 1] == '|' {
+        let escaped = b >= a + 2 && src[b - 2] == '\\'
+        if !escaped {
+            b -= 1
+        }
+    }
+    let cell_start = a
+    let i = a
+    while i < b {
+        if src[i] == '\\' && i + 1 < b && src[i + 1] == '|' {
+            i += 2
+            continue
+        }
+        if src[i] == '|' {
+            cells.push(trim_span(src, cell_start, i))
+            cell_start = i + 1
+        }
+        i += 1
+    }
+    cells.push(trim_span(src, cell_start, b))
+    cells
+}
+
+priv fn make_slug(src: [u8], start: u64, end: u64, mut seen: Map<str, u64>) -> str {
+    let buf = std.bytes.Bytes.with_capacity(end - start + 8)
+    let prev_dash = true
+    let i = start
+    while i < end {
+        let b = src[i]
+        if b == '`' || b == '*' {
+            i += 1
+            continue
+        }
+        let lb = ascii_lower(b)
+        if (lb >= 'a' && lb <= 'z') || is_ascii_digit(lb) {
+            buf.push_byte(lb)
+            prev_dash = false
+        } else if !prev_dash {
+            buf.push_byte('-')
+            prev_dash = true
+        }
+        i += 1
+    }
+    let raw: Vec<u8> = std.bytes.Bytes.into_vec(move buf)
+    let end_trim = raw.len()
+    while end_trim > 0 && raw[end_trim - 1] == '-' {
+        end_trim -= 1
+    }
+    let base = if end_trim == 0 {
+        "section"
+    } else {
+        bytes_to_str(raw[0..end_trim])
+    }
+    let count = seen.lookup(base) ?? 0
+    seen.insert(base.clone(), count + 1)
+    if count == 0 {
+        base
+    } else {
+        let out = std.bytes.Bytes.with_capacity(base.len() + 8)
+        out.push_str(base)
+        out.push_byte('-')
+        out.push_u64(count + 1)
+        let rv: Vec<u8> = std.bytes.Bytes.into_vec(move out)
+        bytes_to_str(rv.view_of())
+    }
+}
+
+priv fn find_delim(src: [u8], from: u64, end: u64, delim: u8, double: bool) -> Option<u64> {
+    let i = from
+    if double {
+        while i + 1 < end {
+            if src[i] == delim && src[i + 1] == delim {
+                return .Some(i)
+            }
+            i += 1
+        }
+        return .None
+    }
+    while i < end {
+        if src[i] == delim {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn render_inline(mut out: std.bytes.Bytes, src: [u8], start: u64, end: u64, depth: u64) {
+    if depth > 8 {
+        if end > start {
+            push_escaped_bytes(mut out, src[start..end])
+        }
+        return
+    }
+    let plain_start = start
+    let i = start
+    while i < end {
+        let b = src[i]
+        // Backslash escape
+        if b == '\\' && i + 1 < end {
+            let nxt = src[i + 1]
+            if nxt == '`' || nxt == '*' || nxt == '[' || nxt == ']' || nxt == '|' || nxt == '\\' {
+                if i > plain_start {
+                    push_escaped_bytes(mut out, src[plain_start..i])
+                }
+                push_escaped_bytes(mut out, src[(i + 1)..(i + 2)])
+                i += 2
+                plain_start = i
+                continue
+            }
+        }
+        // Inline code
+        if b == '`' {
+            let ticks: u64 = 0
+            let t = i
+            while t < end && src[t] == '`' {
+                ticks += 1
+                t += 1
+            }
+            if ticks == 1 || ticks == 2 {
+                let found = find_delim(src, t, end, '`', ticks == 2)
+                if found is .Some(close_pos) {
+                    if i > plain_start {
+                        push_escaped_bytes(mut out, src[plain_start..i])
+                    }
+                    out.push_str("<code>")
+                    if close_pos > t {
+                        push_escaped_bytes(mut out, src[t..close_pos])
+                    }
+                    out.push_str("</code>")
+                    i = close_pos + ticks
+                    plain_start = i
+                    continue
+                }
+            }
+            i = t
+            continue
+        }
+        // Bold **...**
+        if b == '*' && i + 1 < end && src[i + 1] == '*' {
+            let found = find_delim(src, i + 2, end, '*', true)
+            if found is .Some(close_pos) && close_pos > i + 2 {
+                if i > plain_start {
+                    push_escaped_bytes(mut out, src[plain_start..i])
+                }
+                out.push_str("<strong>")
+                render_inline(mut out, src, i + 2, close_pos, depth + 1)
+                out.push_str("</strong>")
+                i = close_pos + 2
+                plain_start = i
+                continue
+            }
+            i += 2
+            continue
+        }
+        // Italic *...*
+        if b == '*' {
+            let found = find_delim(src, i + 1, end, '*', false)
+            if found is .Some(close_pos) && close_pos > i + 1 {
+                if i > plain_start {
+                    push_escaped_bytes(mut out, src[plain_start..i])
+                }
+                out.push_str("<em>")
+                render_inline(mut out, src, i + 1, close_pos, depth + 1)
+                out.push_str("</em>")
+                i = close_pos + 1
+                plain_start = i
+                continue
+            }
+            i += 1
+            continue
+        }
+        // Link [label](url)
+        if b == '[' {
+            let close_br = find_delim(src, i + 1, end, ']', false)
+            if close_br is .Some(br) && br + 1 < end && src[br + 1] == '(' {
+                let close_p = find_delim(src, br + 2, end, ')', false)
+                if close_p is .Some(cp) {
+                    if i > plain_start {
+                        push_escaped_bytes(mut out, src[plain_start..i])
+                    }
+                    let url_sp = trim_span(src, br + 2, cp)
+                    let url_slice = src[url_sp.start..url_sp.end]
+                    out.push_str("<a href=\"")
+                    if is_safe_url(url_slice) {
+                        push_escaped_bytes(mut out, url_slice)
+                    } else {
+                        out.push_byte('#')
+                    }
+                    out.push_str("\">")
+                    render_inline(mut out, src, i + 1, br, depth + 1)
+                    out.push_str("</a>")
+                    i = cp + 1
+                    plain_start = i
+                    continue
+                }
+            }
+            i += 1
+            continue
+        }
+        i += 1
+    }
+    if end > plain_start {
+        push_escaped_bytes(mut out, src[plain_start..end])
+    }
+}
+
+priv fn render_blocks(
+    src: [u8],
+    lines: [LineSpan],
+    mut out: std.bytes.Bytes,
+    mut seen: Map<str, u64>,
+    depth: u64,
+) {
+    let n = lines.len()
+    let idx: u64 = 0
+    while idx < n {
+        let sp = lines[idx]
+        if span_is_blank(src, sp) {
+            idx += 1
+            continue
+        }
+        // 1. Fenced code block
+        let (fence_ch, fence_len, lang_sp) = parse_fence_open(src, sp)
+        if fence_ch != 0u8 {
+            let lang_tag = src[lang_sp.start..lang_sp.end]
+            let lang = detect_lang_from_tag(lang_tag)
+            out.push_str("<div class=\"code-fence\">")
+            if lang_tag.len() > 0 {
+                out.push_str("<div class=\"code-fence-lang\">")
+                push_escaped_bytes(mut out, lang_tag)
+                out.push_str("</div>")
+            }
+            out.push_str("<pre><code")
+            if lang_tag.len() > 0 {
+                out.push_str(" class=\"language-")
+                push_escaped_bytes(mut out, lang_tag)
+                out.push_byte('"')
+            }
+            out.push_byte('>')
+            idx += 1
+            let in_cmt = false
+            while idx < n {
+                let lsp = lines[idx]
+                if is_fence_close(src, lsp, fence_ch, fence_len) {
+                    idx += 1
+                    break
+                }
+                if lang != .Plain {
+                    in_cmt = highlight_line_state(mut out, src, lsp.start, lsp.end, lang, in_cmt)
+                } else if lsp.end > lsp.start {
+                    push_escaped_bytes(mut out, src[lsp.start..lsp.end])
+                }
+                out.push_byte('\n')
+                idx += 1
+            }
+            out.push_str("</code></pre></div>\n")
+            continue
+        }
+        // 2. ATX Heading
+        let (level, hstart) = parse_heading(src, sp)
+        if level > 0u8 {
+            let htrim = trim_span(src, hstart, sp.end)
+            let slug = make_slug(src, htrim.start, htrim.end, mut seen)
+            out.push_str("<h")
+            out.push_u64(level.to_u64())
+            out.push_str(" id=\"")
+            push_escaped_bytes(mut out, slug)
+            out.push_str("\">")
+            render_inline(mut out, src, htrim.start, htrim.end, 0)
+            out.push_str("</h")
+            out.push_u64(level.to_u64())
+            out.push_str(">\n")
+            idx += 1
+            continue
+        }
+        // 3. Horizontal rule
+        if is_hr(src, sp) {
+            out.push_str("<hr>\n")
+            idx += 1
+            continue
+        }
+        // 4. GFM Table
+        if idx + 1 < n && span_contains_byte(src, sp, '|') && is_table_sep(src, lines[idx + 1]) {
+            let headers = split_table_cells(src, sp)
+            out.push_str("<div class=\"table-wrap\"><table>\n<thead><tr>")
+            for hcell in headers.view_of() {
+                out.push_str("<th>")
+                render_inline(mut out, src, hcell.start, hcell.end, 0)
+                out.push_str("</th>")
+            }
+            out.push_str("</tr></thead>\n<tbody>\n")
+            idx += 2
+            while idx < n {
+                let rsp = lines[idx]
+                if span_is_blank(src, rsp) || !span_contains_byte(src, rsp, '|') {
+                    break
+                }
+                let cells = split_table_cells(src, rsp)
+                out.push_str("<tr>")
+                for cell in cells.view_of() {
+                    out.push_str("<td>")
+                    render_inline(mut out, src, cell.start, cell.end, 0)
+                    out.push_str("</td>")
+                }
+                out.push_str("</tr>\n")
+                idx += 1
+            }
+            out.push_str("</tbody></table></div>\n")
+            continue
+        }
+        // 5. Blockquote
+        if is_blockquote(src, sp) {
+            let inner: Vec<LineSpan> = []
+            while idx < n && is_blockquote(src, lines[idx]) {
+                inner.push(strip_blockquote(src, lines[idx]))
+                idx += 1
+            }
+            out.push_str("<blockquote>\n")
+            if depth < 16 {
+                render_blocks(src, inner.view_of(), mut out, mut seen, depth + 1)
+            } else {
+                for il in inner.view_of() {
+                    out.push_str("<p>")
+                    render_inline(mut out, src, il.start, il.end, 0)
+                    out.push_str("</p>\n")
+                }
+            }
+            out.push_str("</blockquote>\n")
+            continue
+        }
+        // 6. Unordered list (supports GFM task checkboxes)
+        if match_ul_item(src, sp).is_some() {
+            out.push_str("<ul>\n")
+            while idx < n {
+                let u = match_ul_item(src, lines[idx])
+                if u is .Some(item_start) {
+                    let item_end = lines[idx].end
+                    if item_end - item_start >= 4
+                        && src[item_start] == '['
+                        && src[item_start + 2] == ']'
+                        && src[item_start + 3] == ' '
+                        && (src[item_start + 1] == 'x' || src[item_start + 1] == 'X' || src[item_start + 1] == ' ')
+                    {
+                        let checked = src[item_start + 1] != ' '
+                        out.push_str("<li class=\"task-item\">")
+                        if checked {
+                            out.push_str("<span class=\"task-box checked\">&#10003;</span> ")
+                        } else {
+                            out.push_str("<span class=\"task-box\"></span> ")
+                        }
+                        render_inline(mut out, src, item_start + 4, item_end, 0)
+                        out.push_str("</li>\n")
+                    } else {
+                        out.push_str("<li>")
+                        render_inline(mut out, src, item_start, item_end, 0)
+                        out.push_str("</li>\n")
+                    }
+                    idx += 1
+                } else {
+                    break
+                }
+            }
+            out.push_str("</ul>\n")
+            continue
+        }
+        // 7. Ordered list
+        if match_ol_item(src, sp).is_some() {
+            out.push_str("<ol>\n")
+            while idx < n {
+                let o = match_ol_item(src, lines[idx])
+                if o is .Some(item_start) {
+                    out.push_str("<li>")
+                    render_inline(mut out, src, item_start, lines[idx].end, 0)
+                    out.push_str("</li>\n")
+                    idx += 1
+                } else {
+                    break
+                }
+            }
+            out.push_str("</ol>\n")
+            continue
+        }
+        // 8. Paragraph
+        out.push_str("<p>")
+        let first = true
+        while idx < n {
+            let psp = lines[idx]
+            if span_is_blank(src, psp) {
+                break
+            }
+            if !first {
+                let (fc, _, _) = parse_fence_open(src, psp)
+                let (hl, _) = parse_heading(src, psp)
+                if fc != 0u8
+                    || hl > 0u8
+                    || is_hr(src, psp)
+                    || is_blockquote(src, psp)
+                    || match_ul_item(src, psp).is_some()
+                    || match_ol_item(src, psp).is_some()
+                {
+                    break
+                }
+                if idx + 1 < n && span_contains_byte(src, psp, '|') && is_table_sep(src, lines[idx + 1]) {
+                    break
+                }
+                out.push_byte(' ')
+            }
+            let pt = trim_span(src, psp.start, psp.end)
+            render_inline(mut out, src, pt.start, pt.end, 0)
+            first = false
+            idx += 1
+        }
+        out.push_str("</p>\n")
+    }
+}
+
+/// Compiles Markdown (headings, fenced highlighted code blocks, GFM tables, lists,
+/// blockquotes, inline formatting, XSS-safe links) into safe HTML5.
+pub fn render_markdown(md: str) -> SafeHtml {
+    let src: [u8] = md
+    let lines = split_line_spans(src)
+    let out = std.bytes.Bytes.with_capacity(src.len() + (src.len() >> 1) + 64)
+    let seen: Map<str, u64> = Map.new()
+    render_blocks(src, lines.view_of(), mut out, mut seen, 0)
+    let raw: Vec<u8> = std.bytes.Bytes.into_vec(move out)
+    SafeHtml.raw_trusted(std.text.from_utf8_lossy(raw.view_of()))
+}

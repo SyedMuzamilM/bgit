@@ -1,0 +1,246 @@
+namespace spark.core
+
+test "vnode render_to_html escapes text and attrs and marks events" {
+    let node = div("card", [
+        h1("title", "Blood <Spark> & \"WASM\""),
+        el(
+            "a",
+            [attr("href", "/org/repo?a=1&b=2"), attr("title", "say \"hi\"")],
+            [on_click(42)],
+            [text("Open")],
+        ),
+        input_el("search", "Filter repos...", "a<b", 7),
+    ])
+    let html = render_to_html(node)
+    assert html.contains("<div class=\"card\">")
+    assert html.contains("Blood &lt;Spark&gt; &amp; \"WASM\"")
+    assert html.contains("href=\"/org/repo?a=1&amp;b=2\"")
+    assert html.contains("title=\"say &quot;hi&quot;\"")
+    assert html.contains("data-spark-on-click=\"42\"")
+    assert html.contains("<input type=\"text\" class=\"search\" placeholder=\"Filter repos...\" value=\"a&lt;b\" data-spark-on-input=\"7\">")
+    assert !html.contains("</input>")
+}
+
+test "diff equal trees emits zero patches" {
+    let tree_a = div("app", [
+        header("nav", [span("brand", "Spark"), btn("tab", "Repos", 1)]),
+        div("list", [
+            div_keyed("a", "item", [span("name", "blood"), span("stars", "42")]),
+            div_keyed("b", "item", [span("name", "bloodgit"), span("stars", "17")]),
+        ]),
+    ])
+    let tree_b = clone_vnode(tree_a)
+    let patches = diff(tree_a, tree_b)
+    assert patches.len() == 0
+}
+
+test "diff text change emits single set_text patch" {
+    let old_tree = div("card", [
+        h2("name", "blood/bloodgit"),
+        btn_children("btn-star", 200, [
+            span("glyph", "*"),
+            span("count", "99"),
+        ]),
+    ])
+    let new_tree = div("card", [
+        h2("name", "blood/bloodgit"),
+        btn_children("btn-star", 200, [
+            span("glyph", "*"),
+            span("count", "100"),
+        ]),
+    ])
+    let patches = diff(old_tree, new_tree)
+    assert patches.len() == 1
+    assert patches[0].op == "set_text"
+    assert patches[0].value == "100"
+    assert patches[0].path.len() == 3
+    assert patches[0].path[0] == 1u32
+    assert patches[0].path[1] == 1u32
+    assert patches[0].path[2] == 0u32
+}
+
+test "diff attrs and events add update remove" {
+    let old_el = el(
+        "button",
+        [attr("class", "btn"), attr("disabled", "true")],
+        [on_click(1), on_input(2)],
+        [text("Go")],
+    )
+    let new_el = el(
+        "button",
+        [attr("class", "btn active"), attr("aria-pressed", "true")],
+        [on_click(9), on_submit(3)],
+        [text("Go")],
+    )
+    let patches = diff(old_el, new_el)
+    let saw_rm_disabled = false
+    let saw_set_class = false
+    let saw_set_aria = false
+    let saw_rm_input = false
+    let saw_set_click = false
+    let saw_set_submit = false
+    for i in 0..patches.len() {
+        let p = patches[i]
+        if p.op == "remove_attr" && p.name == "disabled" {
+            saw_rm_disabled = true
+        }
+        if p.op == "set_attr" && p.name == "class" && p.value == "btn active" {
+            saw_set_class = true
+        }
+        if p.op == "set_attr" && p.name == "aria-pressed" && p.value == "true" {
+            saw_set_aria = true
+        }
+        if p.op == "remove_event" && p.name == "input" {
+            saw_rm_input = true
+        }
+        if p.op == "set_event" && p.name == "click" && p.handler_id == 9u32 {
+            saw_set_click = true
+        }
+        if p.op == "set_event" && p.name == "submit" && p.handler_id == 3u32 {
+            saw_set_submit = true
+        }
+    }
+    assert saw_rm_disabled
+    assert saw_set_class
+    assert saw_set_aria
+    assert saw_rm_input
+    assert saw_set_click
+    assert saw_set_submit
+}
+
+test "diff keyed children handles reorder remove and append" {
+    let old_list = div("list", [
+        div_keyed("k1", "row", [span("lbl", "alpha")]),
+        div_keyed("k2", "row", [span("lbl", "beta")]),
+        div_keyed("k3", "row", [span("lbl", "gamma")]),
+    ])
+    // Remove k2, reorder k3 before k1, append k4, and update k3 label.
+    let new_list = div("list", [
+        div_keyed("k3", "row", [span("lbl", "gamma-updated")]),
+        div_keyed("k1", "row", [span("lbl", "alpha")]),
+        div_keyed("k4", "row", [span("lbl", "delta")]),
+    ])
+    let patches = diff(old_list, new_list)
+    let saw_remove = false
+    let saw_reorder = false
+    let saw_text = false
+    let saw_append = false
+    for i in 0..patches.len() {
+        let p = patches[i]
+        if p.op == "remove_child" && p.index == 1u32 {
+            saw_remove = true
+        }
+        if p.op == "reorder" && p.value == "k3" && p.index == 0u32 {
+            saw_reorder = true
+        }
+        if p.op == "set_text" && p.value == "gamma-updated" {
+            saw_text = true
+        }
+        if p.op == "append_child" && p.html.contains("data-spark-key=\"k4\"") {
+            saw_append = true
+        }
+    }
+    assert saw_remove
+    assert saw_reorder
+    assert saw_text
+    assert saw_append
+}
+
+test "diff tag change replaces node with html" {
+    let old_node = div("box", [span("t", "old")])
+    let new_node = section("box", [span("t", "new")])
+    let patches = diff(old_node, new_node)
+    assert patches.len() == 1
+    assert patches[0].op == "replace"
+    assert patches[0].tag == "section"
+    assert patches[0].html.contains("<section class=\"box\">")
+}
+
+test "diff encodes and round-trips json patches" {
+    let old_node = div("counter", [span("val", "0")])
+    let new_node = div("counter", [span("val", "1")])
+    let patches = diff(old_node, new_node)
+    let json = encode_patches(patches.view_of())
+    assert json.contains("\"op\":\"set_text\"")
+    assert json.contains("\"value\":\"1\"")
+    let decoded = std.json.decode<Vec<PatchOp>>(json) catch {
+        std.json.Bad { .. } => {
+            assert false
+            return
+        },
+    }
+    assert decoded.len() == 1
+    assert decoded[0] == patches[0]
+}
+
+test "hooks manage u64 str bool slots and dirty flag" {
+    let h = HookStore.new()
+    begin_render(mut h)
+    let (count0, s_count) = use_state_u64(mut h, 10)
+    let (query0, s_query) = use_state_str(mut h, "")
+    let (open0, s_open) = use_state_bool(mut h, false)
+    assert count0 == 10
+    assert query0 == ""
+    assert !open0
+    assert !h.dirty
+
+    // Setting same value leaves dirty false.
+    set_u64(mut h, s_count, 10)
+    assert !h.dirty
+
+    set_u64(mut h, s_count, 11)
+    set_str(mut h, s_query, "spark")
+    set_bool(mut h, s_open, true)
+    assert h.dirty
+
+    begin_render(mut h)
+    assert !h.dirty
+    let (count1, s_count1) = use_state_u64(mut h, 999)
+    let (query1, s_query1) = use_state_str(mut h, "ignored")
+    let (open1, s_open1) = use_state_bool(mut h, false)
+    assert s_count1 == s_count && count1 == 11
+    assert s_query1 == s_query && query1 == "spark"
+    assert s_open1 == s_open && open1
+    assert h.render_count == 2
+}
+
+test "signal tracks version only on actual changes" {
+    let sig = Signal.new<u64>(5)
+    assert signal_version(sig) == 0
+    assert !signal_set(mut sig, 5)
+    assert signal_version(sig) == 0
+    assert signal_set(mut sig, 42)
+    assert signal_version(sig) == 1
+    assert signal_get_cloned(sig) == 42
+}
+
+test "router matches params wildcards query stripping and history" {
+    let m1 = match_route("/repos/:owner/:name/issues", "/repos/blood/spark/issues?state=open")
+    assert m1.is_some()
+    if m1 is .Some(rm) {
+        assert rm.path == "/repos/blood/spark/issues"
+        assert param_get(rm, "owner") == .Some("blood")
+        assert param_get(rm, "name") == .Some("spark")
+        assert param_get(rm, "missing") == .None
+    }
+
+    let m2 = match_route("/files/*path", "/files/packages/spark-core/src/diff.blood")
+    assert m2.is_some()
+    if m2 is .Some(rm2) {
+        assert param_get(rm2, "path") == .Some("packages/spark-core/src/diff.blood")
+    }
+
+    assert match_route("/repos/:owner/:name", "/only/one") == .None
+
+    let r = Router.new("/")
+    assert !navigate(mut r, "/")
+    assert navigate(mut r, "/issues")
+    assert navigate(mut r, "/architecture")
+    assert current_path(r) == "/architecture"
+    assert r.history.len() == 3
+    assert router_back(mut r)
+    assert current_path(r) == "/issues"
+    assert router_back(mut r)
+    assert current_path(r) == "/"
+    assert !router_back(mut r)
+}

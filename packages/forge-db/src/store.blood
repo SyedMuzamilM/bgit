@@ -1,0 +1,793 @@
+namespace forge.db
+
+pub const WAL_FILENAME: str = "forge.wal.jsonl"
+
+priv fn sip_key_from_words(k0: u64, k1: u64) -> std.crypto.SipKey {
+    let buf: [u8; 16] = [
+        (k0 & 0xFF).to_u8(),
+        ((k0 >> 8) & 0xFF).to_u8(),
+        ((k0 >> 16) & 0xFF).to_u8(),
+        ((k0 >> 24) & 0xFF).to_u8(),
+        ((k0 >> 32) & 0xFF).to_u8(),
+        ((k0 >> 40) & 0xFF).to_u8(),
+        ((k0 >> 48) & 0xFF).to_u8(),
+        ((k0 >> 56) & 0xFF).to_u8(),
+        (k1 & 0xFF).to_u8(),
+        ((k1 >> 8) & 0xFF).to_u8(),
+        ((k1 >> 16) & 0xFF).to_u8(),
+        ((k1 >> 24) & 0xFF).to_u8(),
+        ((k1 >> 32) & 0xFF).to_u8(),
+        ((k1 >> 40) & 0xFF).to_u8(),
+        ((k1 >> 48) & 0xFF).to_u8(),
+        ((k1 >> 56) & 0xFF).to_u8(),
+    ]
+    std.crypto.SipKey.from_bytes(buf)
+}
+
+priv fn append_wal_line(wal_path: str, entry: WalEntry) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let line = std.bytes.Bytes.new()
+    line.push_str(std.json.encode(entry))
+    line.push_byte('\n')
+    let fd = std.sys.Fs.open(wal_path, .Append)?
+    try {
+        std.sys.Fs.write_all(fd, line)?
+    } catch {
+        e => {
+            std.sys.Fs.close_quiet(move fd)
+            fail e
+        }
+    }
+    std.sys.Fs.close(move fd)?
+}
+
+pub struct ForgeStore {
+    priv repos: std.SecureMap<str, RepoRecord>,
+    priv repo_order: Vec<str>,
+    priv issues: Vec<IssueRecord>,
+    priv issue_by_repo: std.SecureMap<str, Vec<u64>>,
+    priv prs: Vec<PrRecord>,
+    priv pr_by_repo: std.SecureMap<str, Vec<u64>>,
+    priv comments: Vec<CommentRecord>,
+    priv comment_by_target: std.SecureMap<str, Vec<u64>>,
+    priv next_issue_id: u64,
+    priv next_pr_id: u64,
+    priv next_comment_id: u64,
+    priv next_issue_num: std.SecureMap<str, u64>,
+    priv next_pr_num: std.SecureMap<str, u64>,
+    priv users: std.SecureMap<str, UserRecord>,
+    priv user_order: Vec<str>,
+    priv orgs: std.SecureMap<str, OrgRecord>,
+    priv org_order: Vec<str>,
+    priv org_members: Vec<OrgMember>,
+    priv teams: Vec<TeamRecord>,
+    priv repo_settings: std.SecureMap<str, RepoSettings>,
+    priv repo_settings_order: Vec<str>,
+    priv labels: Vec<LabelRecord>,
+    priv milestones: Vec<MilestoneRecord>,
+    priv next_milestone_num: std.SecureMap<str, u64>,
+    priv issue_metas: std.SecureMap<str, IssueMeta>,
+    priv issue_meta_order: Vec<str>,
+    priv reviews: Vec<ReviewRecord>,
+    priv review_by_pr: std.SecureMap<str, Vec<u64>>,
+    priv inline_comments: Vec<InlineCommentRecord>,
+    priv inline_by_pr: std.SecureMap<str, Vec<u64>>,
+    priv releases: Vec<ReleaseRecord>,
+    priv release_by_repo: std.SecureMap<str, Vec<u64>>,
+    priv reactions: Vec<ReactionRecord>,
+    priv wiki_pages: Vec<WikiPageRecord>,
+    priv activities: Vec<ActivityRecord>,
+    priv next_review_id: u64,
+    priv next_inline_id: u64,
+    priv next_release_id: u64,
+    priv next_activity_id: u64,
+    priv wal_path: Option<str>,
+}
+
+priv fn empty_store(sip_k0: u64, sip_k1: u64) -> ForgeStore {
+    let key = sip_key_from_words(sip_k0, sip_k1)
+    ForgeStore {
+        repos: std.SecureMap.with_key(key),
+        repo_order: [],
+        issues: [],
+        issue_by_repo: std.SecureMap.with_key(key),
+        prs: [],
+        pr_by_repo: std.SecureMap.with_key(key),
+        comments: [],
+        comment_by_target: std.SecureMap.with_key(key),
+        next_issue_id: 1,
+        next_pr_id: 1,
+        next_comment_id: 1,
+        next_issue_num: std.SecureMap.with_key(key),
+        next_pr_num: std.SecureMap.with_key(key),
+        users: std.SecureMap.with_key(key),
+        user_order: [],
+        orgs: std.SecureMap.with_key(key),
+        org_order: [],
+        org_members: [],
+        teams: [],
+        repo_settings: std.SecureMap.with_key(key),
+        repo_settings_order: [],
+        labels: [],
+        milestones: [],
+        next_milestone_num: std.SecureMap.with_key(key),
+        issue_metas: std.SecureMap.with_key(key),
+        issue_meta_order: [],
+        reviews: [],
+        review_by_pr: std.SecureMap.with_key(key),
+        inline_comments: [],
+        inline_by_pr: std.SecureMap.with_key(key),
+        releases: [],
+        release_by_repo: std.SecureMap.with_key(key),
+        reactions: [],
+        wiki_pages: [],
+        activities: [],
+        next_review_id: 1,
+        next_inline_id: 1,
+        next_release_id: 1,
+        next_activity_id: 1,
+        wal_path: .None,
+    }
+}
+
+priv fn push_index(mut m: std.SecureMap<str, Vec<u64>>, key: str, idx: u64) {
+    if m.index_of_str_opt(key) is .Some(pos) {
+        m.push_at(pos, idx)
+    } else {
+        let idxs: Vec<u64> = []
+        idxs.push(idx)
+        m.insert(key.clone(), move idxs)
+    }
+}
+
+priv fn persist_wal(s: ForgeStore, entry: WalEntry) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if s.wal_path is .Some(path) {
+        append_wal_line(path, entry)?
+    }
+}
+
+priv fn apply_create_repo(mut s: ForgeStore, move repo: RepoRecord) {
+    let key = make_repo_key(repo.owner, repo.name)
+    if !s.repos.contains_str(key) {
+        s.repo_order.push(key.clone())
+    }
+    s.repos.insert(move key, move repo)
+}
+
+priv fn apply_star_repo(mut s: ForgeStore, owner: str, name: str) -> Option<u64> {
+    let key = make_repo_key(owner, name)
+    let .Some(pos) = s.repos.index_of_str_opt(key) else {
+        return .None
+    }
+    let stars: u64 = 0
+    s.repos.with_value_mut(pos) { mut r =>
+        r.stars += 1
+        stars = r.stars
+    }
+    .Some(stars)
+}
+
+priv fn adjust_open_issues(mut s: ForgeStore, repo_key: str, delta: i64) {
+    if s.repos.index_of_str_opt(repo_key) is .Some(pos) {
+        s.repos.with_value_mut(pos) { mut r =>
+            if delta > 0 {
+                r.open_issues += delta.to_u64()
+            } else if delta < 0 {
+                let sub = (-delta).to_u64()
+                if r.open_issues >= sub {
+                    r.open_issues -= sub
+                } else {
+                    r.open_issues = 0
+                }
+            }
+        }
+    }
+}
+
+priv fn adjust_open_prs(mut s: ForgeStore, repo_key: str, delta: i64) {
+    if s.repos.index_of_str_opt(repo_key) is .Some(pos) {
+        s.repos.with_value_mut(pos) { mut r =>
+            if delta > 0 {
+                r.open_prs += delta.to_u64()
+            } else if delta < 0 {
+                let sub = (-delta).to_u64()
+                if r.open_prs >= sub {
+                    r.open_prs -= sub
+                } else {
+                    r.open_prs = 0
+                }
+            }
+        }
+    }
+}
+
+priv fn apply_create_issue(mut s: ForgeStore, move issue: IssueRecord) {
+    if issue.id >= s.next_issue_id {
+        s.next_issue_id = issue.id + 1
+    }
+    let cur_num = s.next_issue_num.get_cloned_str(issue.repo_key) ?? 1
+    if issue.number >= cur_num {
+        s.next_issue_num.insert(issue.repo_key.clone(), issue.number + 1)
+    }
+    let is_open = issue.state == "open"
+    let repo_key = issue.repo_key.clone()
+    let idx = s.issues.len()
+    s.issues.push(move issue)
+    push_index(mut s.issue_by_repo, repo_key, idx)
+    if is_open {
+        adjust_open_issues(mut s, repo_key, 1)
+    }
+}
+
+priv fn apply_set_issue_state(mut s: ForgeStore, repo_key: str, number: u64, move state: str) -> Option<IssueRecord> {
+    let .Some(idxs) = s.issue_by_repo.get_view_str(repo_key) else {
+        return .None
+    }
+    let found_idx: Option<u64> = .None
+    for i in 0..idxs.len() {
+        let idx = idxs[i]
+        if s.issues[idx].number == number {
+            found_idx = .Some(idx)
+            break
+        }
+    }
+    let .Some(target_idx) = found_idx else {
+        return .None
+    }
+    let was_open = s.issues[target_idx].state == "open"
+    let now_open = state == "open"
+    s.issues[target_idx].state = state
+    if was_open && !now_open {
+        adjust_open_issues(mut s, repo_key, -1)
+    } else if !was_open && now_open {
+        adjust_open_issues(mut s, repo_key, 1)
+    }
+    .Some(s.issues[target_idx].clone())
+}
+
+priv fn apply_create_pr(mut s: ForgeStore, move pr: PrRecord) {
+    if pr.id >= s.next_pr_id {
+        s.next_pr_id = pr.id + 1
+    }
+    let cur_num = s.next_pr_num.get_cloned_str(pr.repo_key) ?? 1
+    if pr.number >= cur_num {
+        s.next_pr_num.insert(pr.repo_key.clone(), pr.number + 1)
+    }
+    let is_open = pr.state == "open"
+    let repo_key = pr.repo_key.clone()
+    let idx = s.prs.len()
+    s.prs.push(move pr)
+    push_index(mut s.pr_by_repo, repo_key, idx)
+    if is_open {
+        adjust_open_prs(mut s, repo_key, 1)
+    }
+}
+
+priv fn apply_set_pr_state(mut s: ForgeStore, repo_key: str, number: u64, move state: str) -> Option<PrRecord> {
+    let .Some(idxs) = s.pr_by_repo.get_view_str(repo_key) else {
+        return .None
+    }
+    let found_idx: Option<u64> = .None
+    for i in 0..idxs.len() {
+        let idx = idxs[i]
+        if s.prs[idx].number == number {
+            found_idx = .Some(idx)
+            break
+        }
+    }
+    let .Some(target_idx) = found_idx else {
+        return .None
+    }
+    let was_open = s.prs[target_idx].state == "open"
+    let now_open = state == "open"
+    s.prs[target_idx].state = state
+    if was_open && !now_open {
+        adjust_open_prs(mut s, repo_key, -1)
+    } else if !was_open && now_open {
+        adjust_open_prs(mut s, repo_key, 1)
+    }
+    .Some(s.prs[target_idx].clone())
+}
+
+priv fn apply_add_comment(mut s: ForgeStore, move comment: CommentRecord) {
+    if comment.id >= s.next_comment_id {
+        s.next_comment_id = comment.id + 1
+    }
+    let ckey = make_comment_key(comment.repo_key, comment.target_kind, comment.target_number)
+    let idx = s.comments.len()
+    s.comments.push(move comment)
+    push_index(mut s.comment_by_target, ckey, idx)
+}
+
+priv fn apply_wal_entry(mut s: ForgeStore, move entry: WalEntry) {
+    match entry {
+        .CreateRepo { repo } => apply_create_repo(mut s, move repo),
+        .StarRepo { owner, name } => {
+            let _ = apply_star_repo(mut s, owner, name)
+        }
+        .CreateIssue { issue } => apply_create_issue(mut s, move issue),
+        .SetIssueState { repo_key, number, state } => {
+            let _ = apply_set_issue_state(mut s, repo_key, number, move state)
+        }
+        .CreatePr { pr } => apply_create_pr(mut s, move pr),
+        .SetPrState { repo_key, number, state } => {
+            let _ = apply_set_pr_state(mut s, repo_key, number, move state)
+        }
+        .AddComment { comment } => apply_add_comment(mut s, move comment),
+        .UpsertUser { user } => apply_upsert_user(mut s, move user),
+        .CreateOrg { org } => apply_create_org(mut s, move org),
+        .AddOrgMember { member } => apply_add_org_member(mut s, move member),
+        .CreateTeam { team } => apply_create_team(mut s, move team),
+        .UpdateRepoSettings { settings } => apply_update_repo_settings(mut s, move settings),
+        .UpdateRepoInfo { owner, name, description, default_branch } => {
+            let _ = apply_update_repo_info(mut s, owner, name, move description, move default_branch)
+        }
+        .CreateLabel { label } => apply_create_label(mut s, move label),
+        .DeleteLabel { repo_key, name } => {
+            let _ = apply_delete_label(mut s, repo_key, name)
+        }
+        .CreateMilestone { milestone } => apply_create_milestone(mut s, move milestone),
+        .SetMilestoneState { repo_key, number, state } => {
+            let _ = apply_set_milestone_state(mut s, repo_key, number, move state)
+        }
+        .UpsertIssueMeta { meta } => apply_upsert_issue_meta(mut s, move meta),
+        .AddPrReview { review } => apply_add_pr_review(mut s, move review),
+        .AddInlineComment { comment } => apply_add_inline_comment(mut s, move comment),
+        .CreateRelease { release } => apply_create_release(mut s, move release),
+        .ToggleReaction { reaction } => {
+            let _ = apply_toggle_reaction(mut s, move reaction)
+        }
+        .UpsertWikiPage { page } => apply_upsert_wiki_page(mut s, move page),
+        .RecordActivity { activity } => apply_record_activity(mut s, move activity),
+    }
+}
+
+/// Zero-disk in-memory store for deterministic tests.
+pub fn ForgeStore.memory(sip_k0: u64, sip_k1: u64) -> ForgeStore {
+    empty_store(sip_k0, sip_k1)
+}
+
+/// Opens (or creates) a WAL-backed store under `data_dir` and replays `forge.wal.jsonl` if present.
+pub fn ForgeStore.open(data_dir: str, sip_k0: u64, sip_k1: u64) -> ForgeStore needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(data_dir)?
+    let wal_path = std.path.join(data_dir, WAL_FILENAME)
+    let s = empty_store(sip_k0, sip_k1)
+    if std.sys.Fs.exists(wal_path)? {
+        let raw = std.sys.Fs.read(wal_path)?
+        let text = try {
+            std.text.from_utf8(raw)?
+        } catch {
+            std.Malformed { .. } => fail std.sys.io_of(std.os.EINVAL, wal_path)
+        }
+        let lines = text.lines()
+        for i in 0..lines.len() {
+            let trimmed = lines[i].trim()
+            if !trimmed.is_empty() {
+                let entry: WalEntry = try {
+                    std.json.decode<WalEntry>(trimmed)?
+                } catch {
+                    std.json.Bad { .. } => fail std.sys.io_of(std.os.EINVAL, wal_path)
+                }
+                apply_wal_entry(mut s, move entry)
+            }
+        }
+    }
+    s.wal_path = .Some(move wal_path)
+    s
+}
+
+/// Compacts `forge.wal.jsonl` by atomically writing only live state records.
+/// `open_issues` and `open_prs` are reset to 0 in `CreateRepo` snapshot entries because
+/// replaying the live `CreateIssue` and `CreatePr` records recomputes those counts exactly.
+/// Returns the number of live records written (0 when running in memory without a WAL path).
+pub fn compact_wal(mut s: ForgeStore) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(path) = s.wal_path else {
+        return 0
+    }
+    let buf = std.bytes.Bytes.new()
+    let count: u64 = 0
+    for i in 0..s.repo_order.len() {
+        if s.repos.get_cloned_str(s.repo_order[i]) is .Some(r) {
+            let snap = RepoRecord {
+                owner: r.owner,
+                name: r.name,
+                description: r.description,
+                default_branch: r.default_branch,
+                stars: r.stars,
+                open_issues: 0,
+                open_prs: 0,
+                created_at_ms: r.created_at_ms,
+            }
+            let entry: WalEntry = .CreateRepo { repo: move snap }
+            buf.push_str(std.json.encode(entry))
+            buf.push_byte('\n')
+            count += 1
+        }
+    }
+    for i in 0..s.issues.len() {
+        let entry: WalEntry = .CreateIssue { issue: s.issues[i].clone() }
+        buf.push_str(std.json.encode(entry))
+        buf.push_byte('\n')
+        count += 1
+    }
+    for i in 0..s.prs.len() {
+        let entry: WalEntry = .CreatePr { pr: s.prs[i].clone() }
+        buf.push_str(std.json.encode(entry))
+        buf.push_byte('\n')
+        count += 1
+    }
+    for i in 0..s.comments.len() {
+        let entry: WalEntry = .AddComment { comment: s.comments[i].clone() }
+        buf.push_str(std.json.encode(entry))
+        buf.push_byte('\n')
+        count += 1
+    }
+    count += append_github_compact_entries(s, mut buf)
+    std.sys.Fs.write_atomic(path, buf.view_of())?
+    count
+}
+
+pub fn create_repo(
+    mut s: ForgeStore,
+    owner: str,
+    name: str,
+    description: str,
+    default_branch: str,
+    now_ms: u64,
+) -> RepoRecord needs { std.sys.Fs } fails { std.sys.IoError } {
+    let repo = RepoRecord {
+        owner: owner.clone(),
+        name: name.clone(),
+        description: description.clone(),
+        default_branch: default_branch.clone(),
+        stars: 0,
+        open_issues: 0,
+        open_prs: 0,
+        created_at_ms: now_ms,
+    }
+    persist_wal(s, .CreateRepo { repo: repo.clone() })?
+    apply_create_repo(mut s, repo.clone())
+    repo
+}
+
+pub fn get_repo(s: ForgeStore, owner: str, name: str) -> Option<RepoRecord> {
+    let key = make_repo_key(owner, name)
+    s.repos.get_cloned_str(key)
+}
+
+pub fn list_repos(s: ForgeStore) -> Vec<RepoRecord> {
+    let out: Vec<RepoRecord> = Vec.with_capacity(s.repo_order.len())
+    for i in 0..s.repo_order.len() {
+        if s.repos.get_cloned_str(s.repo_order[i]) is .Some(r) {
+            out.push(move r)
+        }
+    }
+    out
+}
+
+pub fn star_repo(mut s: ForgeStore, owner: str, name: str) -> Option<u64> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let key = make_repo_key(owner, name)
+    if !s.repos.contains_str(key) {
+        return .None
+    }
+    persist_wal(s, .StarRepo { owner: owner.clone(), name: name.clone() })?
+    apply_star_repo(mut s, owner, name)
+}
+
+pub fn create_issue(
+    mut s: ForgeStore,
+    repo_key: str,
+    title: str,
+    body: str,
+    author: str,
+    now_ms: u64,
+) -> IssueRecord needs { std.sys.Fs } fails { std.sys.IoError } {
+    let id = s.next_issue_id
+    let number = s.next_issue_num.get_cloned_str(repo_key) ?? 1
+    let issue = IssueRecord {
+        id: id,
+        repo_key: repo_key.clone(),
+        number: number,
+        title: title.clone(),
+        body: body.clone(),
+        author: author.clone(),
+        state: "open",
+        created_at_ms: now_ms,
+    }
+    persist_wal(s, .CreateIssue { issue: issue.clone() })?
+    apply_create_issue(mut s, issue.clone())
+    issue
+}
+
+pub fn list_issues(s: ForgeStore, repo_key: str) -> Vec<IssueRecord> {
+    let out: Vec<IssueRecord> = []
+    let .Some(idxs) = s.issue_by_repo.get_view_str(repo_key) else {
+        return out
+    }
+    for i in 0..idxs.len() {
+        out.push(s.issues[idxs[i]].clone())
+    }
+    out
+}
+
+pub fn set_issue_state(
+    mut s: ForgeStore,
+    repo_key: str,
+    number: u64,
+    state: str,
+) -> Option<IssueRecord> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let exists = match s.issue_by_repo.get_view_str(repo_key) {
+        .None => false,
+        .Some(idxs) => {
+            let found = false
+            for i in 0..idxs.len() {
+                if s.issues[idxs[i]].number == number {
+                    found = true
+                    break
+                }
+            }
+            found
+        }
+    }
+    if !exists {
+        return .None
+    }
+    persist_wal(s, .SetIssueState { repo_key: repo_key.clone(), number: number, state: state.clone() })?
+    apply_set_issue_state(mut s, repo_key, number, state.clone())
+}
+
+pub fn create_pr(
+    mut s: ForgeStore,
+    repo_key: str,
+    title: str,
+    body: str,
+    author: str,
+    source_branch: str,
+    target_branch: str,
+    now_ms: u64,
+) -> PrRecord needs { std.sys.Fs } fails { std.sys.IoError } {
+    let id = s.next_pr_id
+    let number = s.next_pr_num.get_cloned_str(repo_key) ?? 1
+    let pr = PrRecord {
+        id: id,
+        repo_key: repo_key.clone(),
+        number: number,
+        title: title.clone(),
+        body: body.clone(),
+        author: author.clone(),
+        source_branch: source_branch.clone(),
+        target_branch: target_branch.clone(),
+        state: "open",
+        created_at_ms: now_ms,
+    }
+    persist_wal(s, .CreatePr { pr: pr.clone() })?
+    apply_create_pr(mut s, pr.clone())
+    pr
+}
+
+pub fn list_prs(s: ForgeStore, repo_key: str) -> Vec<PrRecord> {
+    let out: Vec<PrRecord> = []
+    let .Some(idxs) = s.pr_by_repo.get_view_str(repo_key) else {
+        return out
+    }
+    for i in 0..idxs.len() {
+        out.push(s.prs[idxs[i]].clone())
+    }
+    out
+}
+
+pub fn set_pr_state(
+    mut s: ForgeStore,
+    repo_key: str,
+    number: u64,
+    state: str,
+) -> Option<PrRecord> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let exists = match s.pr_by_repo.get_view_str(repo_key) {
+        .None => false,
+        .Some(idxs) => {
+            let found = false
+            for i in 0..idxs.len() {
+                if s.prs[idxs[i]].number == number {
+                    found = true
+                    break
+                }
+            }
+            found
+        }
+    }
+    if !exists {
+        return .None
+    }
+    persist_wal(s, .SetPrState { repo_key: repo_key.clone(), number: number, state: state.clone() })?
+    apply_set_pr_state(mut s, repo_key, number, state.clone())
+}
+
+pub fn add_comment(
+    mut s: ForgeStore,
+    repo_key: str,
+    target_kind: str,
+    target_number: u64,
+    author: str,
+    body: str,
+    now_ms: u64,
+) -> CommentRecord needs { std.sys.Fs } fails { std.sys.IoError } {
+    let comment = CommentRecord {
+        id: s.next_comment_id,
+        repo_key: repo_key.clone(),
+        target_kind: target_kind.clone(),
+        target_number: target_number,
+        author: author.clone(),
+        body: body.clone(),
+        created_at_ms: now_ms,
+    }
+    persist_wal(s, .AddComment { comment: comment.clone() })?
+    apply_add_comment(mut s, comment.clone())
+    comment
+}
+
+pub fn list_comments(
+    s: ForgeStore,
+    repo_key: str,
+    target_kind: str,
+    target_number: u64,
+) -> Vec<CommentRecord> {
+    let out: Vec<CommentRecord> = []
+    let ckey = make_comment_key(repo_key, target_kind, target_number)
+    let .Some(idxs) = s.comment_by_target.get_view_str(ckey) else {
+        return out
+    }
+    for i in 0..idxs.len() {
+        out.push(s.comments[idxs[i]].clone())
+    }
+    out
+}
+
+/// Thread-safe handle wrapping `Shared<Mutex<ForgeStore>>` for sharing across `SO_REUSEPORT` shards.
+pub linear struct SharedForgeStore {
+    priv inner: std.sync.Shared<std.sync.Mutex<ForgeStore>>,
+}
+
+pub fn SharedForgeStore.new(move store: ForgeStore) -> SharedForgeStore {
+    SharedForgeStore { inner: std.sync.Shared.new_mutex(move store) }
+}
+
+pub fn SharedForgeStore.share(s: SharedForgeStore) -> SharedForgeStore {
+    SharedForgeStore { inner: s.inner.share() }
+}
+
+pub fn SharedForgeStore.release(move s: SharedForgeStore) {
+    let SharedForgeStore { inner } = move s
+    std.sync.Shared.release_mutex(move inner)
+}
+
+pub fn SharedForgeStore.with<R: ?Discard>(
+    s: SharedForgeStore,
+    f: |mut ForgeStore| -> R from { f } fails E,
+) -> R fails E {
+    std.sync.Shared.with_mutex<ForgeStore, R>(s.inner, f)?
+}
+
+pub fn SharedForgeStore.create_repo(
+    s: SharedForgeStore,
+    owner: str,
+    name: str,
+    description: str,
+    default_branch: str,
+    now_ms: u64,
+) -> RepoRecord needs { std.sys.Fs } fails { std.sys.IoError } {
+    s.with() { mut st => forge.db.create_repo(mut st, owner, name, description, default_branch, now_ms)? }?
+}
+
+pub fn SharedForgeStore.get_repo(s: SharedForgeStore, owner: str, name: str) -> Option<RepoRecord> {
+    s.with() { mut st => forge.db.get_repo(st, owner, name) }
+}
+
+pub fn SharedForgeStore.list_repos(s: SharedForgeStore) -> Vec<RepoRecord> {
+    s.with() { mut st => forge.db.list_repos(st) }
+}
+
+pub fn SharedForgeStore.star_repo(
+    s: SharedForgeStore,
+    owner: str,
+    name: str,
+) -> Option<u64> needs { std.sys.Fs } fails { std.sys.IoError } {
+    s.with() { mut st => forge.db.star_repo(mut st, owner, name)? }?
+}
+
+pub fn SharedForgeStore.create_issue(
+    s: SharedForgeStore,
+    repo_key: str,
+    title: str,
+    body: str,
+    author: str,
+    now_ms: u64,
+) -> IssueRecord needs { std.sys.Fs } fails { std.sys.IoError } {
+    s.with() { mut st => forge.db.create_issue(mut st, repo_key, title, body, author, now_ms)? }?
+}
+
+pub fn SharedForgeStore.list_issues(s: SharedForgeStore, repo_key: str) -> Vec<IssueRecord> {
+    s.with() { mut st => forge.db.list_issues(st, repo_key) }
+}
+
+pub fn SharedForgeStore.set_issue_state(
+    s: SharedForgeStore,
+    repo_key: str,
+    number: u64,
+    state: str,
+) -> Option<IssueRecord> needs { std.sys.Fs } fails { std.sys.IoError } {
+    s.with() { mut st => forge.db.set_issue_state(mut st, repo_key, number, state)? }?
+}
+
+pub fn SharedForgeStore.create_pr(
+    s: SharedForgeStore,
+    repo_key: str,
+    title: str,
+    body: str,
+    author: str,
+    source_branch: str,
+    target_branch: str,
+    now_ms: u64,
+) -> PrRecord needs { std.sys.Fs } fails { std.sys.IoError } {
+    s.with() { mut st => forge.db.create_pr(mut st, repo_key, title, body, author, source_branch, target_branch, now_ms)? }?
+}
+
+pub fn SharedForgeStore.list_prs(s: SharedForgeStore, repo_key: str) -> Vec<PrRecord> {
+    s.with() { mut st => forge.db.list_prs(st, repo_key) }
+}
+
+pub fn SharedForgeStore.set_pr_state(
+    s: SharedForgeStore,
+    repo_key: str,
+    number: u64,
+    state: str,
+) -> Option<PrRecord> needs { std.sys.Fs } fails { std.sys.IoError } {
+    s.with() { mut st => forge.db.set_pr_state(mut st, repo_key, number, state)? }?
+}
+
+pub fn SharedForgeStore.add_comment(
+    s: SharedForgeStore,
+    repo_key: str,
+    target_kind: str,
+    target_number: u64,
+    author: str,
+    body: str,
+    now_ms: u64,
+) -> CommentRecord needs { std.sys.Fs } fails { std.sys.IoError } {
+    s.with() { mut st => forge.db.add_comment(mut st, repo_key, target_kind, target_number, author, body, now_ms)? }?
+}
+
+pub fn SharedForgeStore.list_comments(
+    s: SharedForgeStore,
+    repo_key: str,
+    target_kind: str,
+    target_number: u64,
+) -> Vec<CommentRecord> {
+    s.with() { mut st => forge.db.list_comments(st, repo_key, target_kind, target_number) }
+}
+
+pub fn SharedForgeStore.compact_wal(
+    s: SharedForgeStore,
+) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    s.with() { mut st => forge.db.compact_wal(mut st)? }?
+}
+
+pub fn SharedForgeStore.search_repos(s: SharedForgeStore, query: str) -> Vec<RepoRecord> {
+    s.with() { mut st => forge.db.search_repos(st, query) }
+}
+
+pub fn SharedForgeStore.search_issues(
+    s: SharedForgeStore,
+    repo_key: str,
+    query: str,
+    state_filter: Option<str>,
+) -> Vec<IssueRecord> {
+    s.with() { mut st => forge.db.search_issues(st, repo_key, query, state_filter) }
+}
+
+pub fn SharedForgeStore.search_prs(
+    s: SharedForgeStore,
+    repo_key: str,
+    query: str,
+    state_filter: Option<str>,
+) -> Vec<PrRecord> {
+    s.with() { mut st => forge.db.search_prs(st, repo_key, query, state_filter) }
+}

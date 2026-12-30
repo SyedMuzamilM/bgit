@@ -1,0 +1,336 @@
+/// Pure-Blood `.git/config` and `~/.gitconfig` INI parser & serializer.
+namespace git.core
+
+@derive(Eq, Show)
+pub struct ConfigEntry {
+    pub section: str,
+    pub subsection: Option<str>,
+    pub key: str,
+    pub value: str,
+}
+
+pub struct GitConfig {
+    pub entries: Vec<ConfigEntry>,
+}
+
+pub fn GitConfig.empty() -> GitConfig {
+    GitConfig { entries: [] }
+}
+
+priv fn ascii_lower_str(s: str) -> str from {} {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
+priv fn strip_config_comment(line: str) -> str {
+    let in_quotes = false
+    let escaped = false
+    for i in 0..line.len() {
+        let b = line.byte(i)
+        if escaped {
+            escaped = false
+            continue
+        }
+        if b == '\\' {
+            escaped = true
+            continue
+        }
+        if b == '"' {
+            in_quotes = !in_quotes
+            continue
+        }
+        if !in_quotes && (b == '#' || b == ';') {
+            return line[0..i].clone()
+        }
+    }
+    line.clone()
+}
+
+priv fn unquote_config_value(raw: str) -> str {
+    let s = raw.trim()
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let in_quotes = false
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == '"' {
+            in_quotes = !in_quotes
+            i += 1
+            continue
+        }
+        if b == '\\' && i + 1 < s.len() {
+            let nxt = s.byte(i + 1)
+            if nxt == 'n' {
+                out.push_byte('\n')
+            } else if nxt == 't' {
+                out.push_byte('\t')
+            } else if nxt == 'b' {
+                out.push_byte(8u8)
+            } else {
+                out.push_byte(nxt)
+            }
+            i += 2
+            continue
+        }
+        out.push_byte(b)
+        i += 1
+    }
+    let _ = in_quotes
+    out.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
+/// Parses Git INI config text into `GitConfig`.
+pub fn parse_config(text: str) -> GitConfig {
+    let entries: Vec<ConfigEntry> = []
+    let cur_section: str = ""
+    let cur_sub: Option<str> = .None
+
+    let lines = text.lines()
+    for i in 0..lines.len() {
+        let cleaned = strip_config_comment(lines[i]).trim()
+        if cleaned.is_empty() {
+            continue
+        }
+        if cleaned.byte(0) == '[' {
+            let close_opt: Option<u64> = try {
+                .Some(cleaned.find("]")?)
+            } catch {
+                NotFound { .. } => .None,
+            }
+            let .Some(close_idx) = close_opt else { continue }
+            let header = cleaned[1..close_idx].trim()
+            let quote_opt: Option<u64> = try {
+                .Some(header.find("\"")?)
+            } catch {
+                NotFound { .. } => .None,
+            }
+            if quote_opt is .Some(q1) {
+                cur_section = ascii_lower_str(header[0..q1].trim())
+                let rest = header[(q1 + 1)..header.len()]
+                let sub_out = std.bytes.Bytes.with_capacity(rest.len())
+                let j: u64 = 0
+                while j < rest.len() {
+                    let b = rest.byte(j)
+                    if b == '\\' && j + 1 < rest.len() {
+                        sub_out.push_byte(rest.byte(j + 1))
+                        j += 2
+                    } else if b == '"' {
+                        break
+                    } else {
+                        sub_out.push_byte(b)
+                        j += 1
+                    }
+                }
+                let sub_s = sub_out.to_str() catch { std.Malformed { .. } => "" }
+                cur_sub = .Some(sub_s)
+            } else {
+                cur_section = ascii_lower_str(header)
+                cur_sub = .None
+            }
+            continue
+        }
+
+        if cur_section.is_empty() {
+            continue
+        }
+        let eq_opt: Option<u64> = try {
+            .Some(cleaned.find("=")?)
+        } catch {
+            NotFound { .. } => .None,
+        }
+        if eq_opt is .Some(eq) {
+            let key = ascii_lower_str(cleaned[0..eq].trim())
+            let val = unquote_config_value(cleaned[(eq + 1)..cleaned.len()])
+            if !key.is_empty() {
+                entries.push(ConfigEntry {
+                    section: cur_section.clone(),
+                    subsection: cur_sub.clone(),
+                    key,
+                    value: val,
+                })
+            }
+        } else {
+            // Bare key implies boolean `true` in Git config
+            let key = ascii_lower_str(cleaned)
+            if !key.is_empty() {
+                entries.push(ConfigEntry {
+                    section: cur_section.clone(),
+                    subsection: cur_sub.clone(),
+                    key,
+                    value: "true",
+                })
+            }
+        }
+    }
+    GitConfig { entries }
+}
+
+/// Splits a canonical Git config key like `"user.name"` or `"remote.origin.url"` into `(section, subsection, key)`.
+pub fn split_config_key(full_key: str) -> Option<(str, Option<str>, str)> {
+    let first_dot = full_key.find(".") catch { NotFound { .. } => return .None }
+    let last_dot: u64 = first_dot
+    for i in (first_dot + 1)..full_key.len() {
+        if full_key.byte(i) == '.' {
+            last_dot = i
+        }
+    }
+    let section = ascii_lower_str(full_key[0..first_dot].clone())
+    let key = ascii_lower_str(full_key[(last_dot + 1)..full_key.len()].clone())
+    if section.is_empty() || key.is_empty() {
+        return .None
+    }
+    if first_dot == last_dot {
+        .Some((section, .None, key))
+    } else {
+        let sub = full_key[(first_dot + 1)..last_dot].clone()
+        .Some((section, .Some(sub), key))
+    }
+}
+
+pub fn ConfigEntry.full_key(e: ConfigEntry) -> str {
+    if e.subsection is .Some(sub) {
+        "${e.section}.${sub}.${e.key}"
+    } else {
+        "${e.section}.${e.key}"
+    }
+}
+
+/// Looks up the last (winning) value for `full_key` (e.g. `"user.name"`, `"remote.origin.url"`).
+pub fn GitConfig.get(cfg: GitConfig, full_key: str) -> Option<str> {
+    let .Some((sec, sub, key)) = split_config_key(full_key) else { return .None }
+    let found: Option<str> = .None
+    for i in 0..cfg.entries.len() {
+        let e = cfg.entries[i]
+        if e.section == sec && e.subsection == sub && e.key == key {
+            found = .Some(e.value.clone())
+        }
+    }
+    found
+}
+
+/// Merges `overlay` entries on top of `base` (overlay wins on lookup).
+pub fn GitConfig.merge(mut base: GitConfig, overlay: GitConfig) {
+    for i in 0..overlay.entries.len() {
+        base.entries.push(overlay.entries[i].clone())
+    }
+}
+
+/// Sets or updates `full_key` to `value` in `cfg`.
+pub fn GitConfig.set(mut cfg: GitConfig, full_key: str, value: str) -> bool {
+    let .Some((sec, sub, key)) = split_config_key(full_key) else { return false }
+    for i in 0..cfg.entries.len() {
+        let e = cfg.entries[i]
+        if e.section == sec && e.subsection == sub && e.key == key {
+            cfg.entries[i].value = value.clone()
+            return true
+        }
+    }
+    cfg.entries.push(ConfigEntry {
+        section: sec,
+        subsection: sub,
+        key,
+        value: value.clone(),
+    })
+    true
+}
+
+/// Removes all entries matching `full_key`.
+pub fn GitConfig.unset(mut cfg: GitConfig, full_key: str) -> bool {
+    let .Some((sec, sub, key)) = split_config_key(full_key) else { return false }
+    let removed = false
+    let next: Vec<ConfigEntry> = []
+    for i in 0..cfg.entries.len() {
+        let e = cfg.entries[i]
+        if e.section == sec && e.subsection == sub && e.key == key {
+            removed = true
+        } else {
+            next.push(e.clone())
+        }
+    }
+    if removed {
+        cfg.entries = move next
+    }
+    removed
+}
+
+/// Removes an entire section (and optional subsection), e.g. `remote.origin`.
+pub fn GitConfig.remove_section(mut cfg: GitConfig, section: str, subsection: Option<str>) -> bool {
+    let sec = ascii_lower_str(section)
+    let removed = false
+    let next: Vec<ConfigEntry> = []
+    for i in 0..cfg.entries.len() {
+        let e = cfg.entries[i]
+        if e.section == sec && e.subsection == subsection {
+            removed = true
+        } else {
+            next.push(e.clone())
+        }
+    }
+    if removed {
+        cfg.entries = move next
+    }
+    removed
+}
+
+/// Lists all distinct subsection names under `section` (e.g. `"remote"` -> `["origin", "upstream"]`).
+pub fn GitConfig.subsections(cfg: GitConfig, section: str) -> Vec<str> {
+    let sec = ascii_lower_str(section)
+    let seen: Set<str> = Set.new()
+    let out: Vec<str> = []
+    for i in 0..cfg.entries.len() {
+        let e = cfg.entries[i]
+        if e.section == sec {
+            if e.subsection is .Some(sub) {
+                if seen.insert(sub.clone()) {
+                    out.push(sub.clone())
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Serializes `GitConfig` back to standard Git INI format.
+pub fn GitConfig.to_text(cfg: GitConfig) -> str {
+    let out = std.bytes.Bytes.new()
+    // Group entries by (section, subsection) preserving order of first appearance.
+    let group_keys: Vec<(str, Option<str>)> = []
+    let seen: Set<str> = Set.new()
+    for i in 0..cfg.entries.len() {
+        let e = cfg.entries[i]
+        let gkey = if e.subsection is .Some(sub) { "${e.section}\0${sub}" } else { e.section.clone() }
+        if seen.insert(gkey) {
+            group_keys.push((e.section.clone(), e.subsection.clone()))
+        }
+    }
+    for g in 0..group_keys.len() {
+        let (sec, sub) = group_keys[g]
+        out.push_byte('[')
+        out.push_str(sec)
+        if sub is .Some(s) {
+            out.push_str(" \"")
+            out.push_str(s)
+            out.push_byte('"')
+        }
+        out.push_str("]\n")
+        for i in 0..cfg.entries.len() {
+            let e = cfg.entries[i]
+            if e.section == sec && e.subsection == sub {
+                out.push_byte('\t')
+                out.push_str(e.key)
+                out.push_str(" = ")
+                out.push_str(e.value)
+                out.push_byte('\n')
+            }
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => "" }
+}

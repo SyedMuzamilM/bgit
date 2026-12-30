@@ -1,0 +1,761 @@
+namespace bgit
+
+priv fn cmd_help() -> u8 needs { std.sys.Stdio } {
+    let msg = """
+        bgit - pure-Blood Git CLI (100% .git compatible, mmapped pack engine)
+
+        Usage: bgit [-C <path>] [--git-dir=<path>] <command> [<args>]
+
+        Daily Porcelain Commands:
+          init [--bare] [path]          Create an empty Git repository
+          status [-s|-b|--porcelain]    Show working tree status (stat-cached)
+          add [-A|-u|-f] <paths...>     Stage files into .git/index
+          rm [--cached] [-r] <paths...> Remove files from working tree & index
+          mv <src> <dst>                Move or rename a tracked file
+          commit -m <msg> [-a|--amend]  Record changes to the repository
+          diff [--staged|A..B] [paths]  Show unified hunks (worktree, index, or commits)
+          log [-n N] [--oneline|--stat] Show commit logs (mmapped O(N log N) graph walk)
+          show [<rev>|<rev>:<path>]     Show commit, tree, tag, or blob
+          branch [-d|-D|-m|-a|-r]       List, create, rename, or delete branches
+          checkout [-b <br>] <target>   Switch branches or restore working tree files
+          switch [-c <br>] <branch>     Switch branches
+          restore [--staged] <paths...> Restore working tree or staged files
+          reset [--soft|--mixed|--hard] Reset HEAD, index, and/or working tree
+          merge [--ff-only|--squash]    Fast-forward or line-level 3-way merge
+          tag [-a -m <msg>|-d] [name]   List, create, or delete tags
+          stash [push|list|pop|apply]   Stash and restore dirty working tree state
+          blame [<rev>] <file>          Show last commit/author per line
+          grep [-n|-l] <pattern>        Search tracked files in HEAD
+          config [--global] <k> [v]     Get, set, unset, or list Git config
+          remote [-v|add|remove|...]    Manage repository remotes
+          clean [-n|-f] [-d]            Remove untracked files
+          reflog [show] [ref]           Show reference logs
+          repack / gc                   Pack reachable objects into delta Packfile v2 + .idx
+
+        Plumbing Commands:
+          hash-object [-w] <file>       Compute object ID and optionally write blob
+          cat-file -t|-s|-p|-e <obj>    Show object type, size, contents, or existence
+          ls-tree [-r] [--name-only]    List contents of a tree object (default HEAD)
+          ls-files [-s|-m|-o]           Show information about files in index & worktree
+          show-ref [--heads|--tags]     List references in the repository
+          rev-parse [flags] <rev>       Resolve revisions (HEAD~N, short SHA, rev:path)
+          help, --help, --version       Show usage or version
+
+        Network & exotic commands (clone, fetch, pull, push, rebase, cherry-pick, ...)
+        transparently fall back to /usr/bin/git unless BGIT_NO_FALLBACK=1 is set.
+        """
+    if write_stdout_str("${msg}\n") { 0u8 } else { 1u8 }
+}
+
+priv fn cmd_init(ctx: CliCtx, args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let bare = false
+    let path_opt: Option<str> = .None
+    for i in 0..args.len() {
+        let a = args[i]
+        if a == "--bare" {
+            bare = true
+        } else if a.starts_with("-") {
+            std.sys.Stdio.eprintln("bgit init: unknown option: ${a}")
+            return 1u8
+        } else if path_opt.is_none() {
+            path_opt = .Some(a.clone())
+        } else {
+            std.sys.Stdio.eprintln("bgit init: unexpected argument: ${a}")
+            return 1u8
+        }
+    }
+    let target = path_opt ?? ctx.repo_dir.clone()
+    let repo_opt: Option<git.odb.Repo> = try {
+        let r = if bare {
+            git.odb.Repo.init_bare(target)?
+        } else {
+            git.odb.Repo.init(target)?
+        }
+        .Some(r)
+    } catch {
+        std.sys.IoError { path, .. } => {
+            std.sys.Stdio.eprintln("bgit init: failed at ${path}")
+            .None
+        },
+    }
+    let .Some(repo) = repo_opt else { return 1u8 }
+    let label = if repo.bare { "bare " } else { "" }
+    if write_stdout_str("Initialized empty ${label}Git repository in ${repo.git_dir}\n") {
+        0u8
+    } else {
+        1u8
+    }
+}
+
+priv fn cmd_hash_object(ctx: CliCtx, args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let write_obj = false
+    let from_stdin = false
+    let file_opt: Option<str> = .None
+    for i in 0..args.len() {
+        let a = args[i]
+        if a == "-w" {
+            write_obj = true
+        } else if a == "--stdin" {
+            from_stdin = true
+        } else if a.starts_with("-") {
+            std.sys.Stdio.eprintln("bgit hash-object: unknown option: ${a}")
+            return 1u8
+        } else if file_opt.is_none() {
+            file_opt = .Some(a.clone())
+        } else {
+            std.sys.Stdio.eprintln("bgit hash-object: unexpected argument: ${a}")
+            return 1u8
+        }
+    }
+
+    let data: Vec<u8> = if from_stdin {
+        let buf = std.bytes.Bytes.new()
+        let ok = try {
+            while std.sys.Stdio.read_in(mut buf)? > 0 {}
+            true
+        } catch { _ => false }
+        if !ok { return 1u8 }
+        std.bytes.Bytes.into_vec(move buf)
+    } else {
+        let .Some(raw_file) = file_opt else {
+            std.sys.Stdio.eprintln("bgit hash-object: missing <file>")
+            return 1u8
+        }
+        let file_path = if !raw_file.starts_with("/") && ctx.repo_dir != "." {
+            std.path.join(ctx.repo_dir, raw_file)
+        } else {
+            raw_file
+        }
+        let data_opt: Option<Vec<u8>> = try {
+            .Some(std.sys.Fs.read(file_path)?)
+        } catch {
+            std.sys.IoError { path, .. } => {
+                std.sys.Stdio.eprintln("bgit hash-object: cannot read ${path}")
+                .None
+            },
+        }
+        let .Some(d) = data_opt else { return 1u8 }
+        d
+    }
+
+    let oid = if write_obj {
+        let .Some(repo) = open_repo_ctx(ctx) else { return 1u8 }
+        let wrote: Option<git.core.Oid> = try {
+            .Some(repo.write_object(.Blob, data.view_of())?)
+        } catch {
+            std.sys.IoError { path, .. } => {
+                std.sys.Stdio.eprintln("bgit hash-object: cannot write object at ${path}")
+                .None
+            },
+        }
+        let .Some(o) = wrote else { return 1u8 }
+        o
+    } else {
+        git.core.Oid.hash_object(.Blob, data.view_of())
+    }
+    if write_stdout_str("${oid.to_hex()}\n") { 0u8 } else { 1u8 }
+}
+
+priv fn cmd_cat_file(ctx: CliCtx, args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if args.len() != 2 {
+        std.sys.Stdio.eprintln("usage: bgit cat-file -t|-s|-p|-e <oid-or-ref>")
+        return 1u8
+    }
+    let flag = args[0]
+    if flag != "-t" && flag != "-s" && flag != "-p" && flag != "-e" {
+        std.sys.Stdio.eprintln("bgit cat-file: expected -t, -s, -p, or -e, got ${flag}")
+        return 1u8
+    }
+    let spec = args[1]
+    let .Some(repo) = open_repo_ctx(ctx) else { return 1u8 }
+    let sess = git.odb.OdbSession.open(repo)
+    defer git.odb.OdbSession.close(move sess)
+
+    let .Some(oid) = sess.resolve_rev(spec) else {
+        if flag != "-e" {
+            std.sys.Stdio.eprintln("bgit cat-file: not a valid object name: ${spec}")
+        }
+        return 1u8
+    }
+
+    if flag == "-e" {
+        return if sess.has_object(oid) { 0u8 } else { 1u8 }
+    }
+
+    // O(1) header peek for `-t` and `-s` without inflating multi-MB blobs!
+    if flag == "-t" || flag == "-s" {
+        let hdr_opt: Option<(git.core.ObjectKind, u64)> = try {
+            .Some(sess.peek_header(oid)?)
+        } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("bgit cat-file: object not found: ${oid.to_hex()}")
+                .None
+            },
+            std.Malformed { .. } => {
+                std.sys.Stdio.eprintln("bgit cat-file: corrupt object: ${oid.to_hex()}")
+                .None
+            },
+        }
+        let .Some((kind, sz)) = hdr_opt else { return 1u8 }
+        if flag == "-t" {
+            return if write_stdout_str("${kind.as_str()}\n") { 0u8 } else { 1u8 }
+        }
+        return if write_stdout_str("${sz}\n") { 0u8 } else { 1u8 }
+    }
+
+    let obj_opt: Option<git.core.LooseObject> = try {
+        .Some(sess.read_object(oid)?)
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("bgit cat-file: object not found: ${oid.to_hex()}")
+            .None
+        },
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("bgit cat-file: corrupt object: ${oid.to_hex()}")
+            .None
+        },
+    }
+    let .Some(obj) = obj_opt else { return 1u8 }
+
+    match obj.kind {
+        .Tree => {
+            let entries_opt: Option<Vec<git.core.TreeEntry>> = try {
+                .Some(git.core.parse_tree(obj.payload.view_of())?)
+            } catch {
+                std.Malformed { .. } => {
+                    std.sys.Stdio.eprintln("bgit cat-file: corrupt tree: ${oid.to_hex()}")
+                    .None
+                },
+            }
+            let .Some(entries) = entries_opt else { return 1u8 }
+            let formatted = format_tree_entries(entries.view_of())
+            if write_stdout_str(formatted) { 0u8 } else { 1u8 }
+        },
+        _ => {
+            if write_stdout_bytes(obj.payload.view_of()) { 0u8 } else { 1u8 }
+        },
+    }
+}
+
+priv fn ls_tree_recursive(
+    mut sess: git.odb.OdbSession,
+    tree_oid: git.core.Oid,
+    prefix: str,
+    name_only: bool,
+    mut out: std.bytes.Bytes,
+) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let entries = sess.list_tree(tree_oid)?
+    for i in 0..entries.len() {
+        let e = entries[i]
+        let full = if prefix.is_empty() { e.name.clone() } else { "${prefix}/${e.name}" }
+        if e.is_dir() {
+            ls_tree_recursive(mut sess, e.oid, full, name_only, mut out)?
+        } else if name_only {
+            out.push_str(full)
+            out.push_byte('\n')
+        } else {
+            out.push_str(format_mode(e))
+            out.push_byte(' ')
+            out.push_str(entry_kind_str(e))
+            out.push_byte(' ')
+            out.push_str(e.oid.to_hex())
+            out.push_byte('\t')
+            out.push_str(full)
+            out.push_byte('\n')
+        }
+    }
+}
+
+priv fn cmd_ls_tree(ctx: CliCtx, args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let recursive = false
+    let name_only = false
+    let spec_opt: Option<str> = .None
+    for i in 0..args.len() {
+        let a = args[i]
+        if a == "-r" {
+            recursive = true
+        } else if a == "--name-only" {
+            name_only = true
+        } else if a.starts_with("-") {
+            std.sys.Stdio.eprintln("bgit ls-tree: unknown option: ${a}")
+            return 1u8
+        } else if spec_opt.is_none() {
+            spec_opt = .Some(a.clone())
+        } else {
+            std.sys.Stdio.eprintln("usage: bgit ls-tree [-r] [--name-only] [ref]")
+            return 1u8
+        }
+    }
+    let spec: str = spec_opt ?? "HEAD"
+    let .Some(repo) = open_repo_ctx(ctx) else { return 1u8 }
+    let sess = git.odb.OdbSession.open(repo)
+    defer git.odb.OdbSession.close(move sess)
+
+    let .Some(oid) = sess.resolve_rev(spec) else {
+        std.sys.Stdio.eprintln("bgit ls-tree: not a valid object name: ${spec}")
+        return 1u8
+    }
+    let .Some(tree_oid) = sess.peel_to_tree(oid) else {
+        std.sys.Stdio.eprintln("bgit ls-tree: not a tree-ish object: ${spec}")
+        return 1u8
+    }
+
+    if recursive {
+        let out = std.bytes.Bytes.new()
+        let ok = try {
+            ls_tree_recursive(mut sess, tree_oid, "", name_only, mut out)?
+            true
+        } catch { _ => false }
+        if !ok { return 1u8 }
+        return if write_stdout_bytes(out.view_of()) { 0u8 } else { 1u8 }
+    }
+
+    let entries_opt: Option<Vec<git.core.TreeEntry>> = try {
+        .Some(sess.list_tree(tree_oid)?)
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("bgit ls-tree: tree not found: ${tree_oid.to_hex()}")
+            .None
+        },
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("bgit ls-tree: corrupt tree: ${tree_oid.to_hex()}")
+            .None
+        },
+    }
+    let .Some(entries) = entries_opt else { return 1u8 }
+    if name_only {
+        let out = std.bytes.Bytes.new()
+        for i in 0..entries.len() {
+            out.push_str(entries[i].name)
+            out.push_byte('\n')
+        }
+        return if write_stdout_bytes(out.view_of()) { 0u8 } else { 1u8 }
+    }
+    let formatted = format_tree_entries(entries.view_of())
+    if write_stdout_str(formatted) { 0u8 } else { 1u8 }
+}
+
+priv fn cmd_ls_files(ctx: CliCtx, args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let stage = false
+    let modified = false
+    let others = false
+    for i in 0..args.len() {
+        let a = args[i]
+        if a == "-s" || a == "--stage" { stage = true }
+        else if a == "-m" || a == "--modified" { modified = true }
+        else if a == "-o" || a == "--others" { others = true }
+        else if a == "-c" || a == "--cached" || a == "--exclude-standard" { }
+    }
+    let .Some(repo) = open_repo_ctx(ctx) else { return 1u8 }
+    if others {
+        let sess = git.odb.OdbSession.open(repo)
+        defer git.odb.OdbSession.close(move sess)
+        let st = sess.status(ctx.home_dir, true) catch { _ => return 1u8 }
+        let out = std.bytes.Bytes.new()
+        for i in 0..st.untracked.len() {
+            out.push_str(st.untracked[i])
+            out.push_byte('\n')
+        }
+        return if write_stdout_bytes(out.view_of()) { 0u8 } else { 1u8 }
+    }
+    let index = repo.read_index() catch { _ => return 1u8 }
+    let out = std.bytes.Bytes.new()
+    for i in 0..index.entries.len() {
+        let e = index.entries[i]
+        if modified {
+            if repo.work_dir is .Some(wd) {
+                if git.odb.worktree_file_modified(wd, e) == .Some(false) {
+                    continue
+                }
+            }
+        }
+        if stage {
+            let mode_s = if e.mode == 33261u32 { "100755" } else if e.mode == 40960u32 { "120000" } else { "100644" }
+            out.push_str("${mode_s} ${e.oid.to_hex()} ${e.stage}\t${e.path}\n")
+        } else {
+            out.push_str(e.path)
+            out.push_byte('\n')
+        }
+    }
+    if write_stdout_bytes(out.view_of()) { 0u8 } else { 1u8 }
+}
+
+priv fn cmd_show_ref(ctx: CliCtx, args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let heads_only = false
+    let tags_only = false
+    for i in 0..args.len() {
+        if args[i] == "--heads" { heads_only = true }
+        else if args[i] == "--tags" { tags_only = true }
+    }
+    let .Some(repo) = open_repo_ctx(ctx) else { return 1u8 }
+    let refs = repo.list_all_refs()
+    let out = std.bytes.Bytes.new()
+    for i in 0..refs.len() {
+        let r = refs[i]
+        if heads_only && !r.name.starts_with("refs/heads/") { continue }
+        if tags_only && !r.name.starts_with("refs/tags/") { continue }
+        out.push_str(r.oid.to_hex())
+        out.push_byte(' ')
+        out.push_str(r.name)
+        out.push_byte('\n')
+    }
+    if write_stdout_bytes(out.view_of()) { 0u8 } else { 1u8 }
+}
+
+priv fn cmd_rev_parse(ctx: CliCtx, args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let short = false
+    let abbrev_ref = false
+    let show_toplevel = false
+    let show_git_dir = false
+    let is_inside_work_tree = false
+    let is_bare = false
+    let verify = false
+    let specs: Vec<str> = []
+
+    for i in 0..args.len() {
+        let a = args[i]
+        if a == "--short" || a.starts_with("--short=") {
+            short = true
+        } else if a == "--abbrev-ref" {
+            abbrev_ref = true
+        } else if a == "--show-toplevel" {
+            show_toplevel = true
+        } else if a == "--git-dir" || a == "--absolute-git-dir" {
+            show_git_dir = true
+        } else if a == "--is-inside-work-tree" {
+            is_inside_work_tree = true
+        } else if a == "--is-bare-repository" {
+            is_bare = true
+        } else if a == "--verify" || a == "-q" || a == "--quiet" {
+            verify = true
+        } else if a.starts_with("-") {
+            std.sys.Stdio.eprintln("bgit rev-parse: unknown option: ${a}")
+            return 1u8
+        } else {
+            specs.push(a.clone())
+        }
+    }
+
+    let .Some(repo) = open_repo_ctx(ctx) else { return 1u8 }
+    let out = std.bytes.Bytes.new()
+
+    if show_toplevel {
+        let .Some(wd) = repo.work_dir else {
+            std.sys.Stdio.eprintln("fatal: this operation must be run in a work tree")
+            return 1u8
+        }
+        out.push_str(wd)
+        out.push_byte('\n')
+    }
+    if show_git_dir {
+        out.push_str(repo.git_dir)
+        out.push_byte('\n')
+    }
+    if is_inside_work_tree {
+        out.push_str(if repo.bare { "false\n" } else { "true\n" })
+    }
+    if is_bare {
+        out.push_str(if repo.bare { "true\n" } else { "false\n" })
+    }
+
+    if !specs.is_empty() {
+        let sess = git.odb.OdbSession.open(repo)
+        defer git.odb.OdbSession.close(move sess)
+        for i in 0..specs.len() {
+            let spec = specs[i]
+            if abbrev_ref && (spec == "HEAD" || spec == "@") {
+                if repo.current_branch() is .Some(b) {
+                    out.push_str(b)
+                    out.push_byte('\n')
+                } else {
+                    out.push_str("HEAD\n")
+                }
+                continue
+            }
+            let .Some(oid) = sess.resolve_rev(spec) else {
+                if !verify {
+                    std.sys.Stdio.eprintln("bgit rev-parse: unknown revision: ${spec}")
+                }
+                return 1u8
+            }
+            out.push_str(if short { oid.short_hex() } else { oid.to_hex() })
+            out.push_byte('\n')
+        }
+    } else if !show_toplevel && !show_git_dir && !is_inside_work_tree && !is_bare {
+        std.sys.Stdio.eprintln("usage: bgit rev-parse [options] <ref>")
+        return 1u8
+    }
+    if write_stdout_bytes(out.view_of()) { 0u8 } else { 1u8 }
+}
+
+/// Returns true if `cmd` is a known real-Git command that we transparently delegate to `/usr/bin/git`
+/// (network/SSH/remote transport, interactive tools, submodules, worktrees, etc.).
+priv fn is_passthrough_git_cmd(cmd: str) -> bool {
+    cmd == "clone" || cmd == "fetch" || cmd == "pull" || cmd == "push"
+        || cmd == "rebase" || cmd == "cherry-pick" || cmd == "revert"
+        || cmd == "submodule" || cmd == "worktree" || cmd == "bisect"
+        || cmd == "am" || cmd == "apply" || cmd == "format-patch"
+        || cmd == "archive" || cmd == "bundle" || cmd == "notes"
+        || cmd == "describe" || cmd == "shortlog" || cmd == "whatchanged"
+        || cmd == "fsck" || cmd == "prune" || cmd == "gc" || cmd == "filter-branch"
+        || cmd == "credential" || cmd == "difftool" || cmd == "mergetool"
+        || cmd == "lfs" || cmd == "rev-list" || cmd == "for-each-ref"
+        || cmd == "ls-remote" || cmd == "update-index" || cmd == "update-ref"
+        || cmd == "symbolic-ref" || cmd == "pack-objects" || cmd == "index-pack"
+        || cmd == "verify-pack" || cmd == "mktree" || cmd == "write-tree"
+        || cmd == "commit-tree" || cmd == "read-tree" || cmd == "merge-base"
+        || cmd == "check-ignore" || cmd == "count-objects" || cmd == "name-rev"
+        || cmd == "range-diff" || cmd == "sparse-checkout" || cmd == "maintenance"
+        || cmd == "hook" || cmd == "bugreport" || cmd == "diagnose"
+}
+
+/// Checks if a native command was invoked with flags/modes that should fall back to `/usr/bin/git`
+/// (e.g., interactive `-p`/`-i`, `commit` without `-m` opening `$EDITOR`, `log --graph`/`--format`, etc.).
+priv fn needs_git_fallback(cmd: str, rest: [str]) -> bool {
+    if cmd == "commit" {
+        let has_msg = false
+        let has_amend_no_edit = false
+        for i in 0..rest.len() {
+            let a = rest[i]
+            if a == "-m" || a.starts_with("-m") || a == "--message" || a.starts_with("--message=") || a == "-am" {
+                has_msg = true
+            } else if a == "--no-edit" {
+                has_amend_no_edit = true
+            } else if a == "-S" || a == "--gpg-sign" || a.starts_with("-S") || a == "-p" || a == "--patch" || a == "-F" || a == "--file" || a == "--fixup" || a == "--squash" {
+                return true
+            }
+        }
+        return !has_msg && !has_amend_no_edit
+    }
+    if cmd == "add" {
+        for i in 0..rest.len() {
+            let a = rest[i]
+            if a == "-p" || a == "--patch" || a == "-i" || a == "--interactive" || a == "-e" || a == "--edit" || a == "-N" {
+                return true
+            }
+        }
+    }
+    if cmd == "log" {
+        for i in 0..rest.len() {
+            let a = rest[i]
+            if a == "--graph" || a.starts_with("--format") || a.starts_with("--pretty") || a == "--all" || a == "--decorate" || a == "--follow" || a.starts_with("--since") || a.starts_with("--author") || a.starts_with("--grep") || a == "-S" || a == "-G" {
+                return true
+            }
+        }
+    }
+    if cmd == "diff" {
+        for i in 0..rest.len() {
+            let a = rest[i]
+            if a == "--no-index" || a == "--word-diff" || a == "--check" || a == "--numstat" || a == "--shortstat" || a.starts_with("-U") || a.starts_with("-M") || a.starts_with("-C") {
+                return true
+            }
+        }
+    }
+    if cmd == "status" {
+        for i in 0..rest.len() {
+            let a = rest[i]
+            if a == "--ignored" || a == "-z" || a == "--porcelain=v2" {
+                return true
+            }
+        }
+    }
+    if cmd == "checkout" || cmd == "switch" {
+        for i in 0..rest.len() {
+            let a = rest[i]
+            if a == "-" || a == "-p" || a == "--patch" || a == "--track" || a == "-t" || a == "--orphan" {
+                return true
+            }
+        }
+    }
+    if cmd == "config" {
+        for i in 0..rest.len() {
+            let a = rest[i]
+            if a == "--system" || a == "--show-origin" || a == "--get-all" || a == "--get-regexp" || a == "--edit" || a == "-e" || a == "--add" || a == "--replace-all" {
+                return true
+            }
+        }
+    }
+    if cmd == "branch" {
+        for i in 0..rest.len() {
+            let a = rest[i]
+            if a == "-v" || a == "-vv" || a == "--merged" || a == "--no-merged" || a == "--set-upstream-to" || a.starts_with("-u") || a.starts_with("--contains") {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn dispatch_native(ctx: CliCtx, cmd: str, rest: [str]) -> Option<u8> needs { std.sys.Fs, std.sys.Stdio } {
+    if cmd == "help" || cmd == "--help" || cmd == "-h" {
+        .Some(cmd_help())
+    } else if cmd == "version" || cmd == "--version" || cmd == "-v" {
+        let ok = write_stdout_str("bgit version 2.0.0 (BloodGit pure-Blood engine, .git compatible)\n")
+        .Some(if ok { 0u8 } else { 1u8 })
+    } else if cmd == "init" {
+        .Some(cmd_init(ctx, rest))
+    } else if cmd == "status" {
+        .Some(cmd_status(ctx, rest))
+    } else if cmd == "add" {
+        .Some(cmd_add(ctx, rest))
+    } else if cmd == "rm" {
+        .Some(cmd_rm(ctx, rest))
+    } else if cmd == "mv" {
+        .Some(cmd_mv(ctx, rest))
+    } else if cmd == "commit" {
+        .Some(cmd_commit(ctx, rest))
+    } else if cmd == "diff" {
+        .Some(cmd_diff(ctx, rest))
+    } else if cmd == "log" {
+        .Some(cmd_log(ctx, rest))
+    } else if cmd == "show" {
+        .Some(cmd_show(ctx, rest))
+    } else if cmd == "branch" {
+        .Some(cmd_branch(ctx, rest))
+    } else if cmd == "checkout" {
+        .Some(cmd_checkout(ctx, rest))
+    } else if cmd == "switch" {
+        .Some(cmd_switch(ctx, rest))
+    } else if cmd == "restore" {
+        .Some(cmd_restore(ctx, rest))
+    } else if cmd == "reset" {
+        .Some(cmd_reset(ctx, rest))
+    } else if cmd == "merge" {
+        .Some(cmd_merge(ctx, rest))
+    } else if cmd == "tag" {
+        .Some(cmd_tag(ctx, rest))
+    } else if cmd == "stash" {
+        .Some(cmd_stash(ctx, rest))
+    } else if cmd == "blame" {
+        .Some(cmd_blame(ctx, rest))
+    } else if cmd == "grep" {
+        .Some(cmd_grep(ctx, rest))
+    } else if cmd == "config" {
+        .Some(cmd_config(ctx, rest))
+    } else if cmd == "remote" {
+        .Some(cmd_remote(ctx, rest))
+    } else if cmd == "clean" {
+        .Some(cmd_clean(ctx, rest))
+    } else if cmd == "reflog" {
+        .Some(cmd_reflog(ctx, rest))
+    } else if cmd == "repack" {
+        .Some(cmd_repack(ctx))
+    } else if cmd == "hash-object" {
+        .Some(cmd_hash_object(ctx, rest))
+    } else if cmd == "cat-file" {
+        .Some(cmd_cat_file(ctx, rest))
+    } else if cmd == "ls-tree" {
+        .Some(cmd_ls_tree(ctx, rest))
+    } else if cmd == "ls-files" {
+        .Some(cmd_ls_files(ctx, rest))
+    } else if cmd == "show-ref" {
+        .Some(cmd_show_ref(ctx, rest))
+    } else if cmd == "rev-parse" {
+        .Some(cmd_rev_parse(ctx, rest))
+    } else {
+        .None
+    }
+}
+
+priv fn parse_global_flags(args: [str], mut ctx: CliCtx) -> Result<(u64, bool), u8> needs { std.sys.Stdio } {
+    let idx: u64 = 0
+    let has_c_override = false
+    while idx < args.len() {
+        let a = args[idx]
+        if a == "-C" {
+            if idx + 1 >= args.len() {
+                std.sys.Stdio.eprintln("bgit: -C requires a path")
+                return .Err(1u8)
+            }
+            ctx.repo_dir = args[idx + 1].clone()
+            idx += 2
+        } else if a == "--git-dir" {
+            if idx + 1 >= args.len() {
+                std.sys.Stdio.eprintln("bgit: --git-dir requires a path")
+                return .Err(1u8)
+            }
+            ctx.git_dir_override = .Some(args[idx + 1].clone())
+            idx += 2
+        } else if a.starts_with("--git-dir=") {
+            ctx.git_dir_override = .Some(a[10..a.len()].clone())
+            idx += 1
+        } else if a == "--no-pager" || a == "-P" {
+            idx += 1
+        } else if a == "-c" {
+            has_c_override = true
+            idx += 2
+        } else {
+            break
+        }
+    }
+    .Ok((idx, has_c_override))
+}
+
+/// Pure deterministic entry point used by tests (never invokes `/usr/bin/git`).
+pub fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let ctx = CliCtx.default_for_tests(".")
+    let (idx, _) = match parse_global_flags(args, mut ctx) {
+        .Ok(v) => v,
+        .Err(code) => return code,
+    }
+    if idx >= args.len() {
+        return cmd_help()
+    }
+    let cmd = args[idx]
+    let rest = args[(idx + 1)..args.len()]
+    if dispatch_native(ctx, cmd, rest) is .Some(code) {
+        return code
+    }
+    std.sys.Stdio.eprintln("bgit: unknown command: ${cmd}")
+    1u8
+}
+
+/// Full host CLI entry point: uses real wall clock, `$HOME`, `GIT_*` env vars,
+/// and transparent `/usr/bin/git` passthrough for network/exotic commands & flags.
+pub fn run_cli_host(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    let now_ns = std.sys.Clock.wall().ns
+    let now_sec = if now_ns > 0 { now_ns / 1_000_000_000i64 } else { 0i64 }
+    let no_fb = std.sys.Env.var("BGIT_NO_FALLBACK") == .Some("1")
+    let ctx = CliCtx {
+        repo_dir: ".".clone(),
+        git_dir_override: std.sys.Env.var("GIT_DIR"),
+        home_dir: std.sys.Env.var("HOME"),
+        now_sec,
+        author_name_env: std.sys.Env.var("GIT_AUTHOR_NAME"),
+        author_email_env: std.sys.Env.var("GIT_AUTHOR_EMAIL"),
+        no_fallback: no_fb,
+    }
+
+    let (idx, has_c_override) = match parse_global_flags(args, mut ctx) {
+        .Ok(v) => v,
+        .Err(code) => return code,
+    }
+    if idx >= args.len() {
+        return cmd_help()
+    }
+    let cmd = args[idx]
+    let rest = args[(idx + 1)..args.len()]
+
+    if !ctx.no_fallback {
+        if has_c_override || is_passthrough_git_cmd(cmd) || needs_git_fallback(cmd, rest) {
+            return fallback_real_git(args)
+        }
+    }
+
+    if dispatch_native(ctx, cmd, rest) is .Some(code) {
+        return code
+    }
+
+    if !ctx.no_fallback {
+        return fallback_real_git(args)
+    }
+    std.sys.Stdio.eprintln("bgit: unknown command: ${cmd}")
+    1u8
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        run_cli_host(args.view_of())
+    }
+}

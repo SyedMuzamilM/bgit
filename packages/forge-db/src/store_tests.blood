@@ -1,0 +1,530 @@
+namespace forge.db
+
+test "memory repos and stars" {
+    try {
+        provide { std.sys.MemFs } {
+            let s = ForgeStore.memory(11, 22)
+            assert get_repo(s, "alice", "bloodgit") == .None
+            assert list_repos(s).len() == 0
+            assert star_repo(mut s, "alice", "bloodgit")? == .None
+
+            let r1 = create_repo(mut s, "alice", "bloodgit", "Pure-Blood forge", "main", 1000)?
+            let r2 = create_repo(mut s, "bob", "engine", "Fast git core", "main", 2000)?
+            assert r1.owner == "alice"
+            assert r1.name == "bloodgit"
+            assert r1.stars == 0
+            assert r1.open_issues == 0
+            assert r1.open_prs == 0
+            assert r2.created_at_ms == 2000
+
+            let fetched = get_repo(s, "alice", "bloodgit")
+            assert fetched == .Some(r1)
+
+            let listed = list_repos(s)
+            assert listed.len() == 2
+            assert listed[0].name == "bloodgit"
+            assert listed[1].name == "engine"
+
+            let s1 = star_repo(mut s, "alice", "bloodgit")?
+            let s2 = star_repo(mut s, "alice", "bloodgit")?
+            assert s1 == .Some(1)
+            assert s2 == .Some(2)
+            let .Some(ar) = get_repo(s, "alice", "bloodgit") else {
+                assert false
+                return
+            }
+            assert ar.stars == 2
+        }
+    } catch {
+        std.sys.IoError { .. } => assert false
+    }
+}
+
+test "memory issues state and counts" {
+    try {
+        provide { std.sys.MemFs } {
+            let s = ForgeStore.memory(1, 2)
+            let _ = create_repo(mut s, "org", "app", "App repo", "main", 100)?
+            let rk = make_repo_key("org", "app")
+
+            let i1 = create_issue(mut s, rk, "Bug one", "Details 1", "alice", 101)?
+            let i2 = create_issue(mut s, rk, "Bug two", "Details 2", "bob", 102)?
+            assert i1.id == 1 && i1.number == 1 && i1.state == "open"
+            assert i2.id == 2 && i2.number == 2 && i2.state == "open"
+
+            let .Some(r_open) = get_repo(s, "org", "app") else {
+                assert false
+                return
+            }
+            assert r_open.open_issues == 2
+
+            let .Some(ci) = set_issue_state(mut s, rk, 1, "closed")? else {
+                assert false
+                return
+            }
+            assert ci.state == "closed"
+
+            // Idempotent close should not double-decrement.
+            let _ = set_issue_state(mut s, rk, 1, "closed")?
+            let .Some(r_after_close) = get_repo(s, "org", "app") else {
+                assert false
+                return
+            }
+            assert r_after_close.open_issues == 1
+
+            // Re-opening increments back.
+            let _ = set_issue_state(mut s, rk, 1, "open")?
+            let .Some(r_reopened) = get_repo(s, "org", "app") else {
+                assert false
+                return
+            }
+            assert r_reopened.open_issues == 2
+
+            // Missing issue returns .None.
+            assert set_issue_state(mut s, rk, 99, "closed")? == .None
+
+            let all = list_issues(s, rk)
+            assert all.len() == 2
+            assert list_issues(s, "other/repo").len() == 0
+        }
+    } catch {
+        std.sys.IoError { .. } => assert false
+    }
+}
+
+test "memory prs and comments" {
+    try {
+        provide { std.sys.MemFs } {
+            let s = ForgeStore.memory(3, 4)
+            let _ = create_repo(mut s, "org", "core", "Core", "main", 10)?
+            let rk = "org/core"
+
+            let p1 = create_pr(mut s, rk, "Add WAL", "Adds durability", "dev", "feat/wal", "main", 20)?
+            let p2 = create_pr(mut s, rk, "Fix CSS", "Dark mode", "ui", "fix/css", "main", 21)?
+            assert p1.id == 1 && p1.number == 1 && p1.state == "open"
+            assert p2.id == 2 && p2.number == 2 && p2.source_branch == "fix/css" && p2.target_branch == "main"
+
+            let .Some(r0) = get_repo(s, "org", "core") else {
+                assert false
+                return
+            }
+            assert r0.open_prs == 2
+
+            let .Some(mp) = set_pr_state(mut s, rk, 1, "merged")? else {
+                assert false
+                return
+            }
+            assert mp.state == "merged"
+
+            let .Some(cp) = set_pr_state(mut s, rk, 2, "closed")? else {
+                assert false
+                return
+            }
+            assert cp.state == "closed"
+
+            let .Some(r1) = get_repo(s, "org", "core") else {
+                assert false
+                return
+            }
+            assert r1.open_prs == 0
+
+            let c1 = add_comment(mut s, rk, "pr", 1, "reviewer", "LGTM!", 30)?
+            let c2 = add_comment(mut s, rk, "pr", 1, "dev", "Thanks!", 31)?
+            let _ = add_comment(mut s, rk, "issue", 1, "alice", "Separate thread", 32)?
+            assert c1.id == 1 && c2.id == 2
+
+            let pr_comments = list_comments(s, rk, "pr", 1)
+            assert pr_comments.len() == 2
+            assert pr_comments[0].body == "LGTM!"
+            assert pr_comments[1].author == "dev"
+            assert list_comments(s, rk, "issue", 1).len() == 1
+            assert list_comments(s, rk, "pr", 2).len() == 0
+        }
+    } catch {
+        std.sys.IoError { .. } => assert false
+    }
+}
+
+test "wal persistence and recovery memfs" {
+    try {
+        provide { std.sys.MemFs } {
+            let dir = "/data/forge"
+            let s1 = ForgeStore.open(dir, 100, 200)?
+            let rk = "syed/bloodgit"
+            let _ = create_repo(mut s1, "syed", "bloodgit", "Git in Blood", "main", 500)?
+            let _ = star_repo(mut s1, "syed", "bloodgit")?
+            let _ = star_repo(mut s1, "syed", "bloodgit")?
+            let _ = create_issue(mut s1, rk, "First issue", "Body 1", "alice", 501)?
+            let _ = create_issue(mut s1, rk, "Second issue", "Body 2", "bob", 502)?
+            let _ = set_issue_state(mut s1, rk, 1, "closed")?
+            let _ = create_pr(mut s1, rk, "WAL PR", "Adds WAL", "carol", "wal", "main", 503)?
+            let _ = create_pr(mut s1, rk, "UI PR", "Adds UI", "dave", "ui", "main", 504)?
+            let _ = set_pr_state(mut s1, rk, 1, "merged")?
+            let _ = add_comment(mut s1, rk, "pr", 1, "syed", "Shipped!", 505)?
+            // Drop s1 implicitly and reopen from MemFs WAL.
+            let s2 = ForgeStore.open(dir, 999, 888)?
+
+            let repos = list_repos(s2)
+            assert repos.len() == 1
+            let .Some(repo) = get_repo(s2, "syed", "bloodgit") else {
+                assert false
+                return
+            }
+            assert repo.description == "Git in Blood"
+            assert repo.default_branch == "main"
+            assert repo.stars == 2
+            assert repo.open_issues == 1
+            assert repo.open_prs == 1
+            assert repo.created_at_ms == 500
+
+            let issues = list_issues(s2, rk)
+            assert issues.len() == 2
+            assert issues[0].number == 1 && issues[0].state == "closed" && issues[0].title == "First issue"
+            assert issues[1].number == 2 && issues[1].state == "open" && issues[1].author == "bob"
+
+            let prs = list_prs(s2, rk)
+            assert prs.len() == 2
+            assert prs[0].number == 1 && prs[0].state == "merged" && prs[0].source_branch == "wal"
+            assert prs[1].number == 2 && prs[1].state == "open" && prs[1].target_branch == "main"
+
+            let comments = list_comments(s2, rk, "pr", 1)
+            assert comments.len() == 1
+            assert comments[0].author == "syed" && comments[0].body == "Shipped!"
+
+            // Verify monotonic IDs/numbers continued properly after recovery.
+            let i3 = create_issue(mut s2, rk, "Third issue", "Post-recovery", "eve", 600)?
+            let p3 = create_pr(mut s2, rk, "Third PR", "Post-recovery", "eve", "p3", "main", 601)?
+            let c2 = add_comment(mut s2, rk, "pr", 1, "eve", "Nice!", 602)?
+            assert i3.id == 3 && i3.number == 3
+            assert p3.id == 3 && p3.number == 3
+            assert c2.id == 2
+
+            // Reopen a third time to verify new appends continued the same WAL file cleanly.
+            let s3 = ForgeStore.open(dir, 7, 8)?
+            assert list_issues(s3, rk).len() == 3
+            assert list_prs(s3, rk).len() == 3
+            assert list_comments(s3, rk, "pr", 1).len() == 2
+        }
+    } catch {
+        std.sys.IoError { .. } => assert false
+    }
+}
+
+test "shared store smoke" {
+    try {
+        provide { std.sys.MemFs } {
+            let base = ForgeStore.open("/shared-db", 42, 43)?
+            let shared = SharedForgeStore.new(move base)
+            let cloned = shared.share()
+            let _ = shared.create_repo("team", "forge", "Shared repo", "main", 10)?
+            assert cloned.list_repos().len() == 1
+            let _ = cloned.star_repo("team", "forge")?
+            let .Some(r) = shared.get_repo("team", "forge") else {
+                assert false
+                return
+            }
+            assert r.stars == 1
+            let _ = cloned.create_issue("team/forge", "T", "B", "a", 11)?
+            assert shared.list_issues("team/forge").len() == 1
+            let .Some(closed_i) = shared.set_issue_state("team/forge", 1, "closed")? else {
+                assert false
+                return
+            }
+            assert closed_i.state == "closed"
+            let _ = cloned.create_pr("team/forge", "PR", "Body", "b", "feat", "main", 12)?
+            assert shared.list_prs("team/forge").len() == 1
+            let .Some(merged_p) = cloned.set_pr_state("team/forge", 1, "merged")? else {
+                assert false
+                return
+            }
+            assert merged_p.state == "merged"
+            let _ = shared.add_comment("team/forge", "pr", 1, "c", "Looks good", 13)?
+            assert cloned.list_comments("team/forge", "pr", 1).len() == 1
+            cloned.release()
+            shared.release()
+        }
+    } catch {
+        std.sys.IoError { .. } => assert false
+    }
+}
+
+test "wal json escaping and multiline body" {
+    try {
+        provide { std.sys.MemFs } {
+            let dir = "/data/escaped"
+            let s1 = ForgeStore.open(dir, 77, 88)?
+            let rk = "u/r"
+            let desc = "Quote \"here\" and\nnewline + unicode: λ"
+            let _ = create_repo(mut s1, "u", "r", desc, "main", 100)?
+            let body = "Line 1\nLine \"2\" \\ slash\nLine 3"
+            let _ = create_issue(mut s1, rk, "Escaped \"title\"", body, "alice", 101)?
+            let _ = add_comment(mut s1, rk, "issue", 1, "bob", "Reply\nwith \"quotes\"", 102)?
+
+            let s2 = ForgeStore.open(dir, 99, 100)?
+            let .Some(repo) = get_repo(s2, "u", "r") else {
+                assert false
+                return
+            }
+            assert repo.description == desc
+            let issues = list_issues(s2, rk)
+            assert issues.len() == 1
+            assert issues[0].title == "Escaped \"title\""
+            assert issues[0].body == body
+            let comments = list_comments(s2, rk, "issue", 1)
+            assert comments.len() == 1
+            assert comments[0].body == "Reply\nwith \"quotes\""
+        }
+    } catch {
+        std.sys.IoError { .. } => assert false
+    }
+}
+
+test "wal rejects corrupt line" {
+    let saw_err = false
+    try {
+        provide { std.sys.MemFs } {
+            std.sys.Fs.make_dir_all("/corrupt")?
+            std.sys.write_text("/corrupt/forge.wal.jsonl", "{not valid json\n")?
+            let _ = ForgeStore.open("/corrupt", 1, 2)?
+        }
+    } catch {
+        std.sys.IoError { .. } => {
+            saw_err = true
+        }
+    }
+    assert saw_err
+}
+
+test "per repo numbering isolation" {
+    try {
+        provide { std.sys.MemFs } {
+            let s = ForgeStore.memory(5, 6)
+            let _ = create_repo(mut s, "a", "one", "", "main", 1)?
+            let _ = create_repo(mut s, "b", "two", "", "main", 2)?
+            let a1 = create_issue(mut s, "a/one", "A1", "", "u", 3)?
+            let a2 = create_issue(mut s, "a/one", "A2", "", "u", 4)?
+            let b1 = create_issue(mut s, "b/two", "B1", "", "u", 5)?
+            assert a1.id == 1 && a1.number == 1
+            assert a2.id == 2 && a2.number == 2
+            assert b1.id == 3 && b1.number == 1
+        }
+    } catch {
+        std.sys.IoError { .. } => assert false
+    }
+}
+
+test "wal compaction shrinks log and preserves exact state" {
+    try {
+        provide { std.sys.MemFs } {
+            let dir = "/data/compact"
+            let wal_path = std.path.join(dir, WAL_FILENAME)
+            let s1 = ForgeStore.open(dir, 12, 34)?
+            let rk = "syed/bloodgit"
+            let _ = create_repo(mut s1, "syed", "bloodgit", "Pure-Blood forge", "main", 1000)?
+            for _i in 0..5 {
+                let _ = star_repo(mut s1, "syed", "bloodgit")?
+            }
+            let _ = create_issue(mut s1, rk, "Compact me", "Toggle state", "alice", 1001)?
+            let _ = set_issue_state(mut s1, rk, 1, "closed")?
+            let _ = set_issue_state(mut s1, rk, 1, "open")?
+            let _ = create_pr(mut s1, rk, "PR one", "WAL snap", "bob", "snap", "main", 1002)?
+            let _ = set_pr_state(mut s1, rk, 1, "closed")?
+            let _ = set_pr_state(mut s1, rk, 1, "merged")?
+            let _ = add_comment(mut s1, rk, "issue", 1, "carol", "Looks solid", 1003)?
+
+            let before_bytes = std.sys.Fs.read(wal_path)?.len()
+            let written = compact_wal(mut s1)?
+            assert written == 4
+            let after_bytes = std.sys.Fs.read(wal_path)?.len()
+            assert after_bytes < before_bytes
+
+            let s2 = ForgeStore.open(dir, 56, 78)?
+            let .Some(repo) = get_repo(s2, "syed", "bloodgit") else {
+                assert false
+                return
+            }
+            assert repo.owner == "syed"
+            assert repo.name == "bloodgit"
+            assert repo.description == "Pure-Blood forge"
+            assert repo.default_branch == "main"
+            assert repo.stars == 5
+            assert repo.open_issues == 1
+            assert repo.open_prs == 0
+            assert repo.created_at_ms == 1000
+
+            let issues = list_issues(s2, rk)
+            assert issues.len() == 1
+            assert issues[0].id == 1 && issues[0].number == 1 && issues[0].state == "open"
+            assert issues[0].title == "Compact me"
+
+            let prs = list_prs(s2, rk)
+            assert prs.len() == 1
+            assert prs[0].id == 1 && prs[0].number == 1 && prs[0].state == "merged"
+
+            let comments = list_comments(s2, rk, "issue", 1)
+            assert comments.len() == 1
+            assert comments[0].id == 1 && comments[0].body == "Looks solid"
+
+            // Ensure subsequent appends continue cleanly on the compacted WAL.
+            let _ = star_repo(mut s2, "syed", "bloodgit")?
+            let s3 = ForgeStore.open(dir, 90, 91)?
+            let .Some(repo3) = get_repo(s3, "syed", "bloodgit") else {
+                assert false
+                return
+            }
+            assert repo3.stars == 6
+            assert repo3.open_issues == 1
+            assert repo3.open_prs == 0
+
+            // In-memory store compact_wal is a no-op returning 0.
+            let mem = ForgeStore.memory(1, 2)
+            assert compact_wal(mut mem)? == 0
+
+            // SharedForgeStore.compact_wal delegates properly.
+            let shared = SharedForgeStore.new(move s3)
+            let shared_written = shared.compact_wal()?
+            assert shared_written == 4
+            shared.release()
+        }
+    } catch {
+        std.sys.IoError { .. } => assert false
+    }
+}
+
+test "search repos ranking case insensitivity and shared wrapper" {
+    try {
+        provide { std.sys.MemFs } {
+            let s = ForgeStore.memory(10, 20)
+            let _ = create_repo(mut s, "alice", "git-tools", "Helpers for repos", "main", 1)?
+            let _ = create_repo(mut s, "bob", "my-git-mirror", "Mirror daemon", "main", 2)?
+            let _ = create_repo(mut s, "carol", "git", "Core VCS", "main", 3)?
+            let _ = create_repo(mut s, "dave", "forge", "Fast GIT web UI", "main", 4)?
+
+            // Stars: dave/forge (5), bob/my-git-mirror (3), alice/git-tools (1), carol/git (0).
+            for _i in 0..5 {
+                let _ = star_repo(mut s, "dave", "forge")?
+            }
+            for _i in 0..3 {
+                let _ = star_repo(mut s, "bob", "my-git-mirror")?
+            }
+            let _ = star_repo(mut s, "alice", "git-tools")?
+
+            // Exact name match > prefix match > substring/desc ordered by stars desc.
+            let res = search_repos(s, "GiT")
+            assert res.len() == 4
+            assert res[0].name == "git"
+            assert res[1].name == "git-tools"
+            assert res[2].name == "forge"
+            assert res[3].name == "my-git-mirror"
+
+            // Owner match works case-insensitively.
+            let by_owner = search_repos(s, "ALICE")
+            assert by_owner.len() == 1
+            assert by_owner[0].owner == "alice"
+
+            // No matches returns empty Vec.
+            assert search_repos(s, "nonexistent-xyz").len() == 0
+
+            // Empty query returns all repos sorted by stars descending.
+            let all = search_repos(s, "")
+            assert all.len() == 4
+            assert all[0].name == "forge" && all[0].stars == 5
+            assert all[1].name == "my-git-mirror" && all[1].stars == 3
+
+            // Shared wrapper matches direct calls.
+            let shared = SharedForgeStore.new(move s)
+            let sres = shared.search_repos("GIT")
+            assert sres.len() == 4 && sres[0].name == "git"
+            shared.release()
+        }
+    } catch {
+        std.sys.IoError { .. } => assert false
+    }
+}
+
+test "search issues and prs with state filter" {
+    try {
+        provide { std.sys.MemFs } {
+            let s = ForgeStore.memory(21, 22)
+            let rk = "org/app"
+            let _ = create_repo(mut s, "org", "app", "Main app", "main", 1)?
+            let _ = create_repo(mut s, "org", "other", "Other app", "main", 2)?
+
+            let _ = create_issue(mut s, rk, "WAL crash", "Fix replay bug", "alice", 10)?
+            let _ = create_issue(mut s, rk, "UI glitch", "Button mentions WAL", "bob", 11)?
+            let _ = create_issue(mut s, rk, "Unrelated", "Nothing here", "carol", 12)?
+            let _ = set_issue_state(mut s, rk, 2, "closed")?
+            let _ = create_issue(mut s, "org/other", "WAL other repo", "Ignored", "dave", 13)?
+
+            let all_wal = search_issues(s, rk, "wal", .None)
+            assert all_wal.len() == 2
+
+            let open_wal = search_issues(s, rk, "WAL", .Some("open"))
+            assert open_wal.len() == 1
+            assert open_wal[0].number == 1
+
+            let closed_wal = search_issues(s, rk, "wal", .Some("closed"))
+            assert closed_wal.len() == 1
+            assert closed_wal[0].number == 2
+
+            let _ = create_pr(mut s, rk, "Add SEARCH index", "Sub-ms scan", "alice", "feat/search", "main", 20)?
+            let _ = create_pr(mut s, rk, "Tune scanner", "Improves search speed", "bob", "perf/search", "main", 21)?
+            let _ = set_pr_state(mut s, rk, 1, "merged")?
+
+            let all_prs = search_prs(s, rk, "search", .None)
+            assert all_prs.len() == 2
+            let open_prs = search_prs(s, rk, "search", .Some("open"))
+            assert open_prs.len() == 1 && open_prs[0].number == 2
+            let merged_prs = search_prs(s, rk, "SEARCH", .Some("merged"))
+            assert merged_prs.len() == 1 && merged_prs[0].number == 1
+
+            let shared = SharedForgeStore.new(move s)
+            assert shared.search_issues(rk, "wal", .Some("open")).len() == 1
+            assert shared.search_prs(rk, "search", .Some("merged")).len() == 1
+            shared.release()
+        }
+    } catch {
+        std.sys.IoError { .. } => assert false
+    }
+}
+
+priv fn read_via_service(owner: str, name: str, query: str) -> (u64, Option<RepoRecord>, Vec<RepoRecord>, u64, u64) needs { MetadataStore } {
+    let all = MetadataStore.list_repos()
+    let got = MetadataStore.get_repo(owner, name)
+    let found = MetadataStore.search_repos(query)
+    let rk = make_repo_key(owner, name)
+    let ic = MetadataStore.list_issues(rk).len()
+    let pc = MetadataStore.list_prs(rk).len()
+    (all.len(), got, found, ic, pc)
+}
+
+test "metadata store live service layer" {
+    try {
+        provide { std.sys.MemFs } {
+            let base = ForgeStore.memory(31, 32)
+            let _ = create_repo(mut base, "syed", "bloodgit", "Blood Git forge", "main", 100)?
+            let _ = create_repo(mut base, "syed", "blood", "Blood lang", "main", 101)?
+            let _ = create_issue(mut base, "syed/bloodgit", "Service issue", "Body", "alice", 102)?
+            let _ = create_pr(mut base, "syed/bloodgit", "Service PR", "Body", "bob", "feat", "main", 103)?
+
+            let shared = std.sync.Shared.new_mutex<ForgeStore>(move base)
+            defer std.sync.Shared.release_mutex(move shared)
+            provide { MetadataStore.Live(shared) } {
+                let (total, got, found, ic, pc) = read_via_service("syed", "bloodgit", "BLOOD")
+                assert total == 2
+                let .Some(r) = got else {
+                    assert false
+                    return
+                }
+                assert r.name == "bloodgit"
+                assert found.len() == 2
+                assert found[0].name == "blood"
+                assert found[1].name == "bloodgit"
+                assert ic == 1
+                assert pc == 1
+            }
+        }
+    } catch {
+        std.sys.IoError { .. } => assert false
+    }
+}

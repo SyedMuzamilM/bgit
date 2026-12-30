@@ -1,0 +1,75 @@
+namespace forge.cache
+
+pub linear struct SharedIsgCache {
+    priv inner: std.sync.Shared<std.sync.Mutex<IsgCache>>,
+}
+
+pub fn SharedIsgCache.new(max_entries: u64, max_bytes: u64, sip_k0: u64, sip_k1: u64) -> SharedIsgCache {
+    let cache = IsgCache.new(max_entries, max_bytes, sip_k0, sip_k1)
+    SharedIsgCache {
+        inner: std.sync.Shared.new_mutex(move cache),
+    }
+}
+
+pub fn SharedIsgCache.share(c: SharedIsgCache) -> SharedIsgCache {
+    SharedIsgCache {
+        inner: c.inner.share(),
+    }
+}
+
+pub fn SharedIsgCache.release(move c: SharedIsgCache) {
+    let SharedIsgCache { inner } = move c
+    std.sync.Shared.release_mutex(move inner)
+}
+
+pub fn SharedIsgCache.repo_gen(c: SharedIsgCache, repo_key: str) -> u64 {
+    c.inner.with_mutex { mut cache =>
+        IsgCache.repo_gen(cache, repo_key)
+    }
+}
+
+pub fn SharedIsgCache.invalidate_repo(c: SharedIsgCache, repo_key: str) -> u64 {
+    c.inner.with_mutex { mut cache =>
+        IsgCache.invalidate_repo(mut cache, repo_key)
+    }
+}
+
+pub fn SharedIsgCache.get_isg(c: SharedIsgCache, repo_key: str, route: str, now_ms: u64) -> LookupResult {
+    c.inner.with_mutex { mut cache =>
+        let key = IsgCache.isg_key(cache, repo_key, route)
+        IsgCache.get(mut cache, key, now_ms)
+    }
+}
+
+pub fn SharedIsgCache.put_isg(c: SharedIsgCache, repo_key: str, route: str, wire: Vec<u8>, revalidate_ms: u64, now_ms: u64) {
+    c.inner.with_mutex { mut cache =>
+        let key = IsgCache.isg_key(cache, repo_key, route)
+        IsgCache.put(mut cache, key, .Isg, wire, revalidate_ms, now_ms)
+    }
+}
+
+pub fn SharedIsgCache.get_immutable(c: SharedIsgCache, kind: str, oid_hex: str, route: str, now_ms: u64) -> LookupResult {
+    let key = IsgCache.imm_key(kind, oid_hex, route)
+    c.inner.with_mutex { mut cache =>
+        IsgCache.get(mut cache, key, now_ms)
+    }
+}
+
+pub fn SharedIsgCache.put_immutable(c: SharedIsgCache, kind: str, oid_hex: str, route: str, wire: Vec<u8>, now_ms: u64) {
+    let key = IsgCache.imm_key(kind, oid_hex, route)
+    c.inner.with_mutex { mut cache =>
+        IsgCache.put(mut cache, key, .Immutable, wire, 0, now_ms)
+    }
+}
+
+pub fn SharedIsgCache.stats(c: SharedIsgCache) -> CacheStats {
+    c.inner.with_mutex { mut cache =>
+        IsgCache.stats(cache)
+    }
+}
+
+pub fn SharedIsgCache.clear(c: SharedIsgCache) {
+    c.inner.with_mutex { mut cache =>
+        IsgCache.clear(mut cache)
+    }
+}

@@ -1,0 +1,134 @@
+namespace git.wire
+
+pub struct UploadPackReq {
+    pub wants: Vec<git.core.Oid>,
+    pub haves: Vec<git.core.Oid>,
+    pub use_sideband_64k: bool,
+    pub use_sideband: bool,
+    pub has_done: bool,
+}
+
+priv fn bytes_starts_with(bs: [u8], prefix: str) -> bool {
+    if bs.len() < prefix.len() {
+        return false
+    }
+    for i in 0..prefix.len() {
+        if bs[i] != prefix.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn bytes_eq_str(bs: [u8], s: str) -> bool {
+    if bs.len() != s.len() {
+        return false
+    }
+    for i in 0..s.len() {
+        if bs[i] != s.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn trim_trailing_lf(bs: [u8]) -> u64 {
+    if bs.len() > 0 && bs[bs.len() - 1] == '\n' {
+        bs.len() - 1
+    } else {
+        bs.len()
+    }
+}
+
+priv fn parse_oid_bytes(bs: [u8], offset: u64) -> git.core.Oid fails { std.Malformed } {
+    if offset + 40 > bs.len() {
+        fail std.Malformed { at: offset }
+    }
+    let hex = std.text.from_utf8_slice(bs[offset..(offset + 40)])?
+    git.core.Oid.from_hex(hex)?
+}
+
+pub fn parse_upload_pack_req(body: [u8]) -> UploadPackReq fails { std.Malformed } {
+    let (items, _) = parse_pkt_lines(body)?
+    let wants: Vec<git.core.Oid> = []
+    let haves: Vec<git.core.Oid> = []
+    let use_sideband_64k = false
+    let use_sideband = false
+    let has_done = false
+
+    for i in 0..items.len() {
+        let item = items[i]
+        match item {
+            .Flush => {},
+            .Delim => {},
+            .Data(raw) => {
+                let bs = raw.view_of()
+                let end = trim_trailing_lf(bs)
+                let line = bs[0..end]
+                if bytes_starts_with(line, "want ") {
+                    if line.len() < 45 {
+                        fail std.Malformed { at: line.len() }
+                    }
+                    let oid = parse_oid_bytes(line, 5)?
+                    wants.push(oid)
+                    if line.len() > 45 {
+                        if line[45] != ' ' {
+                            fail std.Malformed { at: 45 }
+                        }
+                        let pos: u64 = 46
+                        while pos < line.len() {
+                            while pos < line.len() && line[pos] == ' ' {
+                                pos += 1
+                            }
+                            let tok_start = pos
+                            while pos < line.len() && line[pos] != ' ' {
+                                pos += 1
+                            }
+                            if pos > tok_start {
+                                let tok = line[tok_start..pos]
+                                if bytes_eq_str(tok, "side-band-64k") {
+                                    use_sideband_64k = true
+                                } else if bytes_eq_str(tok, "side-band") {
+                                    use_sideband = true
+                                }
+                            }
+                        }
+                    }
+                } else if bytes_starts_with(line, "have ") {
+                    if line.len() < 45 {
+                        fail std.Malformed { at: line.len() }
+                    }
+                    let oid = parse_oid_bytes(line, 5)?
+                    haves.push(oid)
+                } else if bytes_eq_str(line, "done") {
+                    has_done = true
+                }
+            },
+        }
+    }
+
+    UploadPackReq {
+        wants,
+        haves,
+        use_sideband_64k,
+        use_sideband,
+        has_done,
+    }
+}
+
+pub fn encode_upload_pack_resp(pack: [u8], use_sideband_64k: bool, use_sideband: bool) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    pkt_str("NAK\n", mut out)
+    if use_sideband_64k {
+        write_sideband_channel1(pack, 65515, mut out)
+        pkt_flush(mut out)
+    } else if use_sideband {
+        write_sideband_channel1(pack, 995, mut out)
+        pkt_flush(mut out)
+    } else {
+        if pack.len() > 0 {
+            out.push_bytes(pack)
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}

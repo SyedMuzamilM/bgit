@@ -1,0 +1,127 @@
+namespace git.core
+
+@derive(Eq, Show)
+pub struct TreeEntry {
+    pub mode: u32,
+    pub name: str,
+    pub oid: Oid,
+}
+
+pub fn TreeEntry.is_dir(e: TreeEntry) -> bool {
+    e.mode == 16384u32
+}
+
+pub fn TreeEntry.mode_str(e: TreeEntry) -> str {
+    if e.mode == 16384u32 {
+        "40000"
+    } else if e.mode == 33188u32 {
+        "100644"
+    } else if e.mode == 33261u32 {
+        "100755"
+    } else if e.mode == 40960u32 {
+        "120000"
+    } else if e.mode == 57344u32 {
+        "160000"
+    } else {
+        let digits: [u8; 11] = [0u8; 11]
+        let n: u64 = 0
+        let v: u32 = e.mode
+        if v == 0u32 {
+            digits[0] = '0'
+            n = 1
+        } else {
+            while v > 0u32 {
+                digits[n] = '0' + (v & 7u32).to_u8()
+                n += 1
+                v = v >> 3
+            }
+        }
+        let out = std.bytes.Bytes.with_capacity(n)
+        let j = n
+        while j > 0 {
+            j -= 1
+            out.push_byte(digits[j])
+        }
+        out.to_str() catch { std.Malformed { .. } => "100644" }
+    }
+}
+
+/// Git canonical tree sort order: directories compare as if followed by `'/'`.
+priv fn compare_tree_entries(a: TreeEntry, b: TreeEntry) -> Ordering {
+    let alen = a.name.len()
+    let blen = b.name.len()
+    let a_total = if a.is_dir() { alen + 1 } else { alen }
+    let b_total = if b.is_dir() { blen + 1 } else { blen }
+    let min_len = std.num.min<u64>(a_total, b_total)
+    for i in 0..min_len {
+        let ab = if i < alen { a.name.byte(i) } else { '/' }
+        let bb = if i < blen { b.name.byte(i) } else { '/' }
+        if ab < bb { return .Less }
+        if ab > bb { return .Greater }
+    }
+    if a_total < b_total {
+        .Less
+    } else if a_total > b_total {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+pub fn parse_tree(payload: [u8]) -> Vec<TreeEntry> fails { std.Malformed } {
+    let out: Vec<TreeEntry> = []
+    let pos: u64 = 0
+    let n = payload.len()
+    while pos < n {
+        let mode_start = pos
+        let mode: u32 = 0u32
+        while pos < n && payload[pos] != ' ' {
+            let b = payload[pos]
+            if b < '0' || b > '7' {
+                fail std.Malformed { at: pos }
+            }
+            mode = (mode << 3) | (b - '0').to_u32()
+            pos += 1
+        }
+        if pos == mode_start || pos >= n {
+            fail std.Malformed { at: pos }
+        }
+        // Skip ' '
+        pos += 1
+        let name_start = pos
+        while pos < n && payload[pos] != 0u8 {
+            pos += 1
+        }
+        if pos == name_start || pos >= n {
+            fail std.Malformed { at: pos }
+        }
+        let name = std.text.from_utf8_slice(payload[name_start..pos]) catch { std.Malformed { .. } => fail std.Malformed { at: name_start } }
+        // Skip '\0'
+        pos += 1
+        if n - pos < 20 {
+            fail std.Malformed { at: pos }
+        }
+        let oid_bytes: [u8; 20] = [0u8; 20]
+        for i in 0..20 {
+            oid_bytes[i] = payload[pos + i]
+        }
+        pos += 20
+        out.push(TreeEntry { mode, name, oid: Oid { bytes: oid_bytes } })
+    }
+    out
+}
+
+pub fn encode_tree(entries: Vec<TreeEntry>) -> Vec<u8> {
+    let sorted = entries.clone()
+    sorted.sort_by { a, b => compare_tree_entries(a, b) }
+    let out = std.bytes.Bytes.new()
+    for i in 0..sorted.len() {
+        let e = sorted[i]
+        out.push_str(e.mode_str())
+        out.push_byte(' ')
+        out.push_str(e.name)
+        out.push_byte(0u8)
+        out.push_bytes(e.oid.bytes)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}

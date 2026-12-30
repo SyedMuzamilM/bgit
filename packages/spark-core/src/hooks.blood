@@ -1,0 +1,140 @@
+namespace spark.core
+
+/// React-like indexed hook storage for pure, deterministic component state.
+pub struct HookStore {
+    priv u64_slots: Vec<u64>,
+    priv str_slots: Vec<str>,
+    priv bool_slots: Vec<bool>,
+    priv cursor_u64: u64,
+    priv cursor_str: u64,
+    priv cursor_bool: u64,
+    pub dirty: bool,
+    pub render_count: u64,
+}
+
+pub fn HookStore.new() -> HookStore {
+    HookStore {
+        u64_slots: [],
+        str_slots: [],
+        bool_slots: [],
+        cursor_u64: 0,
+        cursor_str: 0,
+        cursor_bool: 0,
+        dirty: true,
+        render_count: 0,
+    }
+}
+
+/// Resets hook cursors at the beginning of a render pass and clears the dirty flag.
+pub fn begin_render(mut h: HookStore) {
+    h.cursor_u64 = 0
+    h.cursor_str = 0
+    h.cursor_bool = 0
+    h.dirty = false
+    h.render_count += 1
+}
+
+/// Resets hook cursors without modifying `dirty` or `render_count`.
+pub fn reset_cursor(mut h: HookStore) {
+    h.cursor_u64 = 0
+    h.cursor_str = 0
+    h.cursor_bool = 0
+}
+
+pub fn use_state_u64(mut h: HookStore, init: u64) -> (u64, u64) {
+    let slot = h.cursor_u64
+    h.cursor_u64 += 1
+    if slot >= h.u64_slots.len() {
+        h.u64_slots.push(init)
+    }
+    (h.u64_slots[slot], slot)
+}
+
+pub fn set_u64(mut h: HookStore, slot_id: u64, val: u64) {
+    if slot_id < h.u64_slots.len() && h.u64_slots[slot_id] != val {
+        h.u64_slots[slot_id] = val
+        h.dirty = true
+    }
+}
+
+pub fn get_u64(h: HookStore, slot_id: u64) -> u64 {
+    h.u64_slots[slot_id]
+}
+
+pub fn use_state_str(mut h: HookStore, init: str) -> (str, u64) {
+    let slot = h.cursor_str
+    h.cursor_str += 1
+    if slot >= h.str_slots.len() {
+        h.str_slots.push(init.clone())
+    }
+    (h.str_slots[slot].clone(), slot)
+}
+
+pub fn set_str(mut h: HookStore, slot_id: u64, val: str) {
+    if slot_id < h.str_slots.len() && h.str_slots[slot_id] != val {
+        h.str_slots[slot_id] = val.clone()
+        h.dirty = true
+    }
+}
+
+pub fn get_str(h: HookStore, slot_id: u64) -> str {
+    h.str_slots[slot_id].clone()
+}
+
+pub fn use_state_bool(mut h: HookStore, init: bool) -> (bool, u64) {
+    let slot = h.cursor_bool
+    h.cursor_bool += 1
+    if slot >= h.bool_slots.len() {
+        h.bool_slots.push(init)
+    }
+    (h.bool_slots[slot], slot)
+}
+
+pub fn set_bool(mut h: HookStore, slot_id: u64, val: bool) {
+    if slot_id < h.bool_slots.len() && h.bool_slots[slot_id] != val {
+        h.bool_slots[slot_id] = val
+        h.dirty = true
+    }
+}
+
+pub fn get_bool(h: HookStore, slot_id: u64) -> bool {
+    h.bool_slots[slot_id]
+}
+
+/// Fine-grained reactive Signal<T> with change-detection version counter.
+pub struct Signal<T> {
+    priv value: T,
+    priv version: u64,
+}
+
+pub fn Signal.new<T>(move init: T) -> Signal<T> {
+    Signal { value: move init, version: 0 }
+}
+
+pub fn signal_get_view<T>(s: Signal<T>) -> view T {
+    s.value
+}
+
+pub fn signal_get_cloned<T: std.Clone>(s: Signal<T>) -> T {
+    s.value.clone()
+}
+
+pub fn signal_version<T>(s: Signal<T>) -> u64 {
+    s.version
+}
+
+/// Updates the signal only when `next != current`. Returns true if subscribers should re-render.
+pub fn signal_set<T: Eq>(mut s: Signal<T>, move next: T) -> bool {
+    if s.value == next {
+        return false
+    }
+    s.value = move next
+    s.version += 1
+    true
+}
+
+/// Unconditionally replaces the signal value and increments its version.
+pub fn signal_set_always<T>(mut s: Signal<T>, move next: T) {
+    s.value = move next
+    s.version += 1
+}

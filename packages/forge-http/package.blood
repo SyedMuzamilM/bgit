@@ -1,0 +1,5 @@
+/// Ultra-fast SIMD HTTP/1.1 parser, router, and multi-core SO_REUSEPORT reactor with writev & pipelining.
+Package {
+    name: "forge.http"
+    src: "src"
+}

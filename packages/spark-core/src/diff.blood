@@ -1,0 +1,383 @@
+namespace spark.core
+
+@derive(std.Json, Eq, Show)
+pub struct PatchOp {
+    pub op: str,
+    pub path: Vec<u32>,
+    pub tag: str,
+    pub name: str,
+    pub value: str,
+    pub handler_id: u32,
+    pub html: str,
+    pub index: u32,
+}
+
+priv fn clone_path(path: [u32]) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(path.len())
+    for i in 0..path.len() {
+        out.push(path[i])
+    }
+    out
+}
+
+priv fn make_set_text(path: [u32], value: str) -> PatchOp {
+    PatchOp {
+        op: "set_text",
+        path: clone_path(path),
+        tag: "",
+        name: "",
+        value: value.clone(),
+        handler_id: 0,
+        html: "",
+        index: 0,
+    }
+}
+
+priv fn make_replace(path: [u32], tag: str, html: str) -> PatchOp {
+    PatchOp {
+        op: "replace",
+        path: clone_path(path),
+        tag: tag.clone(),
+        name: "",
+        value: "",
+        handler_id: 0,
+        html: html.clone(),
+        index: 0,
+    }
+}
+
+priv fn make_set_attr(path: [u32], name: str, value: str) -> PatchOp {
+    PatchOp {
+        op: "set_attr",
+        path: clone_path(path),
+        tag: "",
+        name: name.clone(),
+        value: value.clone(),
+        handler_id: 0,
+        html: "",
+        index: 0,
+    }
+}
+
+priv fn make_remove_attr(path: [u32], name: str) -> PatchOp {
+    PatchOp {
+        op: "remove_attr",
+        path: clone_path(path),
+        tag: "",
+        name: name.clone(),
+        value: "",
+        handler_id: 0,
+        html: "",
+        index: 0,
+    }
+}
+
+priv fn make_set_event(path: [u32], name: str, handler_id: u32) -> PatchOp {
+    PatchOp {
+        op: "set_event",
+        path: clone_path(path),
+        tag: "",
+        name: name.clone(),
+        value: "",
+        handler_id: handler_id,
+        html: "",
+        index: 0,
+    }
+}
+
+priv fn make_remove_event(path: [u32], name: str) -> PatchOp {
+    PatchOp {
+        op: "remove_event",
+        path: clone_path(path),
+        tag: "",
+        name: name.clone(),
+        value: "",
+        handler_id: 0,
+        html: "",
+        index: 0,
+    }
+}
+
+priv fn make_append_child(path: [u32], index: u32, html: str) -> PatchOp {
+    PatchOp {
+        op: "append_child",
+        path: clone_path(path),
+        tag: "",
+        name: "",
+        value: "",
+        handler_id: 0,
+        html: html.clone(),
+        index: index,
+    }
+}
+
+priv fn make_remove_child(path: [u32], index: u32) -> PatchOp {
+    PatchOp {
+        op: "remove_child",
+        path: clone_path(path),
+        tag: "",
+        name: "",
+        value: "",
+        handler_id: 0,
+        html: "",
+        index: index,
+    }
+}
+
+priv fn make_reorder(path: [u32], key: str, from_idx: u32, to_idx: u32) -> PatchOp {
+    PatchOp {
+        op: "reorder",
+        path: clone_path(path),
+        tag: "",
+        name: "move",
+        value: key.clone(),
+        handler_id: from_idx,
+        html: "",
+        index: to_idx,
+    }
+}
+
+priv fn diff_attrs(old_attrs: [Attr], new_attrs: [Attr], path: [u32], mut out: Vec<PatchOp>) {
+    for i in 0..old_attrs.len() {
+        let name = old_attrs[i].name
+        if find_attr(new_attrs, name) is .None {
+            out.push(make_remove_attr(path, name))
+        }
+    }
+    for i in 0..new_attrs.len() {
+        let name = new_attrs[i].name
+        let val = new_attrs[i].value
+        match find_attr(old_attrs, name) {
+            .Some(old_val) => {
+                if old_val != val {
+                    out.push(make_set_attr(path, name, val))
+                }
+            },
+            .None => {
+                out.push(make_set_attr(path, name, val))
+            },
+        }
+    }
+}
+
+priv fn diff_events(old_ev: [EventBinding], new_ev: [EventBinding], path: [u32], mut out: Vec<PatchOp>) {
+    for i in 0..old_ev.len() {
+        let ev_name = old_ev[i].event
+        if find_event(new_ev, ev_name) is .None {
+            out.push(make_remove_event(path, ev_name))
+        }
+    }
+    for i in 0..new_ev.len() {
+        let ev_name = new_ev[i].event
+        let hid = new_ev[i].handler_id
+        match find_event(old_ev, ev_name) {
+            .Some(old_hid) => {
+                if old_hid != hid {
+                    out.push(make_set_event(path, ev_name, hid))
+                }
+            },
+            .None => {
+                out.push(make_set_event(path, ev_name, hid))
+            },
+        }
+    }
+}
+
+priv fn all_keyed(children: [VNode]) -> bool {
+    if children.is_empty() {
+        return false
+    }
+    for i in 0..children.len() {
+        if vnode_key(children[i]) is .None {
+            return false
+        }
+    }
+    true
+}
+
+priv fn node_tag_of(node: VNode) -> str {
+    match node {
+        .Element { tag, .. } => tag.clone(),
+        .Text(_) => "#text",
+        .Fragment(_) => "#fragment",
+    }
+}
+
+priv fn diff_children_positional(
+    old_ch: [VNode],
+    new_ch: [VNode],
+    mut path: Vec<u32>,
+    mut out: Vec<PatchOp>,
+) {
+    let old_len = old_ch.len()
+    let new_len = new_ch.len()
+    let min_len = std.num.min(old_len, new_len)
+    for i in 0..min_len {
+        path.push(i.to_u32())
+        diff_at(old_ch[i], new_ch[i], mut path, mut out)
+        path.truncate(path.len() - 1)
+    }
+    if new_len > old_len {
+        for i in old_len..new_len {
+            out.push(make_append_child(path.view_of(), i.to_u32(), render_to_html(new_ch[i])))
+        }
+    } else if old_len > new_len {
+        let remove_count = old_len - new_len
+        for k in 0..remove_count {
+            let idx = old_len - 1 - k
+            out.push(make_remove_child(path.view_of(), idx.to_u32()))
+        }
+    }
+}
+
+priv fn find_live_key_pos(live_keys: [str], key: str, start: u64) -> Option<u64> {
+    for i in start..live_keys.len() {
+        if live_keys[i] == key {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn move_entry_to(mut live_keys: Vec<str>, mut live_old_idx: Vec<u64>, from_pos: u64, to_pos: u64) {
+    if from_pos <= to_pos {
+        return
+    }
+    let moved_key = live_keys[from_pos].clone()
+    let moved_idx = live_old_idx[from_pos]
+    let p = from_pos
+    while p > to_pos {
+        let prev_k = live_keys[p - 1].clone()
+        live_keys[p] = prev_k
+        live_old_idx[p] = live_old_idx[p - 1]
+        p -= 1
+    }
+    live_keys[to_pos] = moved_key
+    live_old_idx[to_pos] = moved_idx
+}
+
+priv fn diff_children_keyed(
+    old_ch: [VNode],
+    new_ch: [VNode],
+    mut path: Vec<u32>,
+    mut out: Vec<PatchOp>,
+) {
+    let new_key_set: Set<str> = Set.new()
+    for i in 0..new_ch.len() {
+        if vnode_key(new_ch[i]) is .Some(nk) {
+            let _ = new_key_set.insert(nk)
+        }
+    }
+
+    // Build simulated live child list after deleting removed keys from back to front.
+    let live_keys: Vec<str> = []
+    let live_old_idx: Vec<u64> = []
+    for i in 0..old_ch.len() {
+        if vnode_key(old_ch[i]) is .Some(ok) {
+            live_keys.push(ok)
+            live_old_idx.push(i)
+        }
+    }
+
+    let rem_k: u64 = 0
+    let orig_len = live_keys.len()
+    while rem_k < orig_len {
+        let pos = orig_len - 1 - rem_k
+        if !new_key_set.contains(live_keys[pos]) {
+            out.push(make_remove_child(path.view_of(), pos.to_u32()))
+            let _ = try live_keys.remove(pos)
+            let _ = try live_old_idx.remove(pos)
+        }
+        rem_k += 1
+    }
+
+    // Now reorder existing keyed nodes and append/move new keyed nodes.
+    for i in 0..new_ch.len() {
+        let .Some(nk) = vnode_key(new_ch[i]) else {
+            continue
+        }
+        match find_live_key_pos(live_keys.view_of(), nk, i) {
+            .Some(cur_pos) => {
+                let orig_idx = live_old_idx[cur_pos]
+                if cur_pos != i {
+                    out.push(make_reorder(path.view_of(), nk, cur_pos.to_u32(), i.to_u32()))
+                    move_entry_to(mut live_keys, mut live_old_idx, cur_pos, i)
+                }
+                path.push(i.to_u32())
+                diff_at(old_ch[orig_idx], new_ch[i], mut path, mut out)
+                path.truncate(path.len() - 1)
+            },
+            .None => {
+                let append_pos = live_keys.len()
+                out.push(make_append_child(path.view_of(), append_pos.to_u32(), render_to_html(new_ch[i])))
+                live_keys.push(nk.clone())
+                live_old_idx.push(std.u64.MAX)
+                if append_pos != i {
+                    out.push(make_reorder(path.view_of(), nk, append_pos.to_u32(), i.to_u32()))
+                    move_entry_to(mut live_keys, mut live_old_idx, append_pos, i)
+                }
+            },
+        }
+    }
+}
+
+priv fn diff_at(old: VNode, new: VNode, mut path: Vec<u32>, mut out: Vec<PatchOp>) {
+    match (old, new) {
+        (.Text(old_t), .Text(new_t)) => {
+            if old_t != new_t {
+                out.push(make_set_text(path.view_of(), new_t))
+            }
+        },
+        (.Fragment(old_ch), .Fragment(new_ch)) => {
+            diff_children_positional(old_ch.view_of(), new_ch.view_of(), mut path, mut out)
+        },
+        (
+            .Element { tag: old_tag, key: old_key, attrs: old_attrs, events: old_ev, children: old_ch },
+            .Element { tag: new_tag, key: new_key, attrs: new_attrs, events: new_ev, children: new_ch },
+        ) => {
+            if old_tag != new_tag || old_key != new_key {
+                out.push(make_replace(path.view_of(), new_tag, render_to_html(new)))
+                return
+            }
+            diff_attrs(old_attrs.view_of(), new_attrs.view_of(), path.view_of(), mut out)
+            diff_events(old_ev.view_of(), new_ev.view_of(), path.view_of(), mut out)
+            if (all_keyed(old_ch.view_of()) || all_keyed(new_ch.view_of()))
+                && (old_ch.is_empty() || all_keyed(old_ch.view_of()))
+                && (new_ch.is_empty() || all_keyed(new_ch.view_of()))
+            {
+                diff_children_keyed(old_ch.view_of(), new_ch.view_of(), mut path, mut out)
+            } else {
+                diff_children_positional(old_ch.view_of(), new_ch.view_of(), mut path, mut out)
+            }
+        },
+        _ => {
+            out.push(make_replace(path.view_of(), node_tag_of(new), render_to_html(new)))
+        },
+    }
+}
+
+/// Computes the minimal sequence of DOM patch operations transforming `old` into `new`.
+pub fn diff(old: VNode, new: VNode) -> Vec<PatchOp> {
+    let out: Vec<PatchOp> = []
+    let path: Vec<u32> = []
+    diff_at(old, new, mut path, mut out)
+    out
+}
+
+/// Encodes a slice of PatchOps to compact JSON for transport across the WASM/JS boundary.
+pub fn encode_patches(patches: [PatchOp]) -> str {
+    let owned: Vec<PatchOp> = Vec.with_capacity(patches.len())
+    for i in 0..patches.len() {
+        owned.push(PatchOp {
+            op: patches[i].op.clone(),
+            path: clone_path(patches[i].path.view_of()),
+            tag: patches[i].tag.clone(),
+            name: patches[i].name.clone(),
+            value: patches[i].value.clone(),
+            handler_id: patches[i].handler_id,
+            html: patches[i].html.clone(),
+            index: patches[i].index,
+        })
+    }
+    std.json.encode(owned)
+}

@@ -1,0 +1,11 @@
+/// Pure zero-capability SIMD HTML5 SSR UI, Markdown renderer, code highlighter, and diff viewer for Forge.
+Package {
+    name: "forge.ssr"
+    src: "src"
+    caps: []
+    deps: [
+        Dep { name: "spark.core", caps: [] }
+        Dep { name: "git.core", caps: [] }
+        Dep { name: "forge.cache", caps: [] }
+    ]
+}

@@ -1,0 +1,858 @@
+namespace forge
+
+pub struct ForgeConfig {
+    pub data_dir: str,
+    pub public_base_url: str,
+    pub css_wire: Vec<u8>,
+    pub health_wire: Vec<u8>,
+    pub start_ns: u64,
+    pub isg_revalidate_ms: u64,
+}
+
+pub fn ForgeConfig.new(data_dir: str, public_base_url: str, start_ns: u64) -> ForgeConfig {
+    let css_bytes = std.bytes.of_str(forge.ssr.stylesheet_css())
+    let css_wire = forge.http.prebuild_response(
+        200u16,
+        "text/css; charset=utf-8",
+        "public, max-age=31536000, immutable",
+        "\"forge-v1\"",
+        "HIT-IMMUTABLE",
+        css_bytes.view_of(),
+    )
+    let health_bytes = std.bytes.of_str("{\"status\":\"ok\",\"engine\":\"bloodgit\"}")
+    let health_wire = forge.http.prebuild_response(
+        200u16,
+        "application/json",
+        "no-cache",
+        "",
+        "BYPASS",
+        health_bytes.view_of(),
+    )
+    ForgeConfig {
+        data_dir: data_dir.clone(),
+        public_base_url: public_base_url.clone(),
+        css_wire: css_wire,
+        health_wire: health_wire,
+        start_ns: start_ns,
+        isg_revalidate_ms: 60_000u64,
+    }
+}
+
+pub fn is_safe_segment(seg: str) -> bool {
+    let n = seg.len()
+    if n == 0 || seg == "." || seg == ".." {
+        return false
+    }
+    for i in 0..n {
+        let b = seg.byte(i)
+        if b == '/' || b == '\\' || b == 0u8 || b < 32u8 || b == 127u8 {
+            return false
+        }
+    }
+    if seg.contains("..") {
+        return false
+    }
+    true
+}
+
+pub fn strip_dot_git(name: str) -> str {
+    if name.ends_with(".git") && name.len() > 4 {
+        name[0..(name.len() - 4)].clone()
+    } else {
+        name.clone()
+    }
+}
+
+pub fn repo_git_dir(data_dir: str, owner: str, repo: str) -> str {
+    let clean = strip_dot_git(repo)
+    let repos_dir = std.path.join(data_dir, "repos")
+    let owner_dir = std.path.join(repos_dir, owner)
+    std.path.join(owner_dir, "${clean}.git")
+}
+
+pub fn is_hex40(s: str) -> bool {
+    if s.len() != 40 {
+        return false
+    }
+    for i in 0..40 {
+        let b = s.byte(i)
+        let ok = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+pub fn store_create_repo(
+    store: std.sync.Shared<std.sync.Mutex<forge.db.ForgeStore>>,
+    owner: str,
+    name: str,
+    description: str,
+    default_branch: str,
+    now_ms: u64,
+) -> forge.db.RepoRecord needs { std.sys.Fs } fails { std.sys.IoError } {
+    let res: Result<forge.db.RepoRecord, std.sys.IoError> = store.with_mutex { mut st =>
+        try { forge.db.create_repo(mut st, owner, name, description, default_branch, now_ms)? }
+    }
+    res?
+}
+
+pub fn store_get_repo(
+    store: std.sync.Shared<std.sync.Mutex<forge.db.ForgeStore>>,
+    owner: str,
+    name: str,
+) -> Option<forge.db.RepoRecord> {
+    store.with_mutex { mut st =>
+        forge.db.get_repo(st, owner, name)
+    }
+}
+
+pub fn store_list_repos(
+    store: std.sync.Shared<std.sync.Mutex<forge.db.ForgeStore>>,
+) -> Vec<forge.db.RepoRecord> {
+    store.with_mutex { mut st =>
+        forge.db.list_repos(st)
+    }
+}
+
+pub fn store_star_repo(
+    store: std.sync.Shared<std.sync.Mutex<forge.db.ForgeStore>>,
+    owner: str,
+    name: str,
+) -> Option<u64> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let res: Result<Option<u64>, std.sys.IoError> = store.with_mutex { mut st =>
+        try { forge.db.star_repo(mut st, owner, name)? }
+    }
+    res?
+}
+
+pub fn store_create_issue(
+    store: std.sync.Shared<std.sync.Mutex<forge.db.ForgeStore>>,
+    repo_key: str,
+    title: str,
+    body: str,
+    author: str,
+    now_ms: u64,
+) -> forge.db.IssueRecord needs { std.sys.Fs } fails { std.sys.IoError } {
+    let res: Result<forge.db.IssueRecord, std.sys.IoError> = store.with_mutex { mut st =>
+        try { forge.db.create_issue(mut st, repo_key, title, body, author, now_ms)? }
+    }
+    res?
+}
+
+pub fn store_list_issues(
+    store: std.sync.Shared<std.sync.Mutex<forge.db.ForgeStore>>,
+    repo_key: str,
+) -> Vec<forge.db.IssueRecord> {
+    store.with_mutex { mut st =>
+        forge.db.list_issues(st, repo_key)
+    }
+}
+
+pub fn store_create_pr(
+    store: std.sync.Shared<std.sync.Mutex<forge.db.ForgeStore>>,
+    repo_key: str,
+    title: str,
+    body: str,
+    author: str,
+    source_branch: str,
+    target_branch: str,
+    now_ms: u64,
+) -> forge.db.PrRecord needs { std.sys.Fs } fails { std.sys.IoError } {
+    let res: Result<forge.db.PrRecord, std.sys.IoError> = store.with_mutex { mut st =>
+        try { forge.db.create_pr(mut st, repo_key, title, body, author, source_branch, target_branch, now_ms)? }
+    }
+    res?
+}
+
+pub fn store_list_prs(
+    store: std.sync.Shared<std.sync.Mutex<forge.db.ForgeStore>>,
+    repo_key: str,
+) -> Vec<forge.db.PrRecord> {
+    store.with_mutex { mut st =>
+        forge.db.list_prs(st, repo_key)
+    }
+}
+
+pub fn cache_new(
+    max_entries: u64,
+    max_bytes: u64,
+    sip_k0: u64,
+    sip_k1: u64,
+) -> std.sync.Shared<std.sync.Mutex<forge.cache.IsgCache>> {
+    std.sync.Shared.new_mutex(forge.cache.IsgCache.new(max_entries, max_bytes, sip_k0, sip_k1))
+}
+
+pub fn cache_repo_gen(
+    cache: std.sync.Shared<std.sync.Mutex<forge.cache.IsgCache>>,
+    repo_key: str,
+) -> u64 {
+    cache.with_mutex { mut c =>
+        forge.cache.IsgCache.repo_gen(c, repo_key)
+    }
+}
+
+pub fn cache_invalidate_repo(
+    cache: std.sync.Shared<std.sync.Mutex<forge.cache.IsgCache>>,
+    repo_key: str,
+) -> u64 {
+    cache.with_mutex { mut c =>
+        forge.cache.IsgCache.invalidate_repo(mut c, repo_key)
+    }
+}
+
+pub fn cache_get_isg(
+    cache: std.sync.Shared<std.sync.Mutex<forge.cache.IsgCache>>,
+    repo_key: str,
+    route: str,
+    now_ms: u64,
+) -> forge.cache.LookupResult {
+    cache.with_mutex { mut c =>
+        let key = forge.cache.IsgCache.isg_key(c, repo_key, route)
+        forge.cache.IsgCache.get(mut c, key, now_ms)
+    }
+}
+
+pub fn cache_put_isg(
+    cache: std.sync.Shared<std.sync.Mutex<forge.cache.IsgCache>>,
+    repo_key: str,
+    route: str,
+    wire: Vec<u8>,
+    revalidate_ms: u64,
+    now_ms: u64,
+) {
+    cache.with_mutex { mut c =>
+        let key = forge.cache.IsgCache.isg_key(c, repo_key, route)
+        forge.cache.IsgCache.put(mut c, key, .Isg, wire, revalidate_ms, now_ms)
+    }
+}
+
+pub fn cache_get_immutable(
+    cache: std.sync.Shared<std.sync.Mutex<forge.cache.IsgCache>>,
+    kind: str,
+    oid_hex: str,
+    route: str,
+    now_ms: u64,
+) -> forge.cache.LookupResult {
+    let key = forge.cache.IsgCache.imm_key(kind, oid_hex, route)
+    cache.with_mutex { mut c =>
+        forge.cache.IsgCache.get(mut c, key, now_ms)
+    }
+}
+
+pub fn cache_put_immutable(
+    cache: std.sync.Shared<std.sync.Mutex<forge.cache.IsgCache>>,
+    kind: str,
+    oid_hex: str,
+    route: str,
+    wire: Vec<u8>,
+    now_ms: u64,
+) {
+    let key = forge.cache.IsgCache.imm_key(kind, oid_hex, route)
+    cache.with_mutex { mut c =>
+        forge.cache.IsgCache.put(mut c, key, .Immutable, wire, 0, now_ms)
+    }
+}
+
+pub fn cache_stats(
+    cache: std.sync.Shared<std.sync.Mutex<forge.cache.IsgCache>>,
+) -> forge.cache.CacheStats {
+    cache.with_mutex { mut c =>
+        forge.cache.IsgCache.stats(c)
+    }
+}
+
+priv fn ensure_demo_users_and_orgs(
+    mut st: forge.db.ForgeStore,
+    now_ms: u64,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if forge.db.get_user(st, "alice") is .None {
+        let _ = forge.db.upsert_user(
+            mut st,
+            forge.db.UserRecord {
+                username: "alice",
+                display_name: "Alice Mercer",
+                bio: "Compiler & Git Architect building pure-Blood developer tooling.",
+                email: "alice@bloodgit.dev",
+                location: "San Francisco, CA",
+                website: "https://blood-lang.org",
+                created_at_ms: now_ms,
+            },
+        )?
+    }
+    if forge.db.get_user(st, "bob") is .None {
+        let _ = forge.db.upsert_user(
+            mut st,
+            forge.db.UserRecord {
+                username: "bob",
+                display_name: "Bob Chen",
+                bio: "Systems & SIMD Engineer focused on zero-copy wire caches.",
+                email: "bob@bloodgit.dev",
+                location: "Seattle, WA",
+                website: "https://acme.systems",
+                created_at_ms: now_ms,
+            },
+        )?
+    }
+    if forge.db.get_user(st, "carol") is .None {
+        let _ = forge.db.upsert_user(
+            mut st,
+            forge.db.UserRecord {
+                username: "carol",
+                display_name: "Carol Sato",
+                bio: "Storage & Verification Lead for Git ODB and WAL durability.",
+                email: "carol@bloodgit.dev",
+                location: "Tokyo, JP",
+                website: "https://bloodgit.dev",
+                created_at_ms: now_ms,
+            },
+        )?
+    }
+
+    if forge.db.get_org(st, "blood") is .None {
+        let _ = forge.db.create_org(
+            mut st,
+            forge.db.OrgRecord {
+                slug: "blood",
+                display_name: "Blood Language Core",
+                description: "Official compiler, standard library, and pure-Blood Git Forge repositories.",
+                website: "https://blood-lang.org",
+                created_at_ms: now_ms,
+            },
+        )?
+        let _ = forge.db.add_org_member(mut st, "blood", "alice", "owner")?
+        let _ = forge.db.add_org_member(mut st, "blood", "bob", "maintainer")?
+        let _ = forge.db.add_org_member(mut st, "blood", "carol", "maintainer")?
+        let _ = forge.db.create_team(
+            mut st,
+            forge.db.TeamRecord {
+                org_slug: "blood",
+                slug: "core-engine",
+                name: "Core Engine",
+                permission: "admin",
+                members: ["alice", "carol"],
+            },
+        )?
+        let _ = forge.db.create_team(
+            mut st,
+            forge.db.TeamRecord {
+                org_slug: "blood",
+                slug: "forge-ui",
+                name: "Forge UI",
+                permission: "write",
+                members: ["alice", "bob"],
+            },
+        )?
+    }
+
+    if forge.db.get_org(st, "acme") is .None {
+        let _ = forge.db.create_org(
+            mut st,
+            forge.db.OrgRecord {
+                slug: "acme",
+                display_name: "Acme Systems",
+                description: "High-throughput storage engines and distributed benchmarks.",
+                website: "https://acme.systems",
+                created_at_ms: now_ms,
+            },
+        )?
+        let _ = forge.db.add_org_member(mut st, "acme", "bob", "owner")?
+        let _ = forge.db.add_org_member(mut st, "acme", "alice", "member")?
+        let _ = forge.db.create_team(
+            mut st,
+            forge.db.TeamRecord {
+                org_slug: "acme",
+                slug: "infra",
+                name: "Infrastructure",
+                permission: "admin",
+                members: ["bob", "alice"],
+            },
+        )?
+    }
+}
+
+priv fn ensure_demo_metadata_raw(
+    mut st: forge.db.ForgeStore,
+    head_oid_hex: str,
+    now_ms: u64,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    ensure_demo_users_and_orgs(mut st, now_ms)?
+
+    let rk = forge.db.make_repo_key("blood", "hello")
+    if forge.db.get_repo(st, "blood", "hello") is .None {
+        let _ = forge.db.create_repo(
+            mut st,
+            "blood",
+            "hello",
+            "Reference pure-Blood Git repository demonstrating Smart HTTP, ISG wire caching, and SIMD SSR.",
+            "main",
+            now_ms,
+        )?
+        for _ in 0..42 {
+            let _ = forge.db.star_repo(mut st, "blood", "hello")?
+        }
+        let _ = forge.db.update_repo_settings(
+            mut st,
+            forge.db.RepoSettings {
+                repo_key: rk.clone(),
+                visibility: "public",
+                topics: ["blood", "git", "isg", "ssr"],
+                forked_from: .None,
+                archived: false,
+                license: "MIT",
+                watchers: 18u64,
+            },
+        )?
+
+        let _ = forge.db.create_label(
+            mut st,
+            forge.db.LabelRecord {
+                repo_key: rk.clone(),
+                name: "bug",
+                color: "#dc1f3a",
+                description: "Something is not working as expected",
+            },
+        )?
+        let _ = forge.db.create_label(
+            mut st,
+            forge.db.LabelRecord {
+                repo_key: rk.clone(),
+                name: "enhancement",
+                color: "#34d399",
+                description: "New feature or developer workflow improvement",
+            },
+        )?
+        let _ = forge.db.create_label(
+            mut st,
+            forge.db.LabelRecord {
+                repo_key: rk.clone(),
+                name: "performance",
+                color: "#ffe6a3",
+                description: "Throughput, latency, or memory efficiency work",
+            },
+        )?
+        let _ = forge.db.create_label(
+            mut st,
+            forge.db.LabelRecord {
+                repo_key: rk.clone(),
+                name: "docs",
+                color: "#c5b0ce",
+                description: "Documentation and architecture notes",
+            },
+        )?
+
+        let ms = forge.db.create_milestone(
+            mut st,
+            rk.clone(),
+            "v0.2.0 Release",
+            "Packfile v2 indexing, full PR review workflows, and multi-org support.",
+            "2027-01-15",
+        )?
+
+        let iss1 = forge.db.create_issue(
+            mut st,
+            rk.clone(),
+            "Add HTTP/1.1 keep-alive pipelining benchmark",
+            "Measure steady-state warm ISG throughput against cold SSR renders under 64 concurrent clients.",
+            "alice",
+            now_ms,
+        )?
+        let _ = forge.db.add_target_label(mut st, rk.clone(), "issue", iss1.number, "performance")?
+        let _ = forge.db.set_target_milestone(mut st, rk.clone(), "issue", iss1.number, .Some(ms.number))?
+        let _ = forge.db.add_target_assignee(mut st, rk.clone(), "issue", iss1.number, "bob")?
+        let _ = forge.db.add_comment(
+            mut st,
+            rk.clone(),
+            "issue",
+            iss1.number,
+            "bob",
+            "Running baseline sweeps with `forge-bench` across 4 `SO_REUSEPORT` shards now.",
+            now_ms + 1000u64,
+        )?
+        let _ = forge.db.toggle_reaction(mut st, rk.clone(), "issue", iss1.number, "+1", "carol")?
+        let _ = forge.db.toggle_reaction(mut st, rk.clone(), "issue", iss1.number, "rocket", "alice")?
+
+        let iss2 = forge.db.create_issue(
+            mut st,
+            rk.clone(),
+            "Support annotated tags on commit timeline",
+            "Render peeled tag OIDs alongside branch badges in the repository header.",
+            "bob",
+            now_ms + 2000u64,
+        )?
+        let _ = forge.db.add_target_label(mut st, rk.clone(), "issue", iss2.number, "enhancement")?
+        let _ = forge.db.add_comment(
+            mut st,
+            rk.clone(),
+            "issue",
+            iss2.number,
+            "carol",
+            "Lightweight tag `v0.1.0` is already wired; annotated tag peeling will land next.",
+            now_ms + 3000u64,
+        )?
+        let _ = forge.db.toggle_reaction(mut st, rk.clone(), "issue", iss2.number, "heart", "alice")?
+
+        let pr1 = forge.db.create_pr(
+            mut st,
+            rk.clone(),
+            "Add Packfile v2 O(log N) index and OFS_DELTA compression",
+            "Adds `src/pack.blood` with binary-search index lookup and integrates pack delta metrics into `src/engine.blood`.\n\n- Zero `unsafe`, zero external dependencies\n- Preserves backward compatibility with existing `main` commits",
+            "alice",
+            "feat/packfile-v2",
+            "main",
+            now_ms + 4000u64,
+        )?
+        let _ = forge.db.add_target_label(mut st, rk.clone(), "pr", pr1.number, "enhancement")?
+        let _ = forge.db.add_target_label(mut st, rk.clone(), "pr", pr1.number, "performance")?
+        let _ = forge.db.set_target_milestone(mut st, rk.clone(), "pr", pr1.number, .Some(ms.number))?
+        let _ = forge.db.add_target_assignee(mut st, rk.clone(), "pr", pr1.number, "alice")?
+        let _ = forge.db.toggle_reaction(mut st, rk.clone(), "pr", pr1.number, "+1", "bob")?
+        let _ = forge.db.toggle_reaction(mut st, rk.clone(), "pr", pr1.number, "rocket", "carol")?
+        let _ = forge.db.add_comment(
+            mut st,
+            rk.clone(),
+            "pr",
+            pr1.number,
+            "alice",
+            "Ready for review — `feat/packfile-v2` passes all local diff and mergeability checks.",
+            now_ms + 5000u64,
+        )?
+        let _ = forge.db.add_pr_review(
+            mut st,
+            rk.clone(),
+            pr1.number,
+            "bob",
+            "approved",
+            "Fanout table lookup is clean and allocation-free. Ship it!",
+            head_oid_hex,
+            now_ms + 6000u64,
+        )?
+        let _ = forge.db.add_pr_review(
+            mut st,
+            rk.clone(),
+            pr1.number,
+            "carol",
+            "commented",
+            "Left two inline notes on `src/pack.blood` and `src/engine.blood`.",
+            head_oid_hex,
+            now_ms + 7000u64,
+        )?
+        let _ = forge.db.add_inline_comment(
+            mut st,
+            rk.clone(),
+            pr1.number,
+            "src/pack.blood",
+            12u64,
+            "right",
+            "carol",
+            "Nice O(log N) binary search boundary check — avoids underflow when `hi == 0`.",
+            now_ms + 7500u64,
+        )?
+        let _ = forge.db.add_inline_comment(
+            mut st,
+            rk.clone(),
+            pr1.number,
+            "src/engine.blood",
+            21u64,
+            "right",
+            "carol",
+            "Consider exposing `pack_hits` in the formatted banner as well in a follow-up.",
+            now_ms + 8000u64,
+        )?
+
+        let _ = forge.db.create_release(
+            mut st,
+            rk.clone(),
+            "v0.1.0",
+            "BloodGit Forge v0.1.0",
+            "Initial public release of **BloodGit Forge**.\n\n- Smart HTTP `git-upload-pack` & `git-receive-pack`\n- Prebuilt ISG wire cache with O(1) repo invalidation\n- Pure-Blood HTML5 SSR and diff viewer",
+            "alice",
+            false,
+            now_ms + 9000u64,
+        )?
+
+        let _ = forge.db.upsert_wiki_page(
+            mut st,
+            rk.clone(),
+            "Home",
+            "Home",
+            "# Welcome to blood/hello\n\nThis repository demonstrates pure-Blood Git hosting, Smart HTTP transport, and live ISG caching.\n\nSee [[Architecture]] for module layout.",
+            "alice",
+            now_ms + 10000u64,
+        )?
+        let _ = forge.db.upsert_wiki_page(
+            mut st,
+            rk.clone(),
+            "Architecture",
+            "Architecture",
+            "# Architecture\n\n- `git.core` — SHA-1, commit/tree codecs, packfile v2, Myers line diff\n- `git.odb` — Bare repo storage, branch/merge/blame/fork/search\n- `forge.cache` — O(1) generation-keyed ISG wire cache\n- `forge.ssr` — Zero-JS SIMD-escaped HTML5 templates",
+            "carol",
+            now_ms + 11000u64,
+        )?
+
+        let _ = forge.db.record_activity(
+            mut st,
+            "alice",
+            "opened pull request #1 in",
+            rk.clone(),
+            "/blood/hello/pull/1",
+            "Add Packfile v2 O(log N) index and OFS_DELTA compression",
+            now_ms + 12000u64,
+        )?
+        let _ = forge.db.record_activity(
+            mut st,
+            "bob",
+            "approved pull request #1 in",
+            rk.clone(),
+            "/blood/hello/pull/1",
+            "Fanout table lookup is clean and allocation-free.",
+            now_ms + 13000u64,
+        )?
+        let _ = forge.db.record_activity(
+            mut st,
+            "alice",
+            "published release v0.1.0 in",
+            rk.clone(),
+            "/blood/hello/releases",
+            "BloodGit Forge v0.1.0",
+            now_ms + 14000u64,
+        )?
+    }
+
+    let acme_rk = forge.db.make_repo_key("acme", "turbo-kv")
+    if forge.db.get_repo(st, "acme", "turbo-kv") is .None {
+        let _ = forge.db.create_repo(
+            mut st,
+            "acme",
+            "turbo-kv",
+            "Lock-free in-memory key-value store with WAL replay and shard-local snapshots.",
+            "main",
+            now_ms + 15000u64,
+        )?
+        for _ in 0..17 {
+            let _ = forge.db.star_repo(mut st, "acme", "turbo-kv")?
+        }
+        let _ = forge.db.update_repo_settings(
+            mut st,
+            forge.db.RepoSettings {
+                repo_key: acme_rk.clone(),
+                visibility: "public",
+                topics: ["kv", "storage", "benchmarks"],
+                forked_from: .None,
+                archived: false,
+                license: "Apache-2.0",
+                watchers: 9u64,
+            },
+        )?
+        let _ = forge.db.record_activity(
+            mut st,
+            "bob",
+            "pushed to main in",
+            acme_rk,
+            "/acme/turbo-kv",
+            "Initial commit: add TurboKV engine skeleton",
+            now_ms + 16000u64,
+        )?
+    }
+}
+
+priv fn seed_acme_turbo_kv_git(data_dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let git_dir = repo_git_dir(data_dir, "acme", "turbo-kv")
+    let head_path = std.path.join(git_dir, "HEAD")
+    if std.sys.Fs.exists(head_path)? {
+        return
+    }
+    let r = git.odb.Repo.init_bare(git_dir)?
+    let author = git.core.Signature {
+        name: "Bob Chen",
+        email: "bob@acme.systems",
+        timestamp: 1766469600i64,
+        tz: "+0000",
+    }
+    let readme = "# turbo-kv\n\nHigh-throughput sharded key-value store by **Acme Systems**.\n\n## Features\n\n- Zero-copy SipHash lookup table\n- Append-only WAL durability\n- Sub-microsecond warm reads\n"
+    let kv_src = "namespace turbokv\n\npub struct Entry {\n    pub key: str,\n    pub val: str,\n}\n\npub fn make_entry(key: str, val: str) -> Entry {\n    Entry { key: key.clone(), val: val.clone() }\n}\n"
+    let files: Vec<(str, Vec<u8>)> = []
+    files.push(("README.md", std.bytes.of_str(readme)))
+    files.push(("src/kv.blood", std.bytes.of_str(kv_src)))
+    let tree = r.write_tree_from_files(files.view_of())?
+    let commit = git.core.Commit {
+        tree: tree,
+        parents: [],
+        author: author.clone(),
+        committer: author,
+        message: "Initial commit: add TurboKV engine skeleton\n",
+    }
+    let c_oid = r.write_object(.Commit, git.core.encode_commit(commit).view_of())?
+    r.update_ref("refs/heads/main", c_oid)?
+}
+
+priv fn seed_hello_feature_branch(
+    r: git.odb.Repo,
+    base_oid: git.core.Oid,
+    readme_v2: str,
+    main_v2: str,
+    engine_v2: str,
+    pkg_v1: str,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if r.resolve_ref("refs/heads/feat/packfile-v2") is .Some(_) {
+        return
+    }
+    let author_a = git.core.Signature {
+        name: "Alice Mercer",
+        email: "alice@bloodgit.dev",
+        timestamp: 1766467200i64,
+        tz: "+0000",
+    }
+    let author_b = git.core.Signature {
+        name: "Alice Mercer",
+        email: "alice@bloodgit.dev",
+        timestamp: 1766468400i64,
+        tz: "+0000",
+    }
+
+    let pack_src: str = "namespace hello\n\n@derive(Eq, Show, Copy)\npub struct PackIndexEntry {\n    pub offset: u64,\n    pub fanout_bucket: u8,\n}\n\npub fn lookup_offset(entries: [PackIndexEntry], target: u64) -> Option<u64> {\n    let lo: u64 = 0u64\n    let hi: u64 = entries.len()\n    while lo < hi {\n        let mid = lo + (hi - lo) / 2u64\n        let cur = entries[mid].offset\n        if cur == target { return .Some(mid) }\n        if cur < target { lo = mid + 1u64 } else { hi = mid }\n    }\n    .None\n}\n\npub fn ofs_delta_savings(raw_bytes: u64, delta_bytes: u64) -> u64 {\n    if raw_bytes <= delta_bytes { 0u64 } else { raw_bytes - delta_bytes }\n}\n"
+
+    let files_a: Vec<(str, Vec<u8>)> = []
+    files_a.push(("README.md", std.bytes.of_str(readme_v2)))
+    files_a.push(("src/main.blood", std.bytes.of_str(main_v2)))
+    files_a.push(("src/engine.blood", std.bytes.of_str(engine_v2)))
+    files_a.push(("src/pack.blood", std.bytes.of_str(pack_src)))
+    files_a.push(("package.blood", std.bytes.of_str(pkg_v1)))
+    let tree_a = r.write_tree_from_files(files_a.view_of())?
+    let commit_a = git.core.Commit {
+        tree: tree_a,
+        parents: [base_oid],
+        author: author_a.clone(),
+        committer: author_a,
+        message: "Add Packfile v2 O(log N) index lookup in src/pack.blood\n",
+    }
+    let ca_oid = r.write_object(.Commit, git.core.encode_commit(commit_a).view_of())?
+
+    let readme_v3: str = "# hello\n\nA minimal **pure-Blood** project hosted on BloodGit Forge.\n\nZero `unsafe`, zero external dependencies, instant ISG wire caching, and **Packfile v2** indexing.\n\n## Quickstart\n\n```sh\ngit clone http://127.0.0.1:8080/blood/hello.git\nblood test\nblood run\n```\n\n## Modules\n\n- `src/main.blood` — CLI entry point\n- `src/engine.blood` — Request counter, pack stats & banner formatter\n- `src/pack.blood` — Packfile v2 O(log N) index and OFS_DELTA savings\n"
+    let engine_v3: str = "namespace hello\n\n@derive(Eq, Show)\npub struct Engine {\n    pub label: str,\n    pub ticks: u64,\n    pub pack_hits: u64,\n}\n\npub fn Engine.new(label: str) -> Engine {\n    Engine { label: label.clone(), ticks: 0u64, pack_hits: 0u64 }\n}\n\npub fn Engine.step(mut e: Engine) -> u64 {\n    e.ticks += 1u64\n    e.ticks\n}\n\npub fn Engine.record_pack_hit(mut e: Engine) -> u64 {\n    e.pack_hits += 1u64\n    e.pack_hits\n}\n\npub fn Engine.format_banner(e: Engine, msg: str) -> str {\n    \"[$${e.label} · packs=$${e.pack_hits}] $$msg\"\n}\n"
+
+    let files_b: Vec<(str, Vec<u8>)> = []
+    files_b.push(("README.md", std.bytes.of_str(readme_v3)))
+    files_b.push(("src/main.blood", std.bytes.of_str(main_v2)))
+    files_b.push(("src/engine.blood", std.bytes.of_str(engine_v3)))
+    files_b.push(("src/pack.blood", std.bytes.of_str(pack_src)))
+    files_b.push(("package.blood", std.bytes.of_str(pkg_v1)))
+    let tree_b = r.write_tree_from_files(files_b.view_of())?
+    let commit_b = git.core.Commit {
+        tree: tree_b,
+        parents: [ca_oid],
+        author: author_b.clone(),
+        committer: author_b,
+        message: "Integrate Packfile v2 metrics into Engine and README\n",
+    }
+    let cb_oid = r.write_object(.Commit, git.core.encode_commit(commit_b).view_of())?
+
+    r.update_ref("refs/heads/feat/packfile-v2", cb_oid)?
+}
+
+priv fn seed_demo_repo_raw(
+    data_dir: str,
+    mut st: forge.db.ForgeStore,
+    now_ms: u64,
+) -> git.core.Oid needs { std.sys.Fs } fails { std.sys.IoError } {
+    let git_dir = repo_git_dir(data_dir, "blood", "hello")
+    let head_path = std.path.join(git_dir, "HEAD")
+    if std.sys.Fs.exists(head_path)? {
+        let existing = git.odb.Repo.open(git_dir)?
+        if existing.resolve_ref("HEAD") is .Some(head_oid) {
+            seed_acme_turbo_kv_git(data_dir)?
+            ensure_demo_metadata_raw(mut st, head_oid.to_hex(), now_ms)?
+            return head_oid
+        }
+    }
+
+    let r = git.odb.Repo.init_bare(git_dir)?
+
+    let author1 = git.core.Signature {
+        name: "BloodGit Bot",
+        email: "bot@bloodgit.dev",
+        timestamp: 1766462400i64,
+        tz: "+0000",
+    }
+    let author2 = git.core.Signature {
+        name: "Alice Mercer",
+        email: "alice@bloodgit.dev",
+        timestamp: 1766466000i64,
+        tz: "+0000",
+    }
+
+    let readme_v1: str = "# hello\n\nA minimal **pure-Blood** project hosted on BloodGit Forge.\n\n## Quickstart\n\n```sh\nblood test\nblood run\n```\n"
+    let main_v1: str = "namespace hello\n\npub fn greet(name: str) -> str {\n    \"hello, $$name\"\n}\n\npub fn main() -> u8 {\n    let msg = greet(\"bloodgit\")\n    let _ = msg\n    0u8\n}\n"
+    let pkg_v1: str = "Package {\n    name: \"hello\"\n    src: \"src\"\n    entry: \"hello.main\"\n    deps: []\n}\n"
+
+    let files1: Vec<(str, Vec<u8>)> = []
+    files1.push(("README.md", std.bytes.of_str(readme_v1)))
+    files1.push(("src/main.blood", std.bytes.of_str(main_v1)))
+    files1.push(("package.blood", std.bytes.of_str(pkg_v1)))
+    let tree1 = r.write_tree_from_files(files1.view_of())?
+
+    let commit1 = git.core.Commit {
+        tree: tree1,
+        parents: [],
+        author: author1.clone(),
+        committer: author1,
+        message: "Initial commit: add README, main.blood, and package.blood\n",
+    }
+    let c1_bytes = git.core.encode_commit(commit1)
+    let c1_oid = r.write_object(.Commit, c1_bytes.view_of())?
+
+    let readme_v2: str = "# hello\n\nA minimal **pure-Blood** project hosted on BloodGit Forge.\n\nZero `unsafe`, zero external dependencies, instant ISG wire caching.\n\n## Quickstart\n\n```sh\ngit clone http://127.0.0.1:8080/blood/hello.git\nblood test\nblood run\n```\n\n## Modules\n\n- `src/main.blood` — CLI entry point\n- `src/engine.blood` — Request counter & banner formatter\n"
+    let main_v2: str = "namespace hello\n\npub fn greet(name: str) -> str {\n    \"hello from bloodgit, $$name!\"\n}\n\npub fn main() -> u8 {\n    let eng = Engine.new(\"forge\")\n    let banner = eng.format_banner(greet(\"world\"))\n    let _ = banner\n    0u8\n}\n"
+    let engine_v2: str = "namespace hello\n\n@derive(Eq, Show)\npub struct Engine {\n    pub label: str,\n    pub ticks: u64,\n}\n\npub fn Engine.new(label: str) -> Engine {\n    Engine { label: label.clone(), ticks: 0u64 }\n}\n\npub fn Engine.step(mut e: Engine) -> u64 {\n    e.ticks += 1u64\n    e.ticks\n}\n\npub fn Engine.format_banner(e: Engine, msg: str) -> str {\n    \"[$${e.label}] $$msg\"\n}\n"
+
+    let files2: Vec<(str, Vec<u8>)> = []
+    files2.push(("README.md", std.bytes.of_str(readme_v2)))
+    files2.push(("src/main.blood", std.bytes.of_str(main_v2)))
+    files2.push(("src/engine.blood", std.bytes.of_str(engine_v2)))
+    files2.push(("package.blood", std.bytes.of_str(pkg_v1)))
+    let tree2 = r.write_tree_from_files(files2.view_of())?
+
+    let parents2: Vec<git.core.Oid> = []
+    parents2.push(c1_oid)
+    let commit2 = git.core.Commit {
+        tree: tree2,
+        parents: parents2,
+        author: author2.clone(),
+        committer: author2,
+        message: "Add Engine module and expand README quickstart\n",
+    }
+    let c2_bytes = git.core.encode_commit(commit2)
+    let c2_oid = r.write_object(.Commit, c2_bytes.view_of())?
+
+    r.update_ref("refs/heads/main", c2_oid)?
+    r.update_ref("refs/tags/v0.1.0", c2_oid)?
+    seed_hello_feature_branch(r, c2_oid, readme_v2, main_v2, engine_v2, pkg_v1)?
+    seed_acme_turbo_kv_git(data_dir)?
+    ensure_demo_metadata_raw(mut st, c2_oid.to_hex(), now_ms)?
+    c2_oid
+}
+
+/// Idempotently seeds `<data_dir>/repos/blood/hello.git` using a shared `Mutex<ForgeStore>`.
+pub fn seed_demo_repo_shared(
+    data_dir: str,
+    store: std.sync.Shared<std.sync.Mutex<forge.db.ForgeStore>>,
+    now_ms: u64,
+) -> git.core.Oid needs { std.sys.Fs } fails { std.sys.IoError } {
+    let res: Result<git.core.Oid, std.sys.IoError> = store.with_mutex { mut st =>
+        try { seed_demo_repo_raw(data_dir, mut st, now_ms)? }
+    }
+    res?
+}
+
+/// Idempotently seeds `<data_dir>/repos/blood/hello.git` with 2 commits and rich Forge metadata.
+/// Returns Commit 2's OID (or the existing HEAD OID if already initialized).
+pub fn seed_demo_repo(
+    data_dir: str,
+    store: forge.db.SharedForgeStore,
+    now_ms: u64,
+) -> git.core.Oid needs { std.sys.Fs } fails { std.sys.IoError } {
+    store.with { mut st =>
+        seed_demo_repo_raw(data_dir, mut st, now_ms)?
+    }?
+}

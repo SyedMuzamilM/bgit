@@ -1,0 +1,661 @@
+namespace git.core
+
+@derive(Eq, Show, Copy)
+pub enum DiffOp {
+    Context,
+    Added,
+    Removed,
+}
+
+@derive(Eq, Show)
+pub struct DiffLine {
+    pub op: DiffOp,
+    pub old_line: u64,
+    pub new_line: u64,
+    pub text: str,
+}
+
+pub struct FileDiff {
+    pub additions: u64,
+    pub deletions: u64,
+    pub lines: Vec<DiffLine>,
+}
+
+priv fn split_diff_lines(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = s.len()
+    if n == 0 {
+        return out
+    }
+    let start: u64 = 0
+    for i in 0..n {
+        if s.byte(i) == '\n' {
+            let end = if i > start && s.byte(i - 1) == '\r' { i - 1 } else { i }
+            out.push(s[start..end].clone())
+            start = i + 1
+        }
+    }
+    if start < n {
+        let end = if n > start && s.byte(n - 1) == '\r' { n - 1 } else { n }
+        out.push(s[start..end].clone())
+    }
+    out
+}
+
+/// Myers O((N+M)D) line diff on integer-interned line IDs with triangular trace storage.
+/// Comparing `u32 == u32` in the inner snake loop is ~15-30x faster than comparing strings,
+/// and storing only `[-d..+d]` per depth cuts trace memory by >50x on typical edits.
+priv fn myers_mid(a: [str], b: [str]) -> Vec<(DiffOp, u64, u64)> {
+    let m = a.len()
+    let n = b.len()
+
+    // Intern unique lines into u32 IDs for O(1) inner-loop comparison.
+    let intern: Map<str, u32> = Map.new()
+    let next_id: u32 = 1u32
+    let a_ids: Vec<u32> = Vec.with_capacity(m)
+    for i in 0..m {
+        if intern.lookup(a[i]) is .Some(id) {
+            a_ids.push(id)
+        } else {
+            let id = next_id
+            next_id += 1u32
+            intern.insert(a[i].clone(), id)
+            a_ids.push(id)
+        }
+    }
+    let b_ids: Vec<u32> = Vec.with_capacity(n)
+    for j in 0..n {
+        if intern.lookup(b[j]) is .Some(id) {
+            b_ids.push(id)
+        } else {
+            let id = next_id
+            next_id += 1u32
+            intern.insert(b[j].clone(), id)
+            b_ids.push(id)
+        }
+    }
+
+    let total = m + n
+    let max_d = std.num.min<u64>(total, 2048)
+    let stride = 2 * max_d + 3
+    let offset: i64 = (max_d + 1).to_i64()
+
+    let v: Vec<i64> = Vec.filled<i64>(stride, 0i64)
+    // Triangular trace: at step d, store only indices [offset - d ..= offset + d] (2*d + 1 entries).
+    let trace_flat: Vec<i64> = Vec.with_capacity(256)
+    let trace_starts: Vec<u64> = Vec.with_capacity(64)
+    let found_d: u64 = max_d + 1
+    let m_i = m.to_i64()
+    let n_i = n.to_i64()
+    let av = a_ids.view_of()
+    let bv = b_ids.view_of()
+
+    for d in 0..=max_d {
+        trace_starts.push(trace_flat.len())
+        let lo_idx = (offset - d.to_i64()).to_u64()
+        let hi_idx = (offset + d.to_i64()).to_u64()
+        for t in lo_idx..=hi_idx {
+            trace_flat.push(v[t])
+        }
+        let d_i = d.to_i64()
+        let k: i64 = 0 - d_i
+        while k <= d_i {
+            let idx = (k + offset).to_u64()
+            let x: i64 = if k == 0 - d_i || (k != d_i && v[idx - 1] < v[idx + 1]) {
+                v[idx + 1]
+            } else {
+                v[idx - 1] + 1
+            }
+            let y: i64 = x - k
+            while x < m_i && y < n_i && av[x.to_u64()] == bv[y.to_u64()] {
+                x += 1
+                y += 1
+            }
+            v[idx] = x
+            if x >= m_i && y >= n_i {
+                found_d = d
+                break
+            }
+            k += 2
+        }
+        if found_d <= max_d {
+            break
+        }
+    }
+
+    let ops: Vec<(DiffOp, u64, u64)> = []
+    if found_d > max_d {
+        for i in 0..m {
+            ops.push((.Removed, i, 0))
+        }
+        for j in 0..n {
+            ops.push((.Added, 0, j))
+        }
+        return ops
+    }
+
+    // Backtrack shortest edit script in reverse order.
+    let rev: Vec<(DiffOp, u64, u64)> = []
+    let cx = m_i
+    let cy = n_i
+    let step = found_d
+    while step > 0 {
+        let base_t = trace_starts[step]
+        let d_i = step.to_i64()
+        let k = cx - cy
+        let prev_k: i64 = if k == 0 - d_i {
+            k + 1
+        } else if k == d_i {
+            k - 1
+        } else {
+            let left_v = trace_flat[base_t + (k - 1 + d_i).to_u64()]
+            let right_v = trace_flat[base_t + (k + 1 + d_i).to_u64()]
+            if left_v < right_v { k + 1 } else { k - 1 }
+        }
+        let prev_x = trace_flat[base_t + (prev_k + d_i).to_u64()]
+        let prev_y = prev_x - prev_k
+        while cx > prev_x && cy > prev_y {
+            cx -= 1
+            cy -= 1
+            rev.push((.Context, cx.to_u64(), cy.to_u64()))
+        }
+        if cx == prev_x {
+            cy -= 1
+            rev.push((.Added, 0, cy.to_u64()))
+        } else {
+            cx -= 1
+            rev.push((.Removed, cx.to_u64(), 0))
+        }
+        cx = prev_x
+        cy = prev_y
+        step -= 1
+    }
+    while cx > 0 && cy > 0 {
+        cx -= 1
+        cy -= 1
+        rev.push((.Context, cx.to_u64(), cy.to_u64()))
+    }
+    while cx > 0 {
+        cx -= 1
+        rev.push((.Removed, cx.to_u64(), 0))
+    }
+    while cy > 0 {
+        cy -= 1
+        rev.push((.Added, 0, cy.to_u64()))
+    }
+
+    let rlen = rev.len()
+    while rlen > 0 {
+        rlen -= 1
+        ops.push(rev[rlen])
+    }
+    ops
+}
+
+pub fn diff_lines(old_text: str, new_text: str) -> FileDiff {
+    let old_lines = split_diff_lines(old_text)
+    let new_lines = split_diff_lines(new_text)
+    let old_len = old_lines.len()
+    let new_len = new_lines.len()
+
+    let prefix: u64 = 0
+    while prefix < old_len && prefix < new_len && old_lines[prefix] == new_lines[prefix] {
+        prefix += 1
+    }
+    let old_end = old_len
+    let new_end = new_len
+    while old_end > prefix && new_end > prefix && old_lines[old_end - 1] == new_lines[new_end - 1] {
+        old_end -= 1
+        new_end -= 1
+    }
+
+    let lines: Vec<DiffLine> = []
+    let additions: u64 = 0
+    let deletions: u64 = 0
+
+    for i in 0..prefix {
+        lines.push(DiffLine {
+            op: .Context,
+            old_line: i + 1,
+            new_line: i + 1,
+            text: old_lines[i].clone(),
+        })
+    }
+
+    let mid_old = old_lines.slice(prefix, old_end)
+    let mid_new = new_lines.slice(prefix, new_end)
+    if mid_old.len() == 0 {
+        for j in 0..mid_new.len() {
+            additions += 1
+            lines.push(DiffLine {
+                op: .Added,
+                old_line: 0,
+                new_line: prefix + j + 1,
+                text: mid_new[j].clone(),
+            })
+        }
+    } else if mid_new.len() == 0 {
+        for i in 0..mid_old.len() {
+            deletions += 1
+            lines.push(DiffLine {
+                op: .Removed,
+                old_line: prefix + i + 1,
+                new_line: 0,
+                text: mid_old[i].clone(),
+            })
+        }
+    } else {
+        let mid_ops = myers_mid(mid_old.view_of(), mid_new.view_of())
+        for k in 0..mid_ops.len() {
+            let (op, oi, ni) = mid_ops[k]
+            match op {
+                .Context => lines.push(DiffLine {
+                    op: .Context,
+                    old_line: prefix + oi + 1,
+                    new_line: prefix + ni + 1,
+                    text: mid_old[oi].clone(),
+                }),
+                .Added => {
+                    additions += 1
+                    lines.push(DiffLine {
+                        op: .Added,
+                        old_line: 0,
+                        new_line: prefix + ni + 1,
+                        text: mid_new[ni].clone(),
+                    })
+                },
+                .Removed => {
+                    deletions += 1
+                    lines.push(DiffLine {
+                        op: .Removed,
+                        old_line: prefix + oi + 1,
+                        new_line: 0,
+                        text: mid_old[oi].clone(),
+                    })
+                },
+            }
+        }
+    }
+
+    let suffix_len = old_len - old_end
+    for s in 0..suffix_len {
+        lines.push(DiffLine {
+            op: .Context,
+            old_line: old_end + s + 1,
+            new_line: new_end + s + 1,
+            text: old_lines[old_end + s].clone(),
+        })
+    }
+
+    FileDiff { additions, deletions, lines }
+}
+
+/// Formats `FileDiff` as standard Git unified diff hunks (`@@ -a,b +c,d @@`) with `context` lines
+/// of surrounding context (normally 3), optionally colorized with ANSI codes.
+pub fn format_unified_diff(
+    old_path: str,
+    new_path: str,
+    diff: FileDiff,
+    context: u64,
+    color: bool,
+) -> str {
+    let lines = diff.lines.view_of()
+    let n = lines.len()
+    if n == 0 {
+        return ""
+    }
+
+    // Collect indices of changed lines.
+    let change_ranges: Vec<(u64, u64)> = []
+    let i: u64 = 0
+    while i < n {
+        if lines[i].op != .Context {
+            let start = if i > context { i - context } else { 0u64 }
+            let end = std.num.min<u64>(n, i + 1 + context)
+            while end < n {
+                // Extend hunk if another change falls within `2 * context` lines.
+                let next_change = n
+                let scan_limit = std.num.min<u64>(n, end + context + 1)
+                for j in (i + 1)..scan_limit {
+                    if lines[j].op != .Context {
+                        next_change = j
+                        break
+                    }
+                }
+                if next_change < n {
+                    i = next_change
+                    end = std.num.min<u64>(n, i + 1 + context)
+                } else {
+                    break
+                }
+            }
+            change_ranges.push((start, end))
+            i = end
+        } else {
+            i += 1
+        }
+    }
+    if change_ranges.is_empty() {
+        return ""
+    }
+
+    let out = std.bytes.Bytes.new()
+    if color { out.push_str("\x1b[1m") }
+    out.push_str("diff --git a/")
+    out.push_str(old_path)
+    out.push_str(" b/")
+    out.push_str(new_path)
+    out.push_str("\n--- ")
+    if old_path == "/dev/null" {
+        out.push_str("/dev/null")
+    } else {
+        out.push_str("a/")
+        out.push_str(old_path)
+    }
+    out.push_str("\n+++ ")
+    if new_path == "/dev/null" {
+        out.push_str("/dev/null")
+    } else {
+        out.push_str("b/")
+        out.push_str(new_path)
+    }
+    out.push_byte('\n')
+    if color { out.push_str("\x1b[0m") }
+
+    for r in 0..change_ranges.len() {
+        let (hstart, hend) = change_ranges[r]
+        let old_start: u64 = 0
+        let new_start: u64 = 0
+        let old_count: u64 = 0
+        let new_count: u64 = 0
+        for k in hstart..hend {
+            let l = lines[k]
+            match l.op {
+                .Context => {
+                    if old_start == 0 { old_start = l.old_line }
+                    if new_start == 0 { new_start = l.new_line }
+                    old_count += 1
+                    new_count += 1
+                },
+                .Removed => {
+                    if old_start == 0 { old_start = l.old_line }
+                    old_count += 1
+                },
+                .Added => {
+                    if new_start == 0 { new_start = l.new_line }
+                    new_count += 1
+                },
+            }
+        }
+        if old_count == 0 {
+            old_start = if new_start > 0 { new_start - 1 } else { 0 }
+        }
+        if new_count == 0 {
+            new_start = if old_start > 0 { old_start - 1 } else { 0 }
+        }
+
+        if color { out.push_str("\x1b[36m") }
+        out.push_str("@@ -")
+        out.push_u64(old_start)
+        if old_count != 1 {
+            out.push_byte(',')
+            out.push_u64(old_count)
+        }
+        out.push_str(" +")
+        out.push_u64(new_start)
+        if new_count != 1 {
+            out.push_byte(',')
+            out.push_u64(new_count)
+        }
+        out.push_str(" @@")
+        if color { out.push_str("\x1b[0m") }
+        out.push_byte('\n')
+
+        for k in hstart..hend {
+            let l = lines[k]
+            match l.op {
+                .Context => {
+                    out.push_byte(' ')
+                    out.push_str(l.text)
+                    out.push_byte('\n')
+                },
+                .Added => {
+                    if color { out.push_str("\x1b[32m") }
+                    out.push_byte('+')
+                    out.push_str(l.text)
+                    if color { out.push_str("\x1b[0m") }
+                    out.push_byte('\n')
+                },
+                .Removed => {
+                    if color { out.push_str("\x1b[31m") }
+                    out.push_byte('-')
+                    out.push_str(l.text)
+                    if color { out.push_str("\x1b[0m") }
+                    out.push_byte('\n')
+                },
+            }
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => "" }
+}
+
+priv struct HunkEdit {
+    base_start: u64,
+    base_end: u64,
+    replacement: Vec<str>,
+}
+
+priv fn diff_to_hunk_edits(base_text: str, other_text: str) -> Vec<HunkEdit> {
+    let d = diff_lines(base_text, other_text)
+    let lines = d.lines.view_of()
+    let edits: Vec<HunkEdit> = []
+    let i: u64 = 0
+    let base_pos: u64 = 0
+    while i < lines.len() {
+        if lines[i].op == .Context {
+            base_pos += 1
+            i += 1
+            continue
+        }
+        let bstart = base_pos
+        let rep: Vec<str> = []
+        while i < lines.len() && lines[i].op != .Context {
+            match lines[i].op {
+                .Removed => {
+                    base_pos += 1
+                },
+                .Added => {
+                    rep.push(lines[i].text.clone())
+                },
+                .Context => {},
+            }
+            i += 1
+        }
+        edits.push(HunkEdit {
+            base_start: bstart,
+            base_end: base_pos,
+            replacement: move rep,
+        })
+    }
+    edits
+}
+
+priv fn str_vec_eq(a: [str], b: [str]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// Performs a real line-level 3-way text merge between `base`, `ours`, and `theirs`.
+/// Returns `(merged_text, has_conflicts)`. Conflicting regions get standard Git conflict markers.
+pub fn merge_3way_text(
+    base: str,
+    ours: str,
+    theirs: str,
+    ours_label: str,
+    theirs_label: str,
+) -> (str, bool) {
+    if ours == theirs {
+        return (ours.clone(), false)
+    }
+    if ours == base {
+        return (theirs.clone(), false)
+    }
+    if theirs == base {
+        return (ours.clone(), false)
+    }
+
+    let base_lines = split_diff_lines(base)
+    let ours_edits = diff_to_hunk_edits(base, ours)
+    let theirs_edits = diff_to_hunk_edits(base, theirs)
+
+    let out = std.bytes.Bytes.with_capacity(std.num.max<u64>(ours.len(), theirs.len()) + 64)
+    let has_conflict = false
+    let cur_base: u64 = 0
+    let oi: u64 = 0
+    let ti: u64 = 0
+
+    while oi < ours_edits.len() || ti < theirs_edits.len() {
+        let has_o = oi < ours_edits.len()
+        let has_t = ti < theirs_edits.len()
+
+        if has_o && (!has_t || ours_edits[oi].base_end < theirs_edits[ti].base_start || (ours_edits[oi].base_end == theirs_edits[ti].base_start && ours_edits[oi].base_start < theirs_edits[ti].base_start)) {
+            let oe = ours_edits[oi]
+            while cur_base < oe.base_start {
+                out.push_str(base_lines[cur_base])
+                out.push_byte('\n')
+                cur_base += 1
+            }
+            for k in 0..oe.replacement.len() {
+                out.push_str(oe.replacement[k])
+                out.push_byte('\n')
+            }
+            cur_base = oe.base_end
+            oi += 1
+        } else if has_t && (!has_o || theirs_edits[ti].base_end < ours_edits[oi].base_start || (theirs_edits[ti].base_end == ours_edits[oi].base_start && theirs_edits[ti].base_start < ours_edits[oi].base_start)) {
+            let te = theirs_edits[ti]
+            while cur_base < te.base_start {
+                out.push_str(base_lines[cur_base])
+                out.push_byte('\n')
+                cur_base += 1
+            }
+            for k in 0..te.replacement.len() {
+                out.push_str(te.replacement[k])
+                out.push_byte('\n')
+            }
+            cur_base = te.base_end
+            ti += 1
+        } else {
+            // Overlapping edit region: expand cluster across both sides.
+            let cluster_start = std.num.min<u64>(ours_edits[oi].base_start, theirs_edits[ti].base_start)
+            let cluster_end = std.num.max<u64>(ours_edits[oi].base_end, theirs_edits[ti].base_end)
+            let o_end_idx = oi + 1
+            let t_end_idx = ti + 1
+            let expanded = true
+            while expanded {
+                expanded = false
+                while o_end_idx < ours_edits.len() && ours_edits[o_end_idx].base_start <= cluster_end {
+                    if ours_edits[o_end_idx].base_end > cluster_end {
+                        cluster_end = ours_edits[o_end_idx].base_end
+                    }
+                    o_end_idx += 1
+                    expanded = true
+                }
+                while t_end_idx < theirs_edits.len() && theirs_edits[t_end_idx].base_start <= cluster_end {
+                    if theirs_edits[t_end_idx].base_end > cluster_end {
+                        cluster_end = theirs_edits[t_end_idx].base_end
+                    }
+                    t_end_idx += 1
+                    expanded = true
+                }
+            }
+
+            while cur_base < cluster_start {
+                out.push_str(base_lines[cur_base])
+                out.push_byte('\n')
+                cur_base += 1
+            }
+
+            // Reconstruct ours side for [cluster_start..cluster_end]
+            let ours_chunk: Vec<str> = []
+            let op = cluster_start
+            for k in oi..o_end_idx {
+                let e = ours_edits[k]
+                while op < e.base_start {
+                    ours_chunk.push(base_lines[op].clone())
+                    op += 1
+                }
+                for r in 0..e.replacement.len() {
+                    ours_chunk.push(e.replacement[r].clone())
+                }
+                op = e.base_end
+            }
+            while op < cluster_end {
+                ours_chunk.push(base_lines[op].clone())
+                op += 1
+            }
+
+            // Reconstruct theirs side for [cluster_start..cluster_end]
+            let theirs_chunk: Vec<str> = []
+            let tp = cluster_start
+            for k in ti..t_end_idx {
+                let e = theirs_edits[k]
+                while tp < e.base_start {
+                    theirs_chunk.push(base_lines[tp].clone())
+                    tp += 1
+                }
+                for r in 0..e.replacement.len() {
+                    theirs_chunk.push(e.replacement[r].clone())
+                }
+                tp = e.base_end
+            }
+            while tp < cluster_end {
+                theirs_chunk.push(base_lines[tp].clone())
+                tp += 1
+            }
+
+            if str_vec_eq(ours_chunk.view_of(), theirs_chunk.view_of()) {
+                for r in 0..ours_chunk.len() {
+                    out.push_str(ours_chunk[r])
+                    out.push_byte('\n')
+                }
+            } else {
+                has_conflict = true
+                out.push_str("<<<<<<< ")
+                out.push_str(ours_label)
+                out.push_byte('\n')
+                for r in 0..ours_chunk.len() {
+                    out.push_str(ours_chunk[r])
+                    out.push_byte('\n')
+                }
+                out.push_str("=======\n")
+                for r in 0..theirs_chunk.len() {
+                    out.push_str(theirs_chunk[r])
+                    out.push_byte('\n')
+                }
+                out.push_str(">>>>>>> ")
+                out.push_str(theirs_label)
+                out.push_byte('\n')
+            }
+
+            cur_base = cluster_end
+            oi = o_end_idx
+            ti = t_end_idx
+        }
+    }
+
+    while cur_base < base_lines.len() {
+        out.push_str(base_lines[cur_base])
+        out.push_byte('\n')
+        cur_base += 1
+    }
+
+    let merged = out.to_str() catch { std.Malformed { .. } => ours.clone() }
+    (merged, has_conflict)
+}

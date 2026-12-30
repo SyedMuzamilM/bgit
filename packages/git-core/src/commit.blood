@@ -1,0 +1,168 @@
+namespace git.core
+
+@derive(Eq, Show)
+pub struct Signature {
+    pub name: str,
+    pub email: str,
+    pub timestamp: i64,
+    pub tz: str,
+}
+
+@derive(Eq, Show)
+pub struct Commit {
+    pub tree: Oid,
+    pub parents: Vec<Oid>,
+    pub author: Signature,
+    pub committer: Signature,
+    pub message: str,
+}
+
+pub fn Commit.subject(c: Commit) -> str {
+    let msg = c.message
+    let n = msg.len()
+    let end: u64 = n
+    for i in 0..n {
+        if msg.byte(i) == '\n' {
+            end = i
+            break
+        }
+    }
+    msg[0..end].trim()
+}
+
+priv fn parse_signature(value: str, base_off: u64) -> Signature fails { std.Malformed } {
+    let n = value.len()
+    // Find '<' and '>' enclosing the email; scan from the end so names may contain arbitrary chars.
+    let found_gt = false
+    let gt: u64 = 0
+    let idx = n
+    while idx > 0 {
+        idx -= 1
+        if value.byte(idx) == '>' {
+            gt = idx
+            found_gt = true
+            break
+        }
+    }
+    if !found_gt {
+        fail std.Malformed { at: base_off }
+    }
+    let found_lt = false
+    let lt: u64 = 0
+    let j = gt
+    while j > 0 {
+        j -= 1
+        if value.byte(j) == '<' {
+            lt = j
+            found_lt = true
+            break
+        }
+    }
+    if !found_lt {
+        fail std.Malformed { at: base_off }
+    }
+    let name_end = lt
+    if name_end > 0 && value.byte(name_end - 1) == ' ' {
+        name_end -= 1
+    }
+    let name = value[0..name_end].clone()
+    let email = value[(lt + 1)..gt].clone()
+    let rest = value[(gt + 1)..n].trim()
+    let sp_idx = rest.find(" ") catch { NotFound { .. } => fail std.Malformed { at: base_off + gt + 1 } }
+    let ts_str = rest[0..sp_idx].trim()
+    let tz = rest[(sp_idx + 1)..rest.len()].trim()
+    let timestamp = std.num.parse_i64(ts_str) catch { _ => fail std.Malformed { at: base_off + gt + 1 } }
+    Signature { name, email, timestamp, tz }
+}
+
+priv fn push_signature(line_prefix: str, sig: Signature, mut out: std.bytes.Bytes) {
+    out.push_str(line_prefix)
+    out.push_str(sig.name)
+    out.push_str(" <")
+    out.push_str(sig.email)
+    out.push_str("> ")
+    out.push_i64(sig.timestamp)
+    out.push_byte(' ')
+    out.push_str(sig.tz)
+    out.push_byte('\n')
+}
+
+pub fn parse_commit(payload: [u8]) -> Commit fails { std.Malformed } {
+    let text = std.text.from_utf8_slice(payload) catch { std.Malformed { at } => fail std.Malformed { at } }
+    let n = text.len()
+    let header_end = n
+    let msg_start = n
+    let found_sep = false
+    if n >= 2 {
+        for i in 0..(n - 1) {
+            if text.byte(i) == '\n' && text.byte(i + 1) == '\n' {
+                header_end = i
+                msg_start = i + 2
+                found_sep = true
+                break
+            }
+        }
+    }
+    let _ = found_sep
+    let has_tree = false
+    let tree = Oid.zero()
+    let parents: Vec<Oid> = []
+    let has_author = false
+    let author = Signature { name: "", email: "", timestamp: 0, tz: "+0000" }
+    let has_committer = false
+    let committer = Signature { name: "", email: "", timestamp: 0, tz: "+0000" }
+
+    let pos: u64 = 0
+    while pos < header_end {
+        let line_end = header_end
+        for i in pos..header_end {
+            if text.byte(i) == '\n' {
+                line_end = i
+                break
+            }
+        }
+        let line = text[pos..line_end]
+        if line.len() > 0 && line.byte(0) == ' ' {
+            // Continuation line (e.g. gpgsig) — skip.
+            pos = if line_end < header_end { line_end + 1 } else { header_end }
+            continue
+        }
+        if line.starts_with("tree ") {
+            tree = Oid.from_hex(line[5..line.len()]) catch { std.Malformed { .. } => fail std.Malformed { at: pos + 5 } }
+            has_tree = true
+        } else if line.starts_with("parent ") {
+            let p = Oid.from_hex(line[7..line.len()]) catch { std.Malformed { .. } => fail std.Malformed { at: pos + 7 } }
+            parents.push(p)
+        } else if line.starts_with("author ") {
+            author = parse_signature(line[7..line.len()], pos + 7)?
+            has_author = true
+        } else if line.starts_with("committer ") {
+            committer = parse_signature(line[10..line.len()], pos + 10)?
+            has_committer = true
+        }
+        pos = if line_end < header_end { line_end + 1 } else { header_end }
+    }
+
+    if !has_tree || !has_author || !has_committer {
+        fail std.Malformed { at: 0 }
+    }
+    let message = if msg_start <= n { text[msg_start..n].clone() } else { "" }
+    Commit { tree, parents, author, committer, message }
+}
+
+pub fn encode_commit(c: Commit) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str("tree ")
+    out.push_str(c.tree.to_hex())
+    out.push_byte('\n')
+    for i in 0..c.parents.len() {
+        out.push_str("parent ")
+        out.push_str(c.parents[i].to_hex())
+        out.push_byte('\n')
+    }
+    push_signature("author ", c.author, mut out)
+    push_signature("committer ", c.committer, mut out)
+    out.push_byte('\n')
+    out.push_str(c.message)
+    std.bytes.Bytes.into_vec(move out)
+}

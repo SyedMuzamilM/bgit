@@ -1,0 +1,129 @@
+namespace forge.ssr
+
+priv fn link_to(url: str, label: str, cls: str) -> spark.core.VNode {
+    spark.core.el("a", [spark.core.attr("href", url), spark.core.attr("class", cls)], [], [spark.core.text(label)])
+}
+
+priv fn field(label: str, key: str, value: str, hint: str) -> spark.core.VNode {
+    spark.core.el("label", [], [], [
+        spark.core.text(label),
+        spark.core.el("input", [
+            spark.core.attr("class", "input"), spark.core.attr("name", key),
+            spark.core.attr("value", value), spark.core.attr("placeholder", hint),
+            spark.core.attr("required", "required"),
+        ], [], []),
+    ])
+}
+
+priv fn note(label: str, key: str) -> spark.core.VNode {
+    spark.core.el("label", [], [], [
+        spark.core.text(label),
+        spark.core.el("textarea", [spark.core.attr("class", "textarea"), spark.core.attr("name", key)], [], []),
+    ])
+}
+
+priv fn editor(url: str, submit: str, move fields: Vec<spark.core.VNode>) -> spark.core.VNode {
+    fields.push(spark.core.el("button", [spark.core.attr("class", "btn btn-primary")], [], [spark.core.text(submit)]))
+    spark.core.el("form", [
+        spark.core.attr("class", "composer"), spark.core.attr("method", "post"), spark.core.attr("action", url),
+    ], [], move fields)
+}
+
+priv fn drawer(label: str, move content: spark.core.VNode) -> str {
+    spark.core.render_to_html(spark.core.el("details", [spark.core.attr("class", "drawer")], [], [
+        spark.core.el("summary", [], [], [spark.core.text(label)]), move content,
+    ]))
+}
+
+pub fn new_repository() -> Vec<u8> {
+    let b = HtmlBuf.with_capacity(4096)
+    push_doc_head(mut b, "New repository")
+    b.push_raw("<section class='create'><h1>Create a new repository</h1><p>Public repository with a README and an initial commit on main.</p>")
+    let fields: Vec<spark.core.VNode> = [
+        spark.core.div("pair", [field("Owner", "owner", "blood", ""), field("Repository name", "name", "", "my-project")]),
+        note("Description (optional)", "description"),
+        spark.core.div("form-actions", [
+            spark.core.el("button", [spark.core.attr("class", "btn btn-primary")], [], [spark.core.text("Create repository")]),
+            link_to("/", "Cancel", "btn-ghost"),
+        ]),
+    ]
+    b.push_raw(spark.core.render_to_html(spark.core.el("form", [
+        spark.core.attr("class", "composer"), spark.core.attr("method", "post"), spark.core.attr("action", "/repos"),
+    ], [], move fields)))
+    b.push_raw("</section></main></body></html>")
+    b.finish_bytes()
+}
+
+priv fn discussion(repo: RepoCard, pull: bool) -> str {
+    let fields: Vec<spark.core.VNode> = []
+    if pull {
+        fields.push(spark.core.div("pair", [
+            field("Source branch", "source_branch", "", "feature"),
+            field("Target branch", "target_branch", repo.default_branch, ""),
+        ]))
+    }
+    fields.push(field("Title", "title", "", if pull { "Summarize the changes" } else { "What needs attention?" }))
+    fields.push(note("Description", "body"))
+    let path = if pull { "pulls" } else { "issues" }
+    let label = if pull { "New pull request" } else { "New issue" }
+    let submit = if pull { "Open pull request" } else { "Create issue" }
+    drawer(label, editor("/${repo.owner}/${repo.name}/$path", submit, move fields))
+}
+
+priv fn cmd_row(cmd: str) -> spark.core.VNode {
+    spark.core.div("cmd-row", [
+        spark.core.span("command", cmd.clone()),
+        spark.core.el("button", [
+            spark.core.attr("type", "button"),
+            spark.core.attr("class", "cmd-copy"),
+            spark.core.attr("onclick", "navigator.clipboard&&navigator.clipboard.writeText(this.previousElementSibling.textContent);this.textContent='Copied';setTimeout(()=>this.textContent='Copy',1200)"),
+        ], [], [spark.core.text("Copy")]),
+    ])
+}
+
+priv fn git_tools(base: str, branch: str, head: str, url: str) -> str {
+    let items: Vec<spark.core.VNode> = []
+    items.push(spark.core.span("", "Clone into a new directory"))
+    items.push(cmd_row("git clone $url"))
+    items.push(spark.core.span("", "Sync changes from your local checkout"))
+    items.push(cmd_row("git pull --ff-only"))
+    items.push(cmd_row("git push -u origin HEAD"))
+    let commands = drawer("Clone, pull & push", spark.core.div("composer", move items))
+    if head.is_empty() { return commands }
+    let add = drawer("Add file", editor("$base/commit", "Commit new file", [
+        spark.core.span("", "New file at the root of $branch"),
+        spark.core.el("input", [spark.core.attr("type", "hidden"), spark.core.attr("name", "head"), spark.core.attr("value", head)], [], []),
+        spark.core.el("input", [spark.core.attr("type", "hidden"), spark.core.attr("name", "branch"), spark.core.attr("value", branch)], [], []),
+        field("File name", "filename", "", "notes.md"), note("Contents", "content"),
+        field("Commit message", "message", "", "Add notes"),
+    ]))
+    "$commands$add"
+}
+
+priv fn plural(n: u64, singular: str, many: str) -> str {
+    if n == 1u64 { "$n $singular" } else { "$n $many" }
+}
+
+priv fn directory(repos: [RepoCard]) -> str {
+    let rows: Vec<spark.core.VNode> = []
+    for i in 0..repos.len() {
+        let r = repos[i]
+        let base = "/${r.owner}/${r.name}"
+        rows.push(spark.core.div("project", [
+            spark.core.div("identity", [
+                link_to(base, "${r.owner} / ${r.name}", "project-name"),
+                spark.core.span("summary", r.description),
+                spark.core.div("links", [
+                    link_to("$base/commits/${r.default_branch}", plural(r.commit_count, "commit", "commits"), ""),
+                    link_to("$base/issues", plural(r.open_issues, "issue", "issues"), ""),
+                    link_to("$base/pulls", plural(r.open_prs, "pull request", "pull requests"), ""),
+                ]),
+            ]),
+            spark.core.div("tip", [
+                link_to("$base/branches", r.default_branch, "branch-name"),
+                link_to("$base/commits/${r.default_branch}", r.head_short_oid, "mono"),
+            ]),
+        ]))
+    }
+    spark.core.render_to_html(spark.core.div("directory", move rows))
+}

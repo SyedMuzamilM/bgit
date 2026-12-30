@@ -1,0 +1,156 @@
+namespace git.odb
+
+pub struct Repo {
+    pub git_dir: str,
+    pub work_dir: Option<str>,
+    pub bare: bool,
+}
+
+priv fn strip_trailing_slashes(path: str) -> str {
+    let end = path.len()
+    while end > 1 && path.byte(end - 1) == '/' {
+        end -= 1
+    }
+    if end == path.len() {
+        path.clone()
+    } else {
+        path[0..end].clone()
+    }
+}
+
+priv fn init_git_dir(git_dir: str, bare: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.join(git_dir, "objects/pack"))?
+    std.sys.Fs.make_dir_all(std.path.join(git_dir, "objects/info"))?
+    std.sys.Fs.make_dir_all(std.path.join(git_dir, "refs/heads"))?
+    std.sys.Fs.make_dir_all(std.path.join(git_dir, "refs/tags"))?
+    std.sys.Fs.make_dir_all(std.path.join(git_dir, "info"))?
+
+    let head = std.bytes.of_str("ref: refs/heads/main\n")
+    std.sys.Fs.write_atomic(std.path.join(git_dir, "HEAD"), head.view_of())?
+
+    let bare_val = if bare { "true" } else { "false" }
+    let cfg = "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = ${bare_val}\n"
+    let cfg_bytes = std.bytes.of_str(cfg)
+    std.sys.Fs.write_atomic(std.path.join(git_dir, "config"), cfg_bytes.view_of())?
+}
+
+pub fn Repo.init_bare(path: str) -> Repo needs { std.sys.Fs } fails { std.sys.IoError } {
+    let git_dir = strip_trailing_slashes(path)
+    init_git_dir(git_dir, true)?
+    Repo {
+        git_dir,
+        work_dir: .None,
+        bare: true,
+    }
+}
+
+pub fn Repo.init(path: str) -> Repo needs { std.sys.Fs } fails { std.sys.IoError } {
+    let work_dir = strip_trailing_slashes(path)
+    let git_dir = std.path.join(work_dir, ".git")
+    init_git_dir(git_dir, false)?
+    Repo {
+        git_dir,
+        work_dir: .Some(work_dir),
+        bare: false,
+    }
+}
+
+/// Resolves a `.git` path (either a directory or a `gitdir: ...` pointer file used by worktrees/submodules).
+priv fn resolve_dot_git(base_dir: str, dot_git_path: str) -> Option<str> needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat(dot_git_path) catch { std.sys.IoError { .. } => return .None }
+    if st.kind == .Dir {
+        let head = std.path.join(dot_git_path, "HEAD")
+        let ok = std.sys.Fs.exists(head) catch { std.sys.IoError { .. } => false }
+        if ok {
+            return .Some(dot_git_path.clone())
+        }
+        return .None
+    }
+    if st.kind == .File {
+        let text = std.sys.Fs.read_text(dot_git_path) catch {
+            std.sys.IoError { .. } => return .None,
+            std.Malformed { .. } => return .None,
+        }
+        let trimmed = text.trim()
+        if trimmed.starts_with("gitdir:") {
+            let target = trimmed[7..trimmed.len()].trim()
+            if target.is_empty() {
+                return .None
+            }
+            let resolved = if target.starts_with("/") {
+                target.clone()
+            } else {
+                std.path.normalize(std.path.join(base_dir, target))
+            }
+            let head = std.path.join(resolved, "HEAD")
+            let ok = std.sys.Fs.exists(head) catch { std.sys.IoError { .. } => false }
+            if ok {
+                return .Some(resolved)
+            }
+        }
+    }
+    .None
+}
+
+pub fn Repo.open(path: str) -> Repo needs { std.sys.Fs } fails { std.sys.IoError } {
+    let clean = strip_trailing_slashes(path)
+    let bare_head = std.path.join(clean, "HEAD")
+    if std.sys.Fs.exists(bare_head)? {
+        return Repo {
+            git_dir: clean,
+            work_dir: .None,
+            bare: true,
+        }
+    }
+    let dot_git = std.path.join(clean, ".git")
+    if resolve_dot_git(clean, dot_git) is .Some(git_dir) {
+        return Repo {
+            git_dir,
+            work_dir: .Some(clean),
+            bare: false,
+        }
+    }
+    fail std.sys.IoError { kind: .NotFound, path: clean }
+}
+
+/// Discovers the enclosing Git repository by walking up parent directories from `start_path`,
+/// matching real `git` behavior (supports `.git` directories, `.git` gitdir files, and bare repos).
+pub fn Repo.discover(start_path: str) -> Repo needs { std.sys.Fs } fails { std.sys.IoError } {
+    let resolved = std.sys.Fs.resolve(start_path) catch {
+        std.sys.IoError { .. } => strip_trailing_slashes(start_path),
+    }
+    let cur = strip_trailing_slashes(resolved)
+    for _ in 0..64 {
+        let dot_git = std.path.join(cur, ".git")
+        if resolve_dot_git(cur, dot_git) is .Some(git_dir) {
+            return Repo {
+                git_dir,
+                work_dir: .Some(cur),
+                bare: false,
+            }
+        }
+        let head = std.path.join(cur, "HEAD")
+        let objs = std.path.join(cur, "objects")
+        let is_bare = (std.sys.Fs.exists(head) catch { std.sys.IoError { .. } => false })
+            && (std.sys.Fs.exists(objs) catch { std.sys.IoError { .. } => false })
+        if is_bare {
+            return Repo {
+                git_dir: cur,
+                work_dir: .None,
+                bare: true,
+            }
+        }
+        let parent_opt: Option<str> = try {
+            .Some(std.path.parent(cur)?)
+        } catch {
+            NotFound { .. } => .None,
+        }
+        let .Some(parent) = parent_opt else { break }
+        let pclean = strip_trailing_slashes(parent)
+        if pclean == cur {
+            break
+        }
+        cur = pclean
+    }
+    fail std.sys.IoError { kind: .NotFound, path: start_path.clone() }
+}

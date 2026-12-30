@@ -1,0 +1,87 @@
+namespace forge
+
+priv const DEFAULT_PORT: u16 = 8080u16
+priv const DEFAULT_DATA_DIR: str = "./.bloodgit-data"
+priv const DEFAULT_SHARDS: u64 = 4u64
+priv const CACHE_MAX_ENTRIES: u64 = 4096u64
+priv const CACHE_MAX_BYTES: u64 = 67_108_864u64
+
+priv fn write_line(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out(std.bytes.of_str(s).view_of()) ?? ()
+}
+
+pub fn main() -> u8 {
+    let ok: bool = try {
+        provide { std.sys.Host, std.tasks.PoolTasks } {
+            let args = std.os.args()
+            let port: u16 = if args.len() > 0 {
+                let p = std.num.parse_u64(args[0]) catch { _ => DEFAULT_PORT.to_u64() }
+                if p > 0 && p <= 65535 { p.to_u16() } else { DEFAULT_PORT }
+            } else {
+                DEFAULT_PORT
+            }
+            let data_dir: str = if args.len() > 1 && !args[1].is_empty() {
+                args[1].clone()
+            } else {
+                DEFAULT_DATA_DIR
+            }
+            let shards: u64 = if args.len() > 2 {
+                let s = std.num.parse_u64(args[2]) catch { _ => DEFAULT_SHARDS }
+                if s > 0 { s } else { 1u64 }
+            } else {
+                DEFAULT_SHARDS
+            }
+
+            let start_ns = std.sys.Clock.now()
+            let wall_ns = std.time.wall_ns()
+            let now_ms: u64 = if wall_ns > 0i64 { (wall_ns / 1_000_000i64).to_u64() } else { 1_766_480_000_000u64 }
+            let meta_dir = std.path.join(data_dir, "meta")
+            let raw_store = forge.db.ForgeStore.open(meta_dir, 0x736f6d6570736575u64, 0x646f72616e646f6du64)?
+            let store = std.sync.Shared.new_mutex(move raw_store)
+            defer std.sync.Shared.release_mutex(move store)
+
+            let cache = cache_new(
+                CACHE_MAX_ENTRIES,
+                CACHE_MAX_BYTES,
+                0x6c7967656e657261u64,
+                0x7465646279746573u64,
+            )
+            defer std.sync.Shared.release_mutex(move cache)
+
+            let head_oid = seed_demo_repo_shared(data_dir, store, now_ms)?
+            let base_url = "http://127.0.0.1:$port"
+            let cfg_shared = std.sync.Shared.new<ForgeConfig>(ForgeConfig.new(data_dir, base_url, start_ns))
+            defer std.sync.Shared.release<ForgeConfig>(move cfg_shared)
+
+            let metrics = forge.http.LiveMetrics.new_shared(start_ns)
+            defer forge.http.LiveMetrics.release_shared(move metrics)
+
+            write_line("BloodGit Forge v0.1\n")
+            write_line("  Web UI : $base_url/\n")
+            write_line("  Clone  : git clone $base_url/blood/hello.git\n")
+            write_line("  HEAD   : ${head_oid.short_hex()}\n")
+            write_line("  Data   : $data_dir ($shards shard(s))\n")
+
+            let srv_cfg = forge.http.ServerConfig.default_on(port)
+            let final_cfg = forge.http.ServerConfig {
+                port: srv_cfg.port,
+                shards: shards,
+                backlog: srv_cfg.backlog,
+                max_conns_per_shard: srv_cfg.max_conns_per_shard,
+                read_buf_size: srv_cfg.read_buf_size,
+                max_body_bytes: srv_cfg.max_body_bytes,
+            }
+
+            provide {
+                forge.http.Metrics.Live(metrics),
+                ForgeApp(cfg_shared, store, cache),
+            } {
+                forge.http.serve(final_cfg)?
+            }
+            true
+        }
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if ok { 0u8 } else { 1u8 }
+}

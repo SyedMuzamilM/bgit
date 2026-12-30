@@ -1,0 +1,86 @@
+namespace forge.db
+
+@derive(std.Json, Eq, Show)
+pub struct RepoRecord {
+    pub owner: str,
+    pub name: str,
+    pub description: str,
+    pub default_branch: str,
+    pub stars: u64,
+    pub open_issues: u64,
+    pub open_prs: u64,
+    pub created_at_ms: u64,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct IssueRecord {
+    pub id: u64,
+    pub repo_key: str,
+    pub number: u64,
+    pub title: str,
+    pub body: str,
+    pub author: str,
+    pub state: str,
+    pub created_at_ms: u64,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct PrRecord {
+    pub id: u64,
+    pub repo_key: str,
+    pub number: u64,
+    pub title: str,
+    pub body: str,
+    pub author: str,
+    pub source_branch: str,
+    pub target_branch: str,
+    pub state: str,
+    pub created_at_ms: u64,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CommentRecord {
+    pub id: u64,
+    pub repo_key: str,
+    pub target_kind: str,
+    pub target_number: u64,
+    pub author: str,
+    pub body: str,
+    pub created_at_ms: u64,
+}
+
+pub fn make_repo_key(owner: str, name: str) -> str {
+    "$owner/$name"
+}
+
+priv fn make_comment_key(repo_key: str, target_kind: str, target_number: u64) -> str {
+    "$repo_key:$target_kind:$target_number"
+}
+
+@derive(std.Json)
+priv enum WalEntry {
+    CreateRepo { repo: RepoRecord },
+    StarRepo { owner: str, name: str },
+    CreateIssue { issue: IssueRecord },
+    SetIssueState { repo_key: str, number: u64, state: str },
+    CreatePr { pr: PrRecord },
+    SetPrState { repo_key: str, number: u64, state: str },
+    AddComment { comment: CommentRecord },
+    UpsertUser { user: UserRecord },
+    CreateOrg { org: OrgRecord },
+    AddOrgMember { member: OrgMember },
+    CreateTeam { team: TeamRecord },
+    UpdateRepoSettings { settings: RepoSettings },
+    UpdateRepoInfo { owner: str, name: str, description: str, default_branch: str },
+    CreateLabel { label: LabelRecord },
+    DeleteLabel { repo_key: str, name: str },
+    CreateMilestone { milestone: MilestoneRecord },
+    SetMilestoneState { repo_key: str, number: u64, state: str },
+    UpsertIssueMeta { meta: IssueMeta },
+    AddPrReview { review: ReviewRecord },
+    AddInlineComment { comment: InlineCommentRecord },
+    CreateRelease { release: ReleaseRecord },
+    ToggleReaction { reaction: ReactionRecord },
+    UpsertWikiPage { page: WikiPageRecord },
+    RecordActivity { activity: ActivityRecord },
+}

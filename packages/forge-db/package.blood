@@ -1,0 +1,5 @@
+/// Pure-Blood WAL-backed metadata store for repos, issues, pull requests, comments, and stars.
+Package {
+    name: "forge.db"
+    src: "src"
+}

@@ -1,0 +1,871 @@
+namespace forge.db
+
+priv fn make_target_meta_key(repo_key: str, target_kind: str, target_number: u64) -> str {
+    "${repo_key.len()}:$repo_key:${target_kind.len()}:$target_kind:$target_number"
+}
+
+priv fn make_pr_key(repo_key: str, pr_number: u64) -> str {
+    "${repo_key.len()}:$repo_key:$pr_number"
+}
+
+priv fn vec_contains_str(xs: Vec<str>, needle: str) -> bool {
+    for i in 0..xs.len() {
+        if xs[i] == needle {
+            return true
+        }
+    }
+    false
+}
+
+priv fn push_compact_entry(mut buf: std.bytes.Bytes, entry: WalEntry) {
+    buf.push_str(std.json.encode(entry))
+    buf.push_byte('\n')
+}
+
+priv fn apply_upsert_user(mut s: ForgeStore, move user: UserRecord) {
+    let key = user.username.clone()
+    if !s.users.contains_str(key) {
+        s.user_order.push(key.clone())
+    }
+    s.users.insert(move key, move user)
+}
+
+priv fn apply_create_org(mut s: ForgeStore, move org: OrgRecord) {
+    let key = org.slug.clone()
+    if !s.orgs.contains_str(key) {
+        s.org_order.push(key.clone())
+    }
+    s.orgs.insert(move key, move org)
+}
+
+priv fn apply_add_org_member(mut s: ForgeStore, move member: OrgMember) {
+    for i in 0..s.org_members.len() {
+        if s.org_members[i].org_slug == member.org_slug && s.org_members[i].username == member.username {
+            s.org_members[i].role = member.role
+            return
+        }
+    }
+    s.org_members.push(move member)
+}
+
+priv fn apply_create_team(mut s: ForgeStore, move team: TeamRecord) {
+    for i in 0..s.teams.len() {
+        if s.teams[i].org_slug == team.org_slug && s.teams[i].slug == team.slug {
+            s.teams[i] = move team
+            return
+        }
+    }
+    s.teams.push(move team)
+}
+
+priv fn apply_update_repo_settings(mut s: ForgeStore, move settings: RepoSettings) {
+    let key = settings.repo_key.clone()
+    if !s.repo_settings.contains_str(key) {
+        s.repo_settings_order.push(key.clone())
+    }
+    s.repo_settings.insert(move key, move settings)
+}
+
+priv fn apply_update_repo_info(
+    mut s: ForgeStore,
+    owner: str,
+    name: str,
+    move description: str,
+    move default_branch: str,
+) -> Option<RepoRecord> {
+    let key = make_repo_key(owner, name)
+    let .Some(pos) = s.repos.index_of_str_opt(key) else {
+        return .None
+    }
+    s.repos.with_value_mut(pos) { mut r =>
+        r.description = description.clone()
+        r.default_branch = default_branch.clone()
+    }
+    s.repos.get_cloned_str(key)
+}
+
+priv fn apply_create_label(mut s: ForgeStore, move label: LabelRecord) {
+    for i in 0..s.labels.len() {
+        if s.labels[i].repo_key == label.repo_key && s.labels[i].name == label.name {
+            s.labels[i] = move label
+            return
+        }
+    }
+    s.labels.push(move label)
+}
+
+priv fn apply_delete_label(mut s: ForgeStore, repo_key: str, name: str) -> bool {
+    let removed = false
+    let next: Vec<LabelRecord> = []
+    for i in 0..s.labels.len() {
+        if s.labels[i].repo_key == repo_key && s.labels[i].name == name {
+            removed = true
+        } else {
+            next.push(s.labels[i].clone())
+        }
+    }
+    if removed {
+        s.labels = move next
+    }
+    removed
+}
+
+priv fn apply_create_milestone(mut s: ForgeStore, move milestone: MilestoneRecord) {
+    let cur_num = s.next_milestone_num.get_cloned_str(milestone.repo_key) ?? 1
+    if milestone.number >= cur_num {
+        s.next_milestone_num.insert(milestone.repo_key.clone(), milestone.number + 1)
+    }
+    for i in 0..s.milestones.len() {
+        if s.milestones[i].repo_key == milestone.repo_key && s.milestones[i].number == milestone.number {
+            s.milestones[i] = move milestone
+            return
+        }
+    }
+    s.milestones.push(move milestone)
+}
+
+priv fn apply_set_milestone_state(
+    mut s: ForgeStore,
+    repo_key: str,
+    number: u64,
+    move state: str,
+) -> Option<MilestoneRecord> {
+    for i in 0..s.milestones.len() {
+        if s.milestones[i].repo_key == repo_key && s.milestones[i].number == number {
+            s.milestones[i].state = state
+            return .Some(s.milestones[i].clone())
+        }
+    }
+    .None
+}
+
+priv fn apply_upsert_issue_meta(mut s: ForgeStore, move meta: IssueMeta) {
+    let key = make_target_meta_key(meta.repo_key, meta.target_kind, meta.target_number)
+    if !s.issue_metas.contains_str(key) {
+        s.issue_meta_order.push(key.clone())
+    }
+    s.issue_metas.insert(move key, move meta)
+}
+
+priv fn apply_add_pr_review(mut s: ForgeStore, move review: ReviewRecord) {
+    if review.id >= s.next_review_id {
+        s.next_review_id = review.id + 1
+    }
+    let pkey = make_pr_key(review.repo_key, review.pr_number)
+    let idx = s.reviews.len()
+    s.reviews.push(move review)
+    push_index(mut s.review_by_pr, pkey, idx)
+}
+
+priv fn apply_add_inline_comment(mut s: ForgeStore, move comment: InlineCommentRecord) {
+    if comment.id >= s.next_inline_id {
+        s.next_inline_id = comment.id + 1
+    }
+    let pkey = make_pr_key(comment.repo_key, comment.pr_number)
+    let idx = s.inline_comments.len()
+    s.inline_comments.push(move comment)
+    push_index(mut s.inline_by_pr, pkey, idx)
+}
+
+priv fn apply_create_release(mut s: ForgeStore, move release: ReleaseRecord) {
+    if release.id >= s.next_release_id {
+        s.next_release_id = release.id + 1
+    }
+    let repo_key = release.repo_key.clone()
+    let idx = s.releases.len()
+    s.releases.push(move release)
+    push_index(mut s.release_by_repo, repo_key, idx)
+}
+
+priv fn apply_toggle_reaction(mut s: ForgeStore, move reaction: ReactionRecord) -> bool {
+    let removed = false
+    let next: Vec<ReactionRecord> = []
+    for i in 0..s.reactions.len() {
+        let cur = s.reactions[i].clone()
+        if cur.repo_key == reaction.repo_key
+            && cur.target_kind == reaction.target_kind
+            && cur.target_number == reaction.target_number
+            && cur.emoji == reaction.emoji
+            && cur.author == reaction.author {
+            removed = true
+        } else {
+            next.push(move cur)
+        }
+    }
+    if removed {
+        s.reactions = move next
+        return false
+    }
+    s.reactions.push(move reaction)
+    true
+}
+
+priv fn apply_upsert_wiki_page(mut s: ForgeStore, move page: WikiPageRecord) {
+    for i in 0..s.wiki_pages.len() {
+        if s.wiki_pages[i].repo_key == page.repo_key && s.wiki_pages[i].slug == page.slug {
+            s.wiki_pages[i] = move page
+            return
+        }
+    }
+    s.wiki_pages.push(move page)
+}
+
+priv fn apply_record_activity(mut s: ForgeStore, move activity: ActivityRecord) {
+    if activity.id >= s.next_activity_id {
+        s.next_activity_id = activity.id + 1
+    }
+    s.activities.push(move activity)
+}
+
+priv fn append_github_compact_entries(s: ForgeStore, mut buf: std.bytes.Bytes) -> u64 {
+    let count: u64 = 0
+    for i in 0..s.user_order.len() {
+        if s.users.get_cloned_str(s.user_order[i]) is .Some(u) {
+            push_compact_entry(mut buf, .UpsertUser { user: move u })
+            count += 1
+        }
+    }
+    for i in 0..s.org_order.len() {
+        if s.orgs.get_cloned_str(s.org_order[i]) is .Some(o) {
+            push_compact_entry(mut buf, .CreateOrg { org: move o })
+            count += 1
+        }
+    }
+    for i in 0..s.org_members.len() {
+        push_compact_entry(mut buf, .AddOrgMember { member: s.org_members[i].clone() })
+        count += 1
+    }
+    for i in 0..s.teams.len() {
+        push_compact_entry(mut buf, .CreateTeam { team: s.teams[i].clone() })
+        count += 1
+    }
+    for i in 0..s.repo_settings_order.len() {
+        if s.repo_settings.get_cloned_str(s.repo_settings_order[i]) is .Some(rs) {
+            push_compact_entry(mut buf, .UpdateRepoSettings { settings: move rs })
+            count += 1
+        }
+    }
+    for i in 0..s.labels.len() {
+        push_compact_entry(mut buf, .CreateLabel { label: s.labels[i].clone() })
+        count += 1
+    }
+    for i in 0..s.milestones.len() {
+        push_compact_entry(mut buf, .CreateMilestone { milestone: s.milestones[i].clone() })
+        count += 1
+    }
+    for i in 0..s.issue_meta_order.len() {
+        if s.issue_metas.get_cloned_str(s.issue_meta_order[i]) is .Some(m) {
+            push_compact_entry(mut buf, .UpsertIssueMeta { meta: move m })
+            count += 1
+        }
+    }
+    for i in 0..s.reviews.len() {
+        push_compact_entry(mut buf, .AddPrReview { review: s.reviews[i].clone() })
+        count += 1
+    }
+    for i in 0..s.inline_comments.len() {
+        push_compact_entry(mut buf, .AddInlineComment { comment: s.inline_comments[i].clone() })
+        count += 1
+    }
+    for i in 0..s.releases.len() {
+        push_compact_entry(mut buf, .CreateRelease { release: s.releases[i].clone() })
+        count += 1
+    }
+    for i in 0..s.reactions.len() {
+        push_compact_entry(mut buf, .ToggleReaction { reaction: s.reactions[i].clone() })
+        count += 1
+    }
+    for i in 0..s.wiki_pages.len() {
+        push_compact_entry(mut buf, .UpsertWikiPage { page: s.wiki_pages[i].clone() })
+        count += 1
+    }
+    for i in 0..s.activities.len() {
+        push_compact_entry(mut buf, .RecordActivity { activity: s.activities[i].clone() })
+        count += 1
+    }
+    count
+}
+
+priv fn get_or_init_meta(s: ForgeStore, repo_key: str, target_kind: str, target_number: u64) -> IssueMeta {
+    let key = make_target_meta_key(repo_key, target_kind, target_number)
+    if s.issue_metas.get_cloned_str(key) is .Some(existing) {
+        existing
+    } else {
+        IssueMeta {
+            repo_key: repo_key.clone(),
+            target_kind: target_kind.clone(),
+            target_number: target_number,
+            labels: [],
+            assignees: [],
+            milestone_number: .None,
+            draft: false,
+        }
+    }
+}
+
+// --- Users ---
+
+pub fn upsert_user(mut s: ForgeStore, user: UserRecord) -> UserRecord needs { std.sys.Fs } fails { std.sys.IoError } {
+    persist_wal(s, .UpsertUser { user: user.clone() })?
+    apply_upsert_user(mut s, user.clone())
+    user.clone()
+}
+
+pub fn get_user(s: ForgeStore, username: str) -> Option<UserRecord> {
+    s.users.get_cloned_str(username)
+}
+
+pub fn list_users(s: ForgeStore) -> Vec<UserRecord> {
+    let out: Vec<UserRecord> = Vec.with_capacity(s.user_order.len())
+    for i in 0..s.user_order.len() {
+        if s.users.get_cloned_str(s.user_order[i]) is .Some(u) {
+            out.push(move u)
+        }
+    }
+    out
+}
+
+// --- Organizations & Teams ---
+
+pub fn create_org(mut s: ForgeStore, org: OrgRecord) -> OrgRecord needs { std.sys.Fs } fails { std.sys.IoError } {
+    persist_wal(s, .CreateOrg { org: org.clone() })?
+    apply_create_org(mut s, org.clone())
+    org.clone()
+}
+
+pub fn get_org(s: ForgeStore, slug: str) -> Option<OrgRecord> {
+    s.orgs.get_cloned_str(slug)
+}
+
+pub fn list_orgs(s: ForgeStore) -> Vec<OrgRecord> {
+    let out: Vec<OrgRecord> = Vec.with_capacity(s.org_order.len())
+    for i in 0..s.org_order.len() {
+        if s.orgs.get_cloned_str(s.org_order[i]) is .Some(o) {
+            out.push(move o)
+        }
+    }
+    out
+}
+
+pub fn add_org_member(
+    mut s: ForgeStore,
+    org_slug: str,
+    username: str,
+    role: str,
+) -> OrgMember needs { std.sys.Fs } fails { std.sys.IoError } {
+    let member = OrgMember {
+        org_slug: org_slug.clone(),
+        username: username.clone(),
+        role: role.clone(),
+    }
+    persist_wal(s, .AddOrgMember { member: member.clone() })?
+    apply_add_org_member(mut s, member.clone())
+    member
+}
+
+pub fn list_org_members(s: ForgeStore, org_slug: str) -> Vec<OrgMember> {
+    let out: Vec<OrgMember> = []
+    for i in 0..s.org_members.len() {
+        if s.org_members[i].org_slug == org_slug {
+            out.push(s.org_members[i].clone())
+        }
+    }
+    out
+}
+
+pub fn list_user_orgs(s: ForgeStore, username: str) -> Vec<OrgRecord> {
+    let out: Vec<OrgRecord> = []
+    for i in 0..s.org_members.len() {
+        if s.org_members[i].username == username {
+            if s.orgs.get_cloned_str(s.org_members[i].org_slug) is .Some(o) {
+                out.push(move o)
+            }
+        }
+    }
+    out
+}
+
+pub fn create_team(mut s: ForgeStore, team: TeamRecord) -> TeamRecord needs { std.sys.Fs } fails { std.sys.IoError } {
+    persist_wal(s, .CreateTeam { team: team.clone() })?
+    apply_create_team(mut s, team.clone())
+    team.clone()
+}
+
+pub fn list_org_teams(s: ForgeStore, org_slug: str) -> Vec<TeamRecord> {
+    let out: Vec<TeamRecord> = []
+    for i in 0..s.teams.len() {
+        if s.teams[i].org_slug == org_slug {
+            out.push(s.teams[i].clone())
+        }
+    }
+    out
+}
+
+pub fn list_owner_repos(s: ForgeStore, owner: str) -> Vec<RepoRecord> {
+    let out: Vec<RepoRecord> = []
+    for i in 0..s.repo_order.len() {
+        if s.repos.get_view_str(s.repo_order[i]) is .Some(r) {
+            if r.owner == owner {
+                if s.repos.get_cloned_str(s.repo_order[i]) is .Some(owned) {
+                    out.push(move owned)
+                }
+            }
+        }
+    }
+    out
+}
+
+// --- Repo Settings & Metadata ---
+
+pub fn update_repo_settings(
+    mut s: ForgeStore,
+    settings: RepoSettings,
+) -> RepoSettings needs { std.sys.Fs } fails { std.sys.IoError } {
+    persist_wal(s, .UpdateRepoSettings { settings: settings.clone() })?
+    apply_update_repo_settings(mut s, settings.clone())
+    settings.clone()
+}
+
+pub fn get_repo_settings(s: ForgeStore, repo_key: str) -> Option<RepoSettings> {
+    s.repo_settings.get_cloned_str(repo_key)
+}
+
+pub fn update_repo_info(
+    mut s: ForgeStore,
+    owner: str,
+    name: str,
+    description: str,
+    default_branch: str,
+) -> Option<RepoRecord> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let key = make_repo_key(owner, name)
+    if !s.repos.contains_str(key) {
+        return .None
+    }
+    persist_wal(
+        s,
+        .UpdateRepoInfo {
+            owner: owner.clone(),
+            name: name.clone(),
+            description: description.clone(),
+            default_branch: default_branch.clone(),
+        },
+    )?
+    apply_update_repo_info(mut s, owner, name, description.clone(), default_branch.clone())
+}
+
+// --- Labels & Milestones ---
+
+pub fn create_label(
+    mut s: ForgeStore,
+    label: LabelRecord,
+) -> LabelRecord needs { std.sys.Fs } fails { std.sys.IoError } {
+    persist_wal(s, .CreateLabel { label: label.clone() })?
+    apply_create_label(mut s, label.clone())
+    label.clone()
+}
+
+pub fn list_labels(s: ForgeStore, repo_key: str) -> Vec<LabelRecord> {
+    let out: Vec<LabelRecord> = []
+    for i in 0..s.labels.len() {
+        if s.labels[i].repo_key == repo_key {
+            out.push(s.labels[i].clone())
+        }
+    }
+    out
+}
+
+pub fn delete_label(
+    mut s: ForgeStore,
+    repo_key: str,
+    name: str,
+) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let exists = false
+    for i in 0..s.labels.len() {
+        if s.labels[i].repo_key == repo_key && s.labels[i].name == name {
+            exists = true
+            break
+        }
+    }
+    if !exists {
+        return false
+    }
+    persist_wal(s, .DeleteLabel { repo_key: repo_key.clone(), name: name.clone() })?
+    apply_delete_label(mut s, repo_key, name)
+}
+
+pub fn create_milestone(
+    mut s: ForgeStore,
+    repo_key: str,
+    title: str,
+    description: str,
+    due_on: str,
+) -> MilestoneRecord needs { std.sys.Fs } fails { std.sys.IoError } {
+    let number = s.next_milestone_num.get_cloned_str(repo_key) ?? 1
+    let milestone = MilestoneRecord {
+        repo_key: repo_key.clone(),
+        number: number,
+        title: title.clone(),
+        description: description.clone(),
+        due_on: due_on.clone(),
+        state: "open",
+    }
+    persist_wal(s, .CreateMilestone { milestone: milestone.clone() })?
+    apply_create_milestone(mut s, milestone.clone())
+    milestone
+}
+
+pub fn list_milestones(s: ForgeStore, repo_key: str) -> Vec<MilestoneRecord> {
+    let out: Vec<MilestoneRecord> = []
+    for i in 0..s.milestones.len() {
+        if s.milestones[i].repo_key == repo_key {
+            out.push(s.milestones[i].clone())
+        }
+    }
+    out
+}
+
+pub fn set_milestone_state(
+    mut s: ForgeStore,
+    repo_key: str,
+    number: u64,
+    state: str,
+) -> Option<MilestoneRecord> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let exists = false
+    for i in 0..s.milestones.len() {
+        if s.milestones[i].repo_key == repo_key && s.milestones[i].number == number {
+            exists = true
+            break
+        }
+    }
+    if !exists {
+        return .None
+    }
+    persist_wal(
+        s,
+        .SetMilestoneState {
+            repo_key: repo_key.clone(),
+            number: number,
+            state: state.clone(),
+        },
+    )?
+    apply_set_milestone_state(mut s, repo_key, number, state.clone())
+}
+
+// --- Target Metadata (Issues & PRs) ---
+
+pub fn add_target_label(
+    mut s: ForgeStore,
+    repo_key: str,
+    target_kind: str,
+    target_number: u64,
+    label: str,
+) -> IssueMeta needs { std.sys.Fs } fails { std.sys.IoError } {
+    let meta = get_or_init_meta(s, repo_key, target_kind, target_number)
+    if !vec_contains_str(meta.labels, label) {
+        meta.labels.push(label.clone())
+    }
+    persist_wal(s, .UpsertIssueMeta { meta: meta.clone() })?
+    apply_upsert_issue_meta(mut s, meta.clone())
+    meta
+}
+
+pub fn set_target_milestone(
+    mut s: ForgeStore,
+    repo_key: str,
+    target_kind: str,
+    target_number: u64,
+    milestone_number: Option<u64>,
+) -> IssueMeta needs { std.sys.Fs } fails { std.sys.IoError } {
+    let meta = get_or_init_meta(s, repo_key, target_kind, target_number)
+    meta.milestone_number = milestone_number
+    persist_wal(s, .UpsertIssueMeta { meta: meta.clone() })?
+    apply_upsert_issue_meta(mut s, meta.clone())
+    meta
+}
+
+pub fn add_target_assignee(
+    mut s: ForgeStore,
+    repo_key: str,
+    target_kind: str,
+    target_number: u64,
+    username: str,
+) -> IssueMeta needs { std.sys.Fs } fails { std.sys.IoError } {
+    let meta = get_or_init_meta(s, repo_key, target_kind, target_number)
+    if !vec_contains_str(meta.assignees, username) {
+        meta.assignees.push(username.clone())
+    }
+    persist_wal(s, .UpsertIssueMeta { meta: meta.clone() })?
+    apply_upsert_issue_meta(mut s, meta.clone())
+    meta
+}
+
+pub fn get_target_meta(
+    s: ForgeStore,
+    repo_key: str,
+    target_kind: str,
+    target_number: u64,
+) -> Option<IssueMeta> {
+    let key = make_target_meta_key(repo_key, target_kind, target_number)
+    s.issue_metas.get_cloned_str(key)
+}
+
+// --- PR Reviews, Inline Diff Comments, & Single Getters ---
+
+pub fn add_pr_review(
+    mut s: ForgeStore,
+    repo_key: str,
+    pr_number: u64,
+    author: str,
+    verdict: str,
+    body: str,
+    commit_oid: str,
+    now_ms: u64,
+) -> ReviewRecord needs { std.sys.Fs } fails { std.sys.IoError } {
+    let review = ReviewRecord {
+        id: s.next_review_id,
+        repo_key: repo_key.clone(),
+        pr_number: pr_number,
+        author: author.clone(),
+        verdict: verdict.clone(),
+        body: body.clone(),
+        commit_oid: commit_oid.clone(),
+        created_at_ms: now_ms,
+    }
+    persist_wal(s, .AddPrReview { review: review.clone() })?
+    apply_add_pr_review(mut s, review.clone())
+    review
+}
+
+pub fn list_pr_reviews(s: ForgeStore, repo_key: str, pr_number: u64) -> Vec<ReviewRecord> {
+    let out: Vec<ReviewRecord> = []
+    let pkey = make_pr_key(repo_key, pr_number)
+    let .Some(idxs) = s.review_by_pr.get_view_str(pkey) else {
+        return out
+    }
+    for i in 0..idxs.len() {
+        out.push(s.reviews[idxs[i]].clone())
+    }
+    out
+}
+
+pub fn add_inline_comment(
+    mut s: ForgeStore,
+    repo_key: str,
+    pr_number: u64,
+    path: str,
+    line: u64,
+    side: str,
+    author: str,
+    body: str,
+    now_ms: u64,
+) -> InlineCommentRecord needs { std.sys.Fs } fails { std.sys.IoError } {
+    let comment = InlineCommentRecord {
+        id: s.next_inline_id,
+        repo_key: repo_key.clone(),
+        pr_number: pr_number,
+        path: path.clone(),
+        line: line,
+        side: side.clone(),
+        author: author.clone(),
+        body: body.clone(),
+        created_at_ms: now_ms,
+    }
+    persist_wal(s, .AddInlineComment { comment: comment.clone() })?
+    apply_add_inline_comment(mut s, comment.clone())
+    comment
+}
+
+pub fn list_inline_comments(s: ForgeStore, repo_key: str, pr_number: u64) -> Vec<InlineCommentRecord> {
+    let out: Vec<InlineCommentRecord> = []
+    let pkey = make_pr_key(repo_key, pr_number)
+    let .Some(idxs) = s.inline_by_pr.get_view_str(pkey) else {
+        return out
+    }
+    for i in 0..idxs.len() {
+        out.push(s.inline_comments[idxs[i]].clone())
+    }
+    out
+}
+
+pub fn get_pr(s: ForgeStore, repo_key: str, number: u64) -> Option<PrRecord> {
+    let .Some(idxs) = s.pr_by_repo.get_view_str(repo_key) else {
+        return .None
+    }
+    for i in 0..idxs.len() {
+        let idx = idxs[i]
+        if s.prs[idx].number == number {
+            return .Some(s.prs[idx].clone())
+        }
+    }
+    .None
+}
+
+pub fn get_issue(s: ForgeStore, repo_key: str, number: u64) -> Option<IssueRecord> {
+    let .Some(idxs) = s.issue_by_repo.get_view_str(repo_key) else {
+        return .None
+    }
+    for i in 0..idxs.len() {
+        let idx = idxs[i]
+        if s.issues[idx].number == number {
+            return .Some(s.issues[idx].clone())
+        }
+    }
+    .None
+}
+
+// --- Releases ---
+
+pub fn create_release(
+    mut s: ForgeStore,
+    repo_key: str,
+    tag_name: str,
+    title: str,
+    body: str,
+    author: str,
+    prerelease: bool,
+    now_ms: u64,
+) -> ReleaseRecord needs { std.sys.Fs } fails { std.sys.IoError } {
+    let release = ReleaseRecord {
+        id: s.next_release_id,
+        repo_key: repo_key.clone(),
+        tag_name: tag_name.clone(),
+        title: title.clone(),
+        body: body.clone(),
+        author: author.clone(),
+        prerelease: prerelease,
+        created_at_ms: now_ms,
+    }
+    persist_wal(s, .CreateRelease { release: release.clone() })?
+    apply_create_release(mut s, release.clone())
+    release
+}
+
+pub fn list_releases(s: ForgeStore, repo_key: str) -> Vec<ReleaseRecord> {
+    let out: Vec<ReleaseRecord> = []
+    let .Some(idxs) = s.release_by_repo.get_view_str(repo_key) else {
+        return out
+    }
+    for i in 0..idxs.len() {
+        out.push(s.releases[idxs[i]].clone())
+    }
+    out
+}
+
+// --- Reactions ---
+
+pub fn toggle_reaction(
+    mut s: ForgeStore,
+    repo_key: str,
+    target_kind: str,
+    target_number: u64,
+    emoji: str,
+    author: str,
+) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let reaction = ReactionRecord {
+        repo_key: repo_key.clone(),
+        target_kind: target_kind.clone(),
+        target_number: target_number,
+        emoji: emoji.clone(),
+        author: author.clone(),
+    }
+    persist_wal(s, .ToggleReaction { reaction: reaction.clone() })?
+    apply_toggle_reaction(mut s, move reaction)
+}
+
+pub fn list_reactions(
+    s: ForgeStore,
+    repo_key: str,
+    target_kind: str,
+    target_number: u64,
+) -> Vec<ReactionRecord> {
+    let out: Vec<ReactionRecord> = []
+    for i in 0..s.reactions.len() {
+        if s.reactions[i].repo_key == repo_key
+            && s.reactions[i].target_kind == target_kind
+            && s.reactions[i].target_number == target_number {
+            out.push(s.reactions[i].clone())
+        }
+    }
+    out
+}
+
+// --- Wiki ---
+
+pub fn upsert_wiki_page(
+    mut s: ForgeStore,
+    repo_key: str,
+    slug: str,
+    title: str,
+    body: str,
+    author: str,
+    now_ms: u64,
+) -> WikiPageRecord needs { std.sys.Fs } fails { std.sys.IoError } {
+    let page = WikiPageRecord {
+        repo_key: repo_key.clone(),
+        slug: slug.clone(),
+        title: title.clone(),
+        body: body.clone(),
+        author: author.clone(),
+        updated_at_ms: now_ms,
+    }
+    persist_wal(s, .UpsertWikiPage { page: page.clone() })?
+    apply_upsert_wiki_page(mut s, page.clone())
+    page
+}
+
+pub fn get_wiki_page(s: ForgeStore, repo_key: str, slug: str) -> Option<WikiPageRecord> {
+    for i in 0..s.wiki_pages.len() {
+        if s.wiki_pages[i].repo_key == repo_key && s.wiki_pages[i].slug == slug {
+            return .Some(s.wiki_pages[i].clone())
+        }
+    }
+    .None
+}
+
+pub fn list_wiki_pages(s: ForgeStore, repo_key: str) -> Vec<WikiPageRecord> {
+    let out: Vec<WikiPageRecord> = []
+    for i in 0..s.wiki_pages.len() {
+        if s.wiki_pages[i].repo_key == repo_key {
+            out.push(s.wiki_pages[i].clone())
+        }
+    }
+    out
+}
+
+// --- Activity ---
+
+pub fn record_activity(
+    mut s: ForgeStore,
+    actor: str,
+    action: str,
+    repo_key: str,
+    target_url: str,
+    summary: str,
+    now_ms: u64,
+) -> ActivityRecord needs { std.sys.Fs } fails { std.sys.IoError } {
+    let activity = ActivityRecord {
+        id: s.next_activity_id,
+        actor: actor.clone(),
+        action: action.clone(),
+        repo_key: repo_key.clone(),
+        target_url: target_url.clone(),
+        summary: summary.clone(),
+        created_at_ms: now_ms,
+    }
+    persist_wal(s, .RecordActivity { activity: activity.clone() })?
+    apply_record_activity(mut s, activity.clone())
+    activity
+}
+
+pub fn list_activity(s: ForgeStore, max_count: u64) -> Vec<ActivityRecord> {
+    let out: Vec<ActivityRecord> = []
+    if max_count == 0 {
+        return out
+    }
+    let i = s.activities.len()
+    while i > 0 && out.len() < max_count {
+        i -= 1
+        out.push(s.activities[i].clone())
+    }
+    out
+}

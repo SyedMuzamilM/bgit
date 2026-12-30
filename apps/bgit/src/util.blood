@@ -1,0 +1,289 @@
+namespace bgit
+
+pub struct CliCtx {
+    pub repo_dir: str,
+    pub git_dir_override: Option<str>,
+    pub home_dir: Option<str>,
+    pub now_sec: i64,
+    pub author_name_env: Option<str>,
+    pub author_email_env: Option<str>,
+    pub no_fallback: bool,
+}
+
+pub fn CliCtx.default_for_tests(repo_dir: str) -> CliCtx {
+    CliCtx {
+        repo_dir: repo_dir.clone(),
+        git_dir_override: .None,
+        home_dir: .None,
+        now_sec: 1700000000i64,
+        author_name_env: .None,
+        author_email_env: .None,
+        no_fallback: true,
+    }
+}
+
+pub fn write_stdout_bytes(bytes: [u8]) -> bool needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(bytes)?
+        true
+    } catch {
+        std.sys.IoError { path, .. } => {
+            std.sys.Stdio.eprintln("bgit: write failed: ${path}")
+            false
+        },
+    }
+}
+
+pub fn write_stdout_str(s: str) -> bool needs { std.sys.Stdio } {
+    let bytes = std.bytes.of_str(s)
+    write_stdout_bytes(bytes.view_of())
+}
+
+pub fn format_mode(e: git.core.TreeEntry) -> str {
+    if e.is_dir() {
+        "040000"
+    } else {
+        e.mode_str()
+    }
+}
+
+pub fn entry_kind_str(e: git.core.TreeEntry) -> str {
+    if e.is_dir() {
+        "tree"
+    } else if e.mode == 57344u32 {
+        "commit"
+    } else {
+        "blob"
+    }
+}
+
+pub fn format_tree_entries(entries: [git.core.TreeEntry]) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..entries.len() {
+        let e = entries[i]
+        out.push_str(format_mode(e))
+        out.push_byte(' ')
+        out.push_str(entry_kind_str(e))
+        out.push_byte(' ')
+        out.push_str(e.oid.to_hex())
+        out.push_byte('\t')
+        out.push_str(e.name)
+        out.push_byte('\n')
+    }
+    out.to_str() catch { std.Malformed { .. } => "" }
+}
+
+/// Discovers the Git repository using `--git-dir` override, `Repo.discover` (walking up parents),
+/// or fallback `Repo.open` (for virtual/MemFs paths).
+pub fn open_repo_ctx(ctx: CliCtx) -> Option<git.odb.Repo> needs { std.sys.Fs, std.sys.Stdio } {
+    if ctx.git_dir_override is .Some(gd) {
+        let res: Option<git.odb.Repo> = try {
+            .Some(git.odb.Repo.open(gd)?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        if res is .Some(r) {
+            return .Some(r)
+        }
+        std.sys.Stdio.eprintln("bgit: not a git repository: ${gd}")
+        return .None
+    }
+    // Try direct open first (fast path when at repo root or in MemFs tests), then walk up parents.
+    let direct: Option<git.odb.Repo> = try {
+        .Some(git.odb.Repo.open(ctx.repo_dir)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    if direct is .Some(r) {
+        return .Some(r)
+    }
+    let disc: Option<git.odb.Repo> = try {
+        .Some(git.odb.Repo.discover(ctx.repo_dir)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    if disc is .Some(r) {
+        return .Some(r)
+    }
+    std.sys.Stdio.eprintln("bgit: not a git repository: ${ctx.repo_dir}")
+    .None
+}
+
+/// Resolves user signature from env vars -> repo `.git/config` -> `~/.gitconfig` -> fallback.
+pub fn resolve_signature(repo: git.odb.Repo, ctx: CliCtx) -> git.core.Signature needs { std.sys.Fs } {
+    let cfg = repo.load_effective_config(ctx.home_dir)
+    let name = ctx.author_name_env ?? (cfg.get("user.name") ?? "BloodGit User")
+    let email = ctx.author_email_env ?? (cfg.get("user.email") ?? "user@bloodgit.local")
+    git.core.Signature {
+        name: name.clone(),
+        email: email.clone(),
+        timestamp: ctx.now_sec,
+        tz: "+0000",
+    }
+}
+
+/// Converts a user-supplied path argument (relative to `ctx.repo_dir`) into a repo-relative path
+/// with forward slashes and no leading `./` or `/`.
+pub fn to_repo_rel_path(work_dir: str, repo_dir: str, raw: str) -> Option<str> needs { std.sys.Fs } {
+    let wd_abs = std.sys.Fs.resolve(work_dir) catch { std.sys.IoError { .. } => work_dir.clone() }
+    let base_abs = std.sys.Fs.resolve(repo_dir) catch { std.sys.IoError { .. } => repo_dir.clone() }
+    let candidate = if raw.starts_with("/") {
+        std.path.normalize(raw)
+    } else {
+        std.path.normalize(std.path.join(base_abs, raw))
+    }
+    if candidate == wd_abs {
+        return .Some("")
+    }
+    let prefix = if wd_abs.ends_with("/") { wd_abs.clone() } else { "${wd_abs}/" }
+    if candidate.starts_with(prefix) {
+        return .Some(candidate[prefix.len()..candidate.len()].clone())
+    }
+    // Fallback for relative paths when resolve didn't expand (e.g. MemFs).
+    let cleaned = raw.trim().clone()
+    while cleaned.starts_with("./") {
+        cleaned = cleaned[2..cleaned.len()].clone()
+    }
+    if cleaned == "." || cleaned.is_empty() {
+        return .Some("")
+    }
+    if !cleaned.starts_with("/") && !cleaned.starts_with("..") {
+        return .Some(cleaned.clone())
+    }
+    .None
+}
+
+/// Formats a Unix timestamp as ISO-like `YYYY-MM-DD HH:MM:SS +0000`.
+pub fn format_timestamp(ts: i64, tz: str) -> str {
+    let days = std.i64.div_floor(ts, 86400i64)
+    let rem = ts - days * 86400i64
+    let hour = rem / 3600i64
+    let min = (rem % 3600i64) / 60i64
+    let sec = rem % 60i64
+    let date = if days >= std.time.CIVIL_MIN_DAY && days <= std.time.CIVIL_MAX_DAY {
+        std.time.civil_from_days(days)
+    } else {
+        std.time.civil_from_days(0i64)
+    }
+    let out = std.bytes.Bytes.with_capacity(32)
+    out.push_i64(date.year.to_i64())
+    out.push_byte('-')
+    if date.month < 10u8 { out.push_byte('0') }
+    out.push_u64(date.month.to_u64())
+    out.push_byte('-')
+    if date.day < 10u8 { out.push_byte('0') }
+    out.push_u64(date.day.to_u64())
+    out.push_byte(' ')
+    if hour < 10i64 { out.push_byte('0') }
+    out.push_i64(hour)
+    out.push_byte(':')
+    if min < 10i64 { out.push_byte('0') }
+    out.push_i64(min)
+    out.push_byte(':')
+    if sec < 10i64 { out.push_byte('0') }
+    out.push_i64(sec)
+    out.push_byte(' ')
+    out.push_str(tz)
+    out.to_str() catch { std.Malformed { .. } => "1970-01-01 00:00:00 +0000" }
+}
+
+/// Checks whether a path matches any of the optional pathspec filters (empty = match all).
+pub fn matches_pathspecs(path: str, specs: [str]) -> bool {
+    if specs.is_empty() {
+        return true
+    }
+    for i in 0..specs.len() {
+        let sp = specs[i]
+        if sp.is_empty() || path == sp || path.starts_with("${sp}/") {
+            return true
+        }
+    }
+    false
+}
+
+/// Formats `--stat` summary lines for a list of `ChangedFile`.
+pub fn format_diff_stat(files: [git.odb.ChangedFile], color: bool) -> str {
+    let out = std.bytes.Bytes.new()
+    let total_add: u64 = 0
+    let total_del: u64 = 0
+    let max_path: u64 = 0
+    for i in 0..files.len() {
+        if files[i].path.len() > max_path {
+            max_path = files[i].path.len()
+        }
+    }
+    let width = std.num.min<u64>(max_path, 50)
+    for i in 0..files.len() {
+        let f = files[i]
+        let adds = f.diff.additions
+        let dels = f.diff.deletions
+        total_add += adds
+        total_del += dels
+        let total = adds + dels
+        out.push_byte(' ')
+        out.push_str(f.path)
+        let pad = if f.path.len() < width { width - f.path.len() } else { 0u64 }
+        for _ in 0..pad {
+            out.push_byte(' ')
+        }
+        out.push_str(" | ")
+        out.push_u64(total)
+        out.push_byte(' ')
+        let bar_add = std.num.min<u64>(adds, 25)
+        let bar_del = std.num.min<u64>(dels, 25)
+        if color && bar_add > 0 { out.push_str("\x1b[32m") }
+        for _ in 0..bar_add { out.push_byte('+') }
+        if color && bar_add > 0 { out.push_str("\x1b[0m") }
+        if color && bar_del > 0 { out.push_str("\x1b[31m") }
+        for _ in 0..bar_del { out.push_byte('-') }
+        if color && bar_del > 0 { out.push_str("\x1b[0m") }
+        out.push_byte('\n')
+    }
+    out.push_byte(' ')
+    out.push_u64(files.len())
+    out.push_str(if files.len() == 1 { " file changed" } else { " files changed" })
+    if total_add > 0 {
+        out.push_str(", ")
+        out.push_u64(total_add)
+        out.push_str(if total_add == 1 { " insertion(+)" } else { " insertions(+)" })
+    }
+    if total_del > 0 {
+        out.push_str(", ")
+        out.push_u64(total_del)
+        out.push_str(if total_del == 1 { " deletion(-)" } else { " deletions(-)" })
+    }
+    out.push_byte('\n')
+    out.to_str() catch { std.Malformed { .. } => "" }
+}
+
+/// Transparently executes `/usr/bin/git` with inherited stdin/stdout/stderr for network/exotic commands.
+pub fn fallback_real_git(raw_args: [str]) -> u8 needs { std.sys.Process, std.sys.Stdio } {
+    let argv: Vec<std.bytes.Bytes> = Vec.with_capacity(raw_args.len() + 1)
+    let prog = std.bytes.Bytes.new()
+    prog.push_str("/usr/bin/git")
+    argv.push(move prog)
+    for i in 0..raw_args.len() {
+        let b = std.bytes.Bytes.with_capacity(raw_args[i].len())
+        b.push_str(raw_args[i])
+        argv.push(move b)
+    }
+    let cmd = std.sys.RawCommand.new(move argv)
+    let opts = std.sys.SpawnOptions {
+        stdin: .Inherit,
+        stdout: .Inherit,
+        stderr: .Inherit,
+        own_group: false,
+        reset_sigpipe: true,
+    }
+    let exit_res = std.sys.run_raw_inherit(cmd, opts) catch {
+        std.sys.IoError { path, .. } => {
+            std.sys.Stdio.eprintln("bgit: failed to invoke /usr/bin/git: ${path}")
+            return 127u8
+        },
+    }
+    match exit_res {
+        .Code { code } => code,
+        .Signal { number } => 128u8 + number,
+        .Unknown => 1u8,
+    }
+}

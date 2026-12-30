@@ -1,0 +1,108 @@
+namespace git.wire
+
+@derive(Eq, Show)
+pub struct AdvRef {
+    pub name: str,
+    pub oid: git.core.Oid,
+}
+
+pub struct RefAdvertisement {
+    pub head_symref: str,
+    pub head_oid: Option<git.core.Oid>,
+    pub refs: Vec<AdvRef>,
+}
+
+priv fn push_upload_pack_caps(head_symref: str, mut line: std.bytes.Bytes) {
+    line.push_str("multi_ack multi_ack_detailed thin-pack side-band side-band-64k ofs-delta shallow deepen-since deepen-not deepen-relative no-progress include-tag")
+    if head_symref.len() > 0 {
+        line.push_str(" symref=HEAD:")
+        line.push_str(head_symref)
+    }
+    line.push_str(" agent=bloodgit/0.1")
+}
+
+priv fn push_receive_pack_caps(mut line: std.bytes.Bytes) {
+    line.push_str("report-status delete-refs ofs-delta atomic agent=bloodgit/0.1")
+}
+
+pub fn encode_upload_pack_refs(adv: RefAdvertisement) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    pkt_str("# service=git-upload-pack\n", mut out)
+    pkt_flush(mut out)
+
+    let line = std.bytes.Bytes.new()
+    if adv.refs.len() == 0 {
+        line.push_str("0000000000000000000000000000000000000000 capabilities^{}")
+        line.push_byte(0u8)
+        push_upload_pack_caps(adv.head_symref, mut line)
+        line.push_byte('\n')
+        pkt_line(line.view_of(), mut out)
+        pkt_flush(mut out)
+        return std.bytes.Bytes.into_vec(move out)
+    }
+
+    let first = true
+    if adv.head_oid is .Some(h) {
+        line.clear()
+        line.push_str(h.to_hex())
+        line.push_byte(' ')
+        line.push_str("HEAD")
+        line.push_byte(0u8)
+        push_upload_pack_caps(adv.head_symref, mut line)
+        line.push_byte('\n')
+        pkt_line(line.view_of(), mut out)
+        first = false
+    }
+
+    for i in 0..adv.refs.len() {
+        let r = adv.refs[i]
+        line.clear()
+        line.push_str(r.oid.to_hex())
+        line.push_byte(' ')
+        line.push_str(r.name)
+        if first {
+            line.push_byte(0u8)
+            push_upload_pack_caps(adv.head_symref, mut line)
+            first = false
+        }
+        line.push_byte('\n')
+        pkt_line(line.view_of(), mut out)
+    }
+
+    pkt_flush(mut out)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn encode_receive_pack_refs(adv: RefAdvertisement) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    pkt_str("# service=git-receive-pack\n", mut out)
+    pkt_flush(mut out)
+
+    let line = std.bytes.Bytes.new()
+    if adv.refs.len() == 0 {
+        line.push_str("0000000000000000000000000000000000000000 capabilities^{}")
+        line.push_byte(0u8)
+        push_receive_pack_caps(mut line)
+        line.push_byte('\n')
+        pkt_line(line.view_of(), mut out)
+        pkt_flush(mut out)
+        return std.bytes.Bytes.into_vec(move out)
+    }
+
+    for i in 0..adv.refs.len() {
+        let r = adv.refs[i]
+        line.clear()
+        line.push_str(r.oid.to_hex())
+        line.push_byte(' ')
+        line.push_str(r.name)
+        if i == 0 {
+            line.push_byte(0u8)
+            push_receive_pack_caps(mut line)
+        }
+        line.push_byte('\n')
+        pkt_line(line.view_of(), mut out)
+    }
+
+    pkt_flush(mut out)
+    std.bytes.Bytes.into_vec(move out)
+}

@@ -1,0 +1,146 @@
+namespace spark.core
+
+@derive(Eq, Show)
+pub struct RouteParam {
+    pub name: str,
+    pub value: str,
+}
+
+@derive(Eq, Show)
+pub struct RouteMatch {
+    pub pattern: str,
+    pub path: str,
+    pub params: Vec<RouteParam>,
+}
+
+priv fn strip_query(path: str) -> str {
+    let q = path.find("?") catch {
+        NotFound { .. } => return path.clone(),
+    }
+    path[0..q].clone()
+}
+
+priv fn split_clean_segments(raw_path: str) -> Vec<str> {
+    let path = strip_query(raw_path)
+    let trimmed = path.trim()
+    let start: u64 = 0
+    if trimmed.starts_with("/") {
+        start = 1
+    }
+    let end = trimmed.len()
+    if end > start && trimmed.byte(end - 1) == '/' {
+        end -= 1
+    }
+    if start >= end {
+        return []
+    }
+    let inner = trimmed[start..end].clone()
+    let parts = inner.split("/")
+    let out: Vec<str> = []
+    for i in 0..parts.len() {
+        if !parts[i].is_empty() {
+            out.push(parts[i].clone())
+        }
+    }
+    out
+}
+
+/// Matches a URL path against a route pattern supporting `:param` and trailing `*wildcard`.
+pub fn match_route(pattern: str, path: str) -> Option<RouteMatch> {
+    let p_segs = split_clean_segments(pattern)
+    let a_segs = split_clean_segments(path)
+    let params: Vec<RouteParam> = []
+    let clean_path = strip_query(path)
+
+    let pi: u64 = 0
+    let ai: u64 = 0
+    while pi < p_segs.len() {
+        let pat = p_segs[pi]
+        if pat.starts_with("*") {
+            let pname = if pat.len() > 1 { pat[1..pat.len()].clone() } else { "rest" }
+            let rest = ""
+            for j in ai..a_segs.len() {
+                if !rest.is_empty() {
+                    rest.push("/")
+                }
+                rest.push(a_segs[j])
+            }
+            params.push(RouteParam { name: pname, value: rest })
+            return .Some(RouteMatch {
+                pattern: pattern.clone(),
+                path: clean_path,
+                params: move params,
+            })
+        }
+        if ai >= a_segs.len() {
+            return .None
+        }
+        let seg = a_segs[ai]
+        if pat.starts_with(":") && pat.len() > 1 {
+            params.push(RouteParam {
+                name: pat[1..pat.len()].clone(),
+                value: seg.clone(),
+            })
+        } else if pat != seg {
+            return .None
+        }
+        pi += 1
+        ai += 1
+    }
+
+    if ai != a_segs.len() {
+        return .None
+    }
+
+    .Some(RouteMatch {
+        pattern: pattern.clone(),
+        path: clean_path,
+        params: move params,
+    })
+}
+
+pub fn param_get(m: RouteMatch, name: str) -> Option<str> {
+    for i in 0..m.params.len() {
+        if m.params[i].name == name {
+            return .Some(m.params[i].value.clone())
+        }
+    }
+    .None
+}
+
+/// Client-side SPA router maintaining current path and navigation history.
+pub struct Router {
+    pub current_path: str,
+    pub history: Vec<str>,
+}
+
+pub fn Router.new(initial_path: str) -> Router {
+    let p = if initial_path.is_empty() { "/" } else { initial_path.clone() }
+    Router {
+        current_path: p.clone(),
+        history: [p],
+    }
+}
+
+pub fn navigate(mut r: Router, next_path: str) -> bool {
+    let target = if next_path.is_empty() { "/" } else { next_path }
+    if r.current_path == target {
+        return false
+    }
+    r.current_path = target.clone()
+    r.history.push(target.clone())
+    true
+}
+
+pub fn router_back(mut r: Router) -> bool {
+    if r.history.len() <= 1 {
+        return false
+    }
+    r.history.truncate(r.history.len() - 1)
+    r.current_path = r.history[r.history.len() - 1].clone()
+    true
+}
+
+pub fn current_path(r: Router) -> str {
+    r.current_path.clone()
+}

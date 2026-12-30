@@ -1,0 +1,1187 @@
+namespace bgit
+
+priv fn status_label(code: u8) -> str {
+    if code == 'A' {
+        "new file:   "
+    } else if code == 'D' {
+        "deleted:    "
+    } else {
+        "modified:   "
+    }
+}
+
+pub fn cmd_status(ctx: CliCtx, args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let short = false
+    let show_branch = false
+    let porcelain = false
+    let include_untracked = true
+    for i in 0..args.len() {
+        let a = args[i]
+        if a == "-s" || a == "--short" {
+            short = true
+        } else if a == "-b" || a == "--branch" {
+            show_branch = true
+        } else if a == "--porcelain" || a.starts_with("--porcelain=") {
+            short = true
+            porcelain = true
+        } else if a == "-sb" || a == "-bs" {
+            short = true
+            show_branch = true
+        } else if a == "-uno" || a == "--untracked-files=no" {
+            include_untracked = false
+        } else if a == "-u" || a == "-uall" || a == "-unormal" || a.starts_with("--untracked-files") {
+            include_untracked = true
+        } else if a.starts_with("-") {
+            std.sys.Stdio.eprintln("bgit status: unknown option: ${a}")
+            return 1u8
+        }
+    }
+
+    let .Some(repo) = open_repo_ctx(ctx) else { return 1u8 }
+    let sess = git.odb.OdbSession.open(repo)
+    defer git.odb.OdbSession.close(move sess)
+
+    let report_opt: Option<git.odb.StatusReport> = try {
+        .Some(sess.status(ctx.home_dir, include_untracked)?)
+    } catch {
+        std.sys.IoError { path, .. } => {
+            std.sys.Stdio.eprintln("bgit status: io error: ${path}")
+            .None
+        },
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("bgit status: corrupt index or object")
+            .None
+        },
+    }
+    let .Some(st) = report_opt else { return 1u8 }
+    let use_color = !porcelain && std.sys.Stdio.is_tty(1i32)
+    let out = std.bytes.Bytes.new()
+
+    if short {
+        if show_branch {
+            out.push_str("## ")
+            if st.branch is .Some(b) {
+                if st.head_oid.is_none() {
+                    out.push_str("No commits yet on ")
+                }
+                out.push_str(b)
+            } else {
+                out.push_str("HEAD (no branch)")
+            }
+            out.push_byte('\n')
+        }
+        let staged_map: Map<str, u8> = Map.new()
+        let unstaged_map: Map<str, u8> = Map.new()
+        let paths_set: Set<str> = Set.new()
+        for i in 0..st.staged.len() {
+            staged_map.insert(st.staged[i].path.clone(), st.staged[i].code)
+            paths_set.insert(st.staged[i].path.clone())
+        }
+        for i in 0..st.unstaged.len() {
+            unstaged_map.insert(st.unstaged[i].path.clone(), st.unstaged[i].code)
+            paths_set.insert(st.unstaged[i].path.clone())
+        }
+        for i in 0..st.conflicts.len() {
+            paths_set.insert(st.conflicts[i].clone())
+        }
+        let all_paths: Vec<str> = []
+        let pv = paths_set.items_view()
+        for i in 0..pv.len() { all_paths.push(pv[i].clone()) }
+        all_paths.sort()
+
+        let conf_set: Set<str> = Set.new()
+        for i in 0..st.conflicts.len() { conf_set.insert(st.conflicts[i].clone()) }
+
+        for i in 0..all_paths.len() {
+            let p = all_paths[i]
+            let x: u8 = if conf_set.contains(p) { 'U' } else { staged_map.lookup(p) ?? ' ' }
+            let y: u8 = if conf_set.contains(p) { 'U' } else { unstaged_map.lookup(p) ?? ' ' }
+            if use_color {
+                if x != ' ' { out.push_str("\x1b[32m") }
+                out.push_byte(x)
+                if x != ' ' { out.push_str("\x1b[0m") }
+                if y != ' ' { out.push_str("\x1b[31m") }
+                out.push_byte(y)
+                if y != ' ' { out.push_str("\x1b[0m") }
+            } else {
+                out.push_byte(x)
+                out.push_byte(y)
+            }
+            out.push_byte(' ')
+            out.push_str(p)
+            out.push_byte('\n')
+        }
+        for i in 0..st.untracked.len() {
+            if use_color { out.push_str("\x1b[31m??\x1b[0m ") } else { out.push_str("?? ") }
+            out.push_str(st.untracked[i])
+            out.push_byte('\n')
+        }
+        return if write_stdout_bytes(out.view_of()) { 0u8 } else { 1u8 }
+    }
+
+    if st.branch is .Some(b) {
+        out.push_str("On branch ")
+        out.push_str(b)
+        out.push_byte('\n')
+    } else if st.head_oid is .Some(ho) {
+        out.push_str("HEAD detached at ")
+        out.push_str(ho.short_hex())
+        out.push_byte('\n')
+    } else {
+        out.push_str("On branch main\n")
+    }
+
+    if st.head_oid.is_none() {
+        out.push_str("\nNo commits yet\n")
+    }
+
+    if st.conflicts.len() > 0 {
+        out.push_str("\nUnmerged paths:\n")
+        for i in 0..st.conflicts.len() {
+            out.push_str("\t")
+            if use_color { out.push_str("\x1b[31m") }
+            out.push_str("both modified:   ")
+            out.push_str(st.conflicts[i])
+            if use_color { out.push_str("\x1b[0m") }
+            out.push_byte('\n')
+        }
+    }
+
+    if st.staged.len() > 0 {
+        out.push_str("\nChanges to be committed:\n")
+        for i in 0..st.staged.len() {
+            let item = st.staged[i]
+            out.push_str("\t")
+            if use_color { out.push_str("\x1b[32m") }
+            out.push_str(status_label(item.code))
+            out.push_str(item.path)
+            if use_color { out.push_str("\x1b[0m") }
+            out.push_byte('\n')
+        }
+    }
+
+    if st.unstaged.len() > 0 {
+        out.push_str("\nChanges not staged for commit:\n")
+        for i in 0..st.unstaged.len() {
+            let item = st.unstaged[i]
+            out.push_str("\t")
+            if use_color { out.push_str("\x1b[31m") }
+            out.push_str(status_label(item.code))
+            out.push_str(item.path)
+            if use_color { out.push_str("\x1b[0m") }
+            out.push_byte('\n')
+        }
+    }
+
+    if st.untracked.len() > 0 {
+        out.push_str("\nUntracked files:\n")
+        for i in 0..st.untracked.len() {
+            out.push_str("\t")
+            if use_color { out.push_str("\x1b[31m") }
+            out.push_str(st.untracked[i])
+            if use_color { out.push_str("\x1b[0m") }
+            out.push_byte('\n')
+        }
+    }
+
+    if st.staged.is_empty() && st.unstaged.is_empty() && st.untracked.is_empty() && st.conflicts.is_empty() {
+        out.push_str("nothing to commit, working tree clean\n")
+    }
+    if write_stdout_bytes(out.view_of()) { 0u8 } else { 1u8 }
+}
+
+priv fn collect_files_to_stage(
+    work_dir: str,
+    rel_dir: str,
+    mut ignores: git.core.IgnoreMatcher,
+    force: bool,
+    tracked: Set<str>,
+    mut out: Vec<str>,
+) needs { std.sys.Fs } {
+    let abs_dir = if rel_dir.is_empty() { work_dir.clone() } else { std.path.join(work_dir, rel_dir) }
+    let prev_rules = ignores.rules.len()
+    if !rel_dir.is_empty() {
+        let sub_ig = std.path.join(abs_dir, ".gitignore")
+        if (try std.sys.Fs.read_text(sub_ig)).ok() is .Some(text) {
+            ignores.add_gitignore(rel_dir, text)
+        }
+    }
+    let entries = std.sys.Fs.list(abs_dir) catch { std.sys.IoError { .. } => {
+        ignores.rules.truncate(prev_rules)
+        return
+    } }
+    for i in 0..entries.len() {
+        let de = entries[i]
+        if de.name == ".git" { continue }
+        let child_rel = if rel_dir.is_empty() { de.name.clone() } else { "${rel_dir}/${de.name}" }
+        if de.kind == .Dir {
+            if !force && ignores.is_ignored(child_rel, true) {
+                continue
+            }
+            collect_files_to_stage(work_dir, child_rel, mut ignores, force, tracked, mut out)
+        } else {
+            if force || tracked.contains(child_rel) || !ignores.is_ignored(child_rel, false) {
+                out.push(child_rel)
+            }
+        }
+    }
+    ignores.rules.truncate(prev_rules)
+}
+
+pub fn cmd_add(ctx: CliCtx, args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let all = false
+    let update_only = false
+    let force = false
+    let raw_paths: Vec<str> = []
+    for i in 0..args.len() {
+        let a = args[i]
+        if a == "-A" || a == "--all" {
+            all = true
+        } else if a == "-u" || a == "--update" {
+            update_only = true
+        } else if a == "-f" || a == "--force" {
+            force = true
+        } else if a == "--" {
+            for j in (i + 1)..args.len() {
+                raw_paths.push(args[j].clone())
+            }
+            break
+        } else if a.starts_with("-") {
+            std.sys.Stdio.eprintln("bgit add: unknown option: ${a}")
+            return 1u8
+        } else {
+            raw_paths.push(a.clone())
+        }
+    }
+    if !all && !update_only && raw_paths.is_empty() {
+        std.sys.Stdio.eprintln("Nothing specified, nothing added.")
+        return 1u8
+    }
+
+    let .Some(repo) = open_repo_ctx(ctx) else { return 1u8 }
+    let .Some(work_dir) = repo.work_dir else {
+        std.sys.Stdio.eprintln("bgit add: must be run in a work tree")
+        return 1u8
+    }
+    let idx_opt: Option<git.core.GitIndex> = try { .Some(repo.read_index()?) } catch {
+        _ => {
+            std.sys.Stdio.eprintln("bgit add: failed to read index")
+            .None
+        },
+    }
+    let .Some(index) = idx_opt else { return 1u8 }
+
+    let tracked: Set<str> = Set.new()
+    for i in 0..index.entries.len() {
+        tracked.insert(index.entries[i].path.clone())
+    }
+    let ignores = repo.load_root_ignores(ctx.home_dir)
+
+    // Resolve pathspecs relative to repo root.
+    let rel_specs: Vec<str> = []
+    if all {
+        rel_specs.push("")
+    } else {
+        for i in 0..raw_paths.len() {
+            let .Some(rp) = to_repo_rel_path(work_dir, ctx.repo_dir, raw_paths[i]) else {
+                std.sys.Stdio.eprintln("bgit add: path outside repository: ${raw_paths[i]}")
+                return 1u8
+            }
+            rel_specs.push(rp)
+        }
+    }
+
+    // Remove deleted tracked files matching specs (for -A, -u, or directory specs).
+    let to_remove: Vec<str> = []
+    let existing_map: Map<str, git.core.IndexEntry> = Map.new()
+    for i in 0..index.entries.len() {
+        let e = index.entries[i]
+        if e.stage == 0u8 {
+            existing_map.insert(e.path.clone(), e.clone())
+        }
+        if matches_pathspecs(e.path, rel_specs.view_of()) {
+            let abs = std.path.join(work_dir, e.path)
+            let exists = std.sys.Fs.exists(abs) catch { std.sys.IoError { .. } => false }
+            if !exists {
+                to_remove.push(e.path.clone())
+            }
+        }
+    }
+    for i in 0..to_remove.len() {
+        let _ = index.remove(to_remove[i])
+    }
+
+    // Collect files to stage.
+    let files_to_add: Vec<str> = []
+    if update_only {
+        for i in 0..index.entries.len() {
+            let e = index.entries[i]
+            if matches_pathspecs(e.path, rel_specs.view_of()) {
+                files_to_add.push(e.path.clone())
+            }
+        }
+    } else {
+        for i in 0..rel_specs.len() {
+            let sp = rel_specs[i]
+            let abs = if sp.is_empty() { work_dir.clone() } else { std.path.join(work_dir, sp) }
+            let st_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(abs)?) } catch { std.sys.IoError { .. } => .None }
+            let .Some(st) = st_opt else {
+                if !tracked.contains(sp) {
+                    std.sys.Stdio.eprintln("bgit add: pathspec '${sp}' did not match any files")
+                    return 1u8
+                }
+                continue
+            }
+            if st.kind == .Dir {
+                collect_files_to_stage(work_dir, sp, mut ignores, force, tracked, mut files_to_add)
+            } else {
+                files_to_add.push(sp.clone())
+            }
+        }
+    }
+
+    // Stage only files whose stat cache doesn't already match!
+    for i in 0..files_to_add.len() {
+        let rel = files_to_add[i]
+        if existing_map.lookup(rel) is .Some(prev) {
+            if git.odb.worktree_file_modified(work_dir, prev) == .Some(false) {
+                continue
+            }
+        }
+        let entry_opt: Option<git.core.IndexEntry> = try {
+            .Some(repo.stage_file_to_entry(work_dir, rel)?)
+        } catch {
+            std.sys.IoError { path, .. } => {
+                std.sys.Stdio.eprintln("bgit add: cannot read ${path}")
+                .None
+            },
+        }
+        let .Some(entry) = entry_opt else { return 1u8 }
+        index.upsert(move entry)
+    }
+
+    index.sort()
+    let wrote = try {
+        repo.write_index(index)?
+        true
+    } catch {
+        std.sys.IoError { path, .. } => {
+            std.sys.Stdio.eprintln("bgit add: failed to write index: ${path}")
+            false
+        },
+    }
+    if wrote { 0u8 } else { 1u8 }
+}
+
+pub fn cmd_rm(ctx: CliCtx, args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let cached = false
+    let recursive = false
+    let raw_paths: Vec<str> = []
+    for i in 0..args.len() {
+        let a = args[i]
+        if a == "--cached" {
+            cached = true
+        } else if a == "-r" {
+            recursive = true
+        } else if a == "-f" || a == "--force" {
+            // accepted
+        } else if a == "-rf" || a == "-fr" {
+            recursive = true
+        } else if a.starts_with("-") {
+            std.sys.Stdio.eprintln("bgit rm: unknown option: ${a}")
+            return 1u8
+        } else {
+            raw_paths.push(a.clone())
+        }
+    }
+    if raw_paths.is_empty() {
+        std.sys.Stdio.eprintln("usage: bgit rm [--cached] [-r] <file>...")
+        return 1u8
+    }
+    let .Some(repo) = open_repo_ctx(ctx) else { return 1u8 }
+    let .Some(work_dir) = repo.work_dir else {
+        std.sys.Stdio.eprintln("bgit rm: must be run in a work tree")
+        return 1u8
+    }
+    let index = repo.read_index() catch { _ => return 1u8 }
+    let specs: Vec<str> = []
+    for i in 0..raw_paths.len() {
+        let .Some(rp) = to_repo_rel_path(work_dir, ctx.repo_dir, raw_paths[i]) else { return 1u8 }
+        specs.push(rp)
+    }
+
+    let targets: Vec<str> = []
+    for i in 0..index.entries.len() {
+        let p = index.entries[i].path
+        for j in 0..specs.len() {
+            let sp = specs[j]
+            if p == sp || (recursive && p.starts_with("${sp}/")) {
+                targets.push(p.clone())
+                break
+            }
+        }
+    }
+    if targets.is_empty() {
+        std.sys.Stdio.eprintln("bgit rm: pathspec did not match any files")
+        return 1u8
+    }
+
+    let out = std.bytes.Bytes.new()
+    for i in 0..targets.len() {
+        let p = targets[i]
+        let _ = index.remove(p)
+        if !cached {
+            let abs = std.path.join(work_dir, p)
+            let _ = (try std.sys.Fs.remove(abs)).ok()
+        }
+        out.push_str("rm '")
+        out.push_str(p)
+        out.push_str("'\n")
+    }
+    let ok = try {
+        repo.write_index(index)?
+        true
+    } catch { _ => false }
+    if !ok { return 1u8 }
+    if write_stdout_bytes(out.view_of()) { 0u8 } else { 1u8 }
+}
+
+pub fn cmd_mv(ctx: CliCtx, args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if args.len() != 2 {
+        std.sys.Stdio.eprintln("usage: bgit mv <source> <destination>")
+        return 1u8
+    }
+    let .Some(repo) = open_repo_ctx(ctx) else { return 1u8 }
+    let .Some(work_dir) = repo.work_dir else { return 1u8 }
+    let .Some(src_rel) = to_repo_rel_path(work_dir, ctx.repo_dir, args[0]) else { return 1u8 }
+    let .Some(dst_rel) = to_repo_rel_path(work_dir, ctx.repo_dir, args[1]) else { return 1u8 }
+    let src_abs = std.path.join(work_dir, src_rel)
+    let dst_abs = std.path.join(work_dir, dst_rel)
+    let index = repo.read_index() catch { _ => return 1u8 }
+    if index.find_idx(src_rel).is_none() {
+        std.sys.Stdio.eprintln("bgit mv: not under version control: ${src_rel}")
+        return 1u8
+    }
+    if (try std.path.parent(dst_abs)).ok() is .Some(parent) {
+        let _ = (try std.sys.Fs.make_dir_all(parent)).ok()
+    }
+    let moved = try {
+        std.sys.Fs.rename(src_abs, dst_abs)?
+        true
+    } catch {
+        std.sys.IoError { path, .. } => {
+            std.sys.Stdio.eprintln("bgit mv: rename failed: ${path}")
+            false
+        },
+    }
+    if !moved { return 1u8 }
+    let _ = index.remove(src_rel)
+    let entry_opt: Option<git.core.IndexEntry> = try {
+        .Some(repo.stage_file_to_entry(work_dir, dst_rel)?)
+    } catch { _ => .None }
+    let .Some(entry) = entry_opt else { return 1u8 }
+    index.upsert(move entry)
+    index.sort()
+    let ok = try { repo.write_index(index)?; true } catch { _ => false }
+    if ok { 0u8 } else { 1u8 }
+}
+
+pub fn cmd_commit(ctx: CliCtx, args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let msgs: Vec<str> = []
+    let stage_all = false
+    let amend = false
+    let allow_empty = false
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "-m" || a == "--message" {
+            if i + 1 >= args.len() {
+                std.sys.Stdio.eprintln("bgit commit: -m requires a message")
+                return 1u8
+            }
+            msgs.push(args[i + 1].clone())
+            i += 2
+        } else if a.starts_with("-m") && a.len() > 2 {
+            msgs.push(a[2..a.len()].clone())
+            i += 1
+        } else if a.starts_with("--message=") {
+            msgs.push(a[10..a.len()].clone())
+            i += 1
+        } else if a == "-a" || a == "--all" {
+            stage_all = true
+            i += 1
+        } else if a == "-am" {
+            stage_all = true
+            if i + 1 >= args.len() {
+                std.sys.Stdio.eprintln("bgit commit: -am requires a message")
+                return 1u8
+            }
+            msgs.push(args[i + 1].clone())
+            i += 2
+        } else if a == "--amend" {
+            amend = true
+            i += 1
+        } else if a == "--allow-empty" {
+            allow_empty = true
+            i += 1
+        } else {
+            std.sys.Stdio.eprintln("bgit commit: unsupported option: ${a}")
+            return 1u8
+        }
+    }
+
+    let .Some(repo) = open_repo_ctx(ctx) else { return 1u8 }
+    let .Some(work_dir) = repo.work_dir else {
+        std.sys.Stdio.eprintln("bgit commit: must be run in a work tree")
+        return 1u8
+    }
+    let sess = git.odb.OdbSession.open(repo)
+    defer git.odb.OdbSession.close(move sess)
+
+    let index = repo.read_index() catch { _ => return 1u8 }
+    // Check for unmerged conflicts.
+    for k in 0..index.entries.len() {
+        if index.entries[k].stage != 0u8 {
+            std.sys.Stdio.eprintln("bgit commit: unresolved merge conflicts in index")
+            return 1u8
+        }
+    }
+
+    // If `-a`, refresh all tracked files in the index first.
+    if stage_all {
+        let to_del: Vec<str> = []
+        let to_upd: Vec<str> = []
+        for k in 0..index.entries.len() {
+            let e = index.entries[k]
+            match git.odb.worktree_file_modified(work_dir, e) {
+                .None => to_del.push(e.path.clone()),
+                .Some(true) => to_upd.push(e.path.clone()),
+                .Some(false) => {},
+            }
+        }
+        for k in 0..to_del.len() { let _ = index.remove(to_del[k]) }
+        for k in 0..to_upd.len() {
+            if (try repo.stage_file_to_entry(work_dir, to_upd[k])).ok() is .Some(fresh) {
+                index.upsert(move fresh)
+            }
+        }
+        index.sort()
+        let _ = (try repo.write_index(index)).ok()
+    }
+
+    let tree_opt: Option<git.core.Oid> = try { .Some(repo.write_tree_from_index(index)?) } catch { _ => .None }
+    let .Some(tree_oid) = tree_opt else {
+        std.sys.Stdio.eprintln("bgit commit: failed to write tree")
+        return 1u8
+    }
+
+    let head_oid_opt = sess.resolve_ref("HEAD")
+    let parents: Vec<git.core.Oid> = []
+    let prev_msg: str = ""
+    let old_oid = head_oid_opt ?? git.core.Oid.zero()
+
+    if amend {
+        let .Some(hoid) = head_oid_opt else {
+            std.sys.Stdio.eprintln("bgit commit: nothing to amend")
+            return 1u8
+        }
+        let hc_obj = sess.read_object(hoid) catch { _ => return 1u8 }
+        let hc = git.core.parse_commit(hc_obj.payload.view_of()) catch { _ => return 1u8 }
+        for k in 0..hc.parents.len() {
+            parents.push(hc.parents[k])
+        }
+        prev_msg = hc.message.clone()
+    } else if head_oid_opt is .Some(hoid) {
+        let hc_obj = sess.read_object(hoid) catch { _ => return 1u8 }
+        let hc = git.core.parse_commit(hc_obj.payload.view_of()) catch { _ => return 1u8 }
+        if !allow_empty && hc.tree == tree_oid {
+            let _ = write_stdout_str("nothing to commit, working tree clean\n")
+            return 1u8
+        }
+        parents.push(hoid)
+        // Include MERGE_HEAD if finishing a merge!
+        let mh_path = std.path.join(repo.git_dir, "MERGE_HEAD")
+        if (try std.sys.Fs.read_text(mh_path)).ok() is .Some(mh_text) {
+            if (try git.core.Oid.from_hex(mh_text.trim())).ok() is .Some(mh_oid) {
+                parents.push(mh_oid)
+            }
+        }
+    } else if !allow_empty && index.entries.is_empty() {
+        let _ = write_stdout_str("nothing to commit (create/copy files and use \"bgit add\" to track)\n")
+        return 1u8
+    }
+
+    let final_msg: str = if msgs.is_empty() {
+        if amend && !prev_msg.is_empty() {
+            prev_msg
+        } else {
+            std.sys.Stdio.eprintln("bgit commit: missing commit message (use -m <msg>)")
+            return 1u8
+        }
+    } else {
+        let mb = std.bytes.Bytes.new()
+        for k in 0..msgs.len() {
+            if k > 0 { mb.push_str("\n\n") }
+            mb.push_str(msgs[k])
+        }
+        if mb.len() == 0 || mb.view_of()[mb.len() - 1] != '\n' {
+            mb.push_byte('\n')
+        }
+        mb.to_str() catch { std.Malformed { .. } => "\n" }
+    }
+
+    let sig = resolve_signature(repo, ctx)
+    let commit = git.core.Commit {
+        tree: tree_oid,
+        parents,
+        author: sig.clone(),
+        committer: sig.clone(),
+        message: final_msg.clone(),
+    }
+    let commit_bytes = git.core.encode_commit(commit)
+    let new_oid_opt: Option<git.core.Oid> = try {
+        .Some(repo.write_object(.Commit, commit_bytes.view_of())?)
+    } catch { _ => .None }
+    let .Some(new_oid) = new_oid_opt else {
+        std.sys.Stdio.eprintln("bgit commit: failed to write commit object")
+        return 1u8
+    }
+
+    let head_ref = repo.head_ref() catch { std.sys.IoError { .. } => "refs/heads/main" }
+    let updated = try {
+        if head_ref.starts_with("refs/") {
+            repo.update_ref(head_ref, new_oid)?
+        } else {
+            repo.set_head_detached(new_oid)?
+        }
+        true
+    } catch { _ => false }
+    if !updated {
+        std.sys.Stdio.eprintln("bgit commit: failed to update HEAD")
+        return 1u8
+    }
+
+    // Clear MERGE_HEAD / MERGE_MSG if present.
+    let _ = (try std.sys.Fs.remove(std.path.join(repo.git_dir, "MERGE_HEAD"))).ok()
+    let _ = (try std.sys.Fs.remove(std.path.join(repo.git_dir, "MERGE_MSG"))).ok()
+
+    let subj = commit.subject()
+    let reflog_prefix = if amend { "commit (amend): " } else if head_oid_opt.is_none() { "commit (initial): " } else { "commit: " }
+    let reflog_msg = "${reflog_prefix}${subj}"
+    repo.append_reflog("HEAD", old_oid, new_oid, sig.clone(), reflog_msg.clone())
+    if head_ref.starts_with("refs/") {
+        repo.append_reflog(head_ref, old_oid, new_oid, sig, reflog_msg)
+    }
+
+    let branch_label = repo.current_branch() ?? "detached HEAD"
+    let root_tag = if head_oid_opt.is_none() { " (root-commit)" } else { "" }
+    if write_stdout_str("[${branch_label}${root_tag} ${new_oid.short_hex()}] ${subj}\n") { 0u8 } else { 1u8 }
+}
+
+priv fn read_blob_utf8_sess(mut s: git.odb.OdbSession, oid: git.core.Oid) -> str needs { std.sys.Fs } {
+    let obj = s.read_object(oid) catch { _ => return "" }
+    let data = obj.payload.view_of()
+    let lim = std.num.min<u64>(data.len(), 8192)
+    for i in 0..lim {
+        if data[i] == 0u8 { return "" }
+    }
+    std.text.from_utf8_slice(data) catch { std.Malformed { .. } => "" }
+}
+
+priv fn read_worktree_utf8(abs_path: str) -> str needs { std.sys.Fs } {
+    let data = std.sys.Fs.read(abs_path) catch { std.sys.IoError { .. } => return "" }
+    let lim = std.num.min<u64>(data.len(), 8192)
+    for i in 0..lim {
+        if data[i] == 0u8 { return "" }
+    }
+    std.text.from_utf8_slice(data.view_of()) catch { std.Malformed { .. } => "" }
+}
+
+priv fn print_changed_files(files: [git.odb.ChangedFile], stat_only: bool, name_only: bool, name_status: bool, use_color: bool) -> u8 needs { std.sys.Stdio } {
+    if files.is_empty() {
+        return 0u8
+    }
+    if stat_only {
+        return if write_stdout_str(format_diff_stat(files, use_color)) { 0u8 } else { 1u8 }
+    }
+    let out = std.bytes.Bytes.new()
+    if name_only {
+        for i in 0..files.len() {
+            out.push_str(files[i].path)
+            out.push_byte('\n')
+        }
+        return if write_stdout_bytes(out.view_of()) { 0u8 } else { 1u8 }
+    }
+    if name_status {
+        for i in 0..files.len() {
+            let f = files[i]
+            let st_ch = if f.status == "added" { "A" } else if f.status == "deleted" { "D" } else { "M" }
+            out.push_str(st_ch)
+            out.push_byte('\t')
+            out.push_str(f.path)
+            out.push_byte('\n')
+        }
+        return if write_stdout_bytes(out.view_of()) { 0u8 } else { 1u8 }
+    }
+    for i in 0..files.len() {
+        let f = files[i]
+        let old_p = if f.status == "added" { "/dev/null" } else { f.path }
+        let new_p = if f.status == "deleted" { "/dev/null" } else { f.path }
+        let formatted = git.core.format_unified_diff(old_p, new_p, f.diff, 3, use_color)
+        out.push_str(formatted)
+    }
+    if write_stdout_bytes(out.view_of()) { 0u8 } else { 1u8 }
+}
+
+pub fn cmd_diff(ctx: CliCtx, args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let cached = false
+    let stat_only = false
+    let name_only = false
+    let name_status = false
+    let revs: Vec<str> = []
+    let pathspecs: Vec<str> = []
+    let after_dashdash = false
+
+    for i in 0..args.len() {
+        let a = args[i]
+        if after_dashdash {
+            pathspecs.push(a.clone())
+        } else if a == "--" {
+            after_dashdash = true
+        } else if a == "--cached" || a == "--staged" {
+            cached = true
+        } else if a == "--stat" {
+            stat_only = true
+        } else if a == "--name-only" {
+            name_only = true
+        } else if a == "--name-status" {
+            name_status = true
+        } else if a.starts_with("-") {
+            std.sys.Stdio.eprintln("bgit diff: unknown option: ${a}")
+            return 1u8
+        } else {
+            revs.push(a.clone())
+        }
+    }
+
+    let .Some(repo) = open_repo_ctx(ctx) else { return 1u8 }
+    let sess = git.odb.OdbSession.open(repo)
+    defer git.odb.OdbSession.close(move sess)
+    let use_color = std.sys.Stdio.is_tty(1i32)
+
+    // Case 1: `bgit diff A..B`
+    if revs.len() == 1 && revs[0].contains("..") {
+        let dot_idx = revs[0].find("..") catch { NotFound { .. } => 0 }
+        let left_s = if dot_idx == 0 { "HEAD" } else { revs[0][0..dot_idx] }
+        let right_raw = revs[0][(dot_idx + 2)..revs[0].len()]
+        let right_s = if right_raw.starts_with(".") {
+            right_raw[1..right_raw.len()]
+        } else if right_raw.is_empty() {
+            "HEAD"
+        } else {
+            right_raw
+        }
+        let .Some(a_oid) = sess.resolve_rev(left_s) else {
+            std.sys.Stdio.eprintln("bgit diff: unknown revision: ${left_s}")
+            return 1u8
+        }
+        let .Some(b_oid) = sess.resolve_rev(right_s) else {
+            std.sys.Stdio.eprintln("bgit diff: unknown revision: ${right_s}")
+            return 1u8
+        }
+        let .Some(a_tree) = sess.peel_to_tree(a_oid) else { return 1u8 }
+        let .Some(b_tree) = sess.peel_to_tree(b_oid) else { return 1u8 }
+        let files = sess.diff_trees(.Some(a_tree), b_tree) catch { _ => return 1u8 }
+        return print_changed_files(files.view_of(), stat_only, name_only, name_status, use_color)
+    }
+
+    // Case 2: `bgit diff A B` (two revisions)
+    if revs.len() == 2 {
+        if sess.resolve_rev(revs[0]) is .Some(a_oid) {
+            if sess.resolve_rev(revs[1]) is .Some(b_oid) {
+                let .Some(a_tree) = sess.peel_to_tree(a_oid) else { return 1u8 }
+                let .Some(b_tree) = sess.peel_to_tree(b_oid) else { return 1u8 }
+                let files = sess.diff_trees(.Some(a_tree), b_tree) catch { _ => return 1u8 }
+                return print_changed_files(files.view_of(), stat_only, name_only, name_status, use_color)
+            }
+        }
+    }
+
+    // Case 3: `bgit diff --cached` / `--staged` (HEAD vs `.git/index`)
+    if cached {
+        let base_spec = if revs.len() == 1 { revs[0].clone() } else { "HEAD" }
+        let head_map: Map<str, (u32, git.core.Oid)> = Map.new()
+        if sess.resolve_rev(base_spec) is .Some(hoid) {
+            if sess.peel_to_tree(hoid) is .Some(htree) {
+                let _ = (try sess.flatten_tree_modes(htree, "", mut head_map)).ok()
+            }
+        }
+        let index = repo.read_index() catch { _ => return 1u8 }
+        let idx_map: Map<str, git.core.Oid> = Map.new()
+        for k in 0..index.entries.len() {
+            if index.entries[k].stage == 0u8 {
+                idx_map.insert(index.entries[k].path.clone(), index.entries[k].oid)
+            }
+        }
+        let path_set: Set<str> = Set.new()
+        let hk = head_map.keys_view()
+        for k in 0..hk.len() { path_set.insert(hk[k].clone()) }
+        let ik = idx_map.keys_view()
+        for k in 0..ik.len() { path_set.insert(ik[k].clone()) }
+        let paths: Vec<str> = []
+        let pv = path_set.items_view()
+        for k in 0..pv.len() {
+            if matches_pathspecs(pv[k], pathspecs.view_of()) {
+                paths.push(pv[k].clone())
+            }
+        }
+        paths.sort()
+        let changed: Vec<git.odb.ChangedFile> = []
+        for k in 0..paths.len() {
+            let p = paths[k]
+            let h_opt = head_map.lookup(p)
+            let i_opt = idx_map.lookup(p)
+            match (h_opt, i_opt) {
+                (.None, .Some(io)) => {
+                    let nt = read_blob_utf8_sess(mut sess, io)
+                    changed.push(git.odb.ChangedFile { path: p.clone(), status: "added", old_oid: .None, new_oid: .Some(io), diff: git.core.diff_lines("", nt) })
+                },
+                (.Some((_, ho)), .None) => {
+                    let ot = read_blob_utf8_sess(mut sess, ho)
+                    changed.push(git.odb.ChangedFile { path: p.clone(), status: "deleted", old_oid: .Some(ho), new_oid: .None, diff: git.core.diff_lines(ot, "") })
+                },
+                (.Some((_, ho)), .Some(io)) => {
+                    if ho != io {
+                        let ot = read_blob_utf8_sess(mut sess, ho)
+                        let nt = read_blob_utf8_sess(mut sess, io)
+                        changed.push(git.odb.ChangedFile { path: p.clone(), status: "modified", old_oid: .Some(ho), new_oid: .Some(io), diff: git.core.diff_lines(ot, nt) })
+                    }
+                },
+                (.None, .None) => {},
+            }
+        }
+        return print_changed_files(changed.view_of(), stat_only, name_only, name_status, use_color)
+    }
+
+    // Case 4: `bgit diff <single-rev>` — if index exists & has work_dir, diff worktree vs rev;
+    // otherwise (bare/object-only repo), diff commit `<rev>` vs its first parent.
+    if revs.len() == 1 {
+        let rev_oid_opt = sess.resolve_rev(revs[0])
+        if rev_oid_opt is .Some(oid) {
+            let has_index = std.sys.Fs.exists(std.path.join(repo.git_dir, "index")) catch { std.sys.IoError { .. } => false }
+            if !has_index || repo.work_dir.is_none() {
+                let files = sess.diff_commit(oid) catch {
+                    std.sys.IoError { .. } => {
+                        std.sys.Stdio.eprintln("bgit diff: commit not found: ${oid.to_hex()}")
+                        return 1u8
+                    },
+                    std.Malformed { .. } => {
+                        std.sys.Stdio.eprintln("bgit diff: corrupt object: ${oid.to_hex()}")
+                        return 1u8
+                    },
+                }
+                return print_changed_files(files.view_of(), stat_only, name_only, name_status, use_color)
+            }
+            // Diff working tree against `<rev>` tree!
+            let .Some(work_dir) = repo.work_dir else { return 1u8 }
+            let .Some(rtree) = sess.peel_to_tree(oid) else { return 1u8 }
+            let rmap: Map<str, (u32, git.core.Oid)> = Map.new()
+            let _ = (try sess.flatten_tree_modes(rtree, "", mut rmap)).ok()
+            let index = repo.read_index() catch { _ => return 1u8 }
+            let pset: Set<str> = Set.new()
+            let rk = rmap.keys_view()
+            for k in 0..rk.len() { pset.insert(rk[k].clone()) }
+            for k in 0..index.entries.len() { pset.insert(index.entries[k].path.clone()) }
+            let paths: Vec<str> = []
+            let pv = pset.items_view()
+            for k in 0..pv.len() {
+                if matches_pathspecs(pv[k], pathspecs.view_of()) { paths.push(pv[k].clone()) }
+            }
+            paths.sort()
+            let changed: Vec<git.odb.ChangedFile> = []
+            for k in 0..paths.len() {
+                let p = paths[k]
+                let abs = std.path.join(work_dir, p)
+                let st_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(abs)?) } catch { std.sys.IoError { .. } => .None }
+                match (rmap.lookup(p), st_opt) {
+                    (.Some((_, ro)), .None) => {
+                        let ot = read_blob_utf8_sess(mut sess, ro)
+                        changed.push(git.odb.ChangedFile { path: p.clone(), status: "deleted", old_oid: .Some(ro), new_oid: .None, diff: git.core.diff_lines(ot, "") })
+                    },
+                    (.None, .Some(_)) => {
+                        let nt = read_worktree_utf8(abs)
+                        changed.push(git.odb.ChangedFile { path: p.clone(), status: "added", old_oid: .None, new_oid: .None, diff: git.core.diff_lines("", nt) })
+                    },
+                    (.Some((_, ro)), .Some(st)) => {
+                        // Fast stat check via index if index matches rev!
+                        let skip = if index.find_idx(p) is .Some(ii) {
+                            index.entries[ii].oid == ro && git.odb.worktree_file_modified(work_dir, index.entries[ii]) == .Some(false)
+                        } else {
+                            false
+                        }
+                        if !skip {
+                            let woid = git.odb.hash_worktree_path(abs, st) catch { std.sys.IoError { .. } => ro }
+                            if woid != ro {
+                                let ot = read_blob_utf8_sess(mut sess, ro)
+                                let nt = read_worktree_utf8(abs)
+                                changed.push(git.odb.ChangedFile { path: p.clone(), status: "modified", old_oid: .Some(ro), new_oid: .Some(woid), diff: git.core.diff_lines(ot, nt) })
+                            }
+                        }
+                    },
+                    (.None, .None) => {},
+                }
+            }
+            return print_changed_files(changed.view_of(), stat_only, name_only, name_status, use_color)
+        } else {
+            // Treat unrecognized single arg as a pathspec filter for worktree diff.
+            if repo.work_dir is .Some(wd) {
+                if to_repo_rel_path(wd, ctx.repo_dir, revs[0]) is .Some(rp) {
+                    pathspecs.push(rp)
+                } else {
+                    std.sys.Stdio.eprintln("bgit diff: unknown revision: ${revs[0]}")
+                    return 1u8
+                }
+            } else {
+                std.sys.Stdio.eprintln("bgit diff: unknown revision: ${revs[0]}")
+                return 1u8
+            }
+        }
+    }
+
+    // Case 5: `bgit diff` (working tree vs `.git/index`, stat-cached!)
+    let .Some(work_dir) = repo.work_dir else { return 0u8 }
+    let index = repo.read_index() catch { _ => return 1u8 }
+    let changed: Vec<git.odb.ChangedFile> = []
+    for k in 0..index.entries.len() {
+        let e = index.entries[k]
+        if e.stage != 0u8 { continue }
+        if !matches_pathspecs(e.path, pathspecs.view_of()) { continue }
+        match git.odb.worktree_file_modified(work_dir, e) {
+            .Some(false) => continue,
+            .None => {
+                let ot = read_blob_utf8_sess(mut sess, e.oid)
+                changed.push(git.odb.ChangedFile { path: e.path.clone(), status: "deleted", old_oid: .Some(e.oid), new_oid: .None, diff: git.core.diff_lines(ot, "") })
+            },
+            .Some(true) => {
+                let ot = read_blob_utf8_sess(mut sess, e.oid)
+                let nt = read_worktree_utf8(std.path.join(work_dir, e.path))
+                changed.push(git.odb.ChangedFile { path: e.path.clone(), status: "modified", old_oid: .Some(e.oid), new_oid: .None, diff: git.core.diff_lines(ot, nt) })
+            },
+        }
+    }
+    print_changed_files(changed.view_of(), stat_only, name_only, name_status, use_color)
+}
+
+pub fn cmd_log(ctx: CliCtx, args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let max_count: u64 = 20
+    let oneline = false
+    let show_stat = false
+    let show_patch = false
+    let ref_opt: Option<str> = .None
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "-n" {
+            if i + 1 >= args.len() {
+                std.sys.Stdio.eprintln("bgit log: -n requires a count")
+                return 1u8
+            }
+            let n_opt: Option<u64> = try { .Some(std.num.parse_u64(args[i + 1])?) } catch { _ => .None }
+            let .Some(n) = n_opt else {
+                std.sys.Stdio.eprintln("bgit log: invalid count: ${args[i + 1]}")
+                return 1u8
+            }
+            max_count = n
+            i += 2
+        } else if a.starts_with("-n") && a.len() > 2 {
+            let n_opt: Option<u64> = try { .Some(std.num.parse_u64(a[2..a.len()])?) } catch { _ => .None }
+            let .Some(n) = n_opt else {
+                std.sys.Stdio.eprintln("bgit log: invalid count: ${a[2..a.len()]}")
+                return 1u8
+            }
+            max_count = n
+            i += 1
+        } else if a.len() >= 2 && a.byte(0) == '-' && a.byte(1) >= '0' && a.byte(1) <= '9' {
+            let n_opt: Option<u64> = try { .Some(std.num.parse_u64(a[1..a.len()])?) } catch { _ => .None }
+            let .Some(n) = n_opt else {
+                std.sys.Stdio.eprintln("bgit log: invalid count: ${a}")
+                return 1u8
+            }
+            max_count = n
+            i += 1
+        } else if a == "--oneline" {
+            oneline = true
+            i += 1
+        } else if a == "--stat" {
+            show_stat = true
+            i += 1
+        } else if a == "-p" || a == "--patch" {
+            show_patch = true
+            i += 1
+        } else if a.starts_with("-") {
+            std.sys.Stdio.eprintln("bgit log: unknown option: ${a}")
+            return 1u8
+        } else if ref_opt.is_none() {
+            ref_opt = .Some(a.clone())
+            i += 1
+        } else {
+            std.sys.Stdio.eprintln("bgit log: unexpected argument: ${a}")
+            return 1u8
+        }
+    }
+
+    let spec = ref_opt ?? "HEAD"
+    let .Some(repo) = open_repo_ctx(ctx) else { return 1u8 }
+    let sess = git.odb.OdbSession.open(repo)
+    defer git.odb.OdbSession.close(move sess)
+    let use_color = std.sys.Stdio.is_tty(1i32)
+
+    let commits_opt: Option<Vec<git.odb.CommitSummary>> = if spec.contains("..") {
+        let dot = spec.find("..") catch { NotFound { .. } => 0 }
+        let base_s = if dot == 0 { "HEAD" } else { spec[0..dot] }
+        let head_s = if dot + 2 >= spec.len() { "HEAD" } else { spec[(dot + 2)..spec.len()] }
+        let .Some(boid) = sess.resolve_rev(base_s) else {
+            std.sys.Stdio.eprintln("bgit log: unknown revision: ${base_s}")
+            return 1u8
+        }
+        let .Some(hoid) = sess.resolve_rev(head_s) else {
+            std.sys.Stdio.eprintln("bgit log: unknown revision: ${head_s}")
+            return 1u8
+        }
+        try { .Some(sess.commits_between(boid, hoid, max_count)?) } catch { _ => .None }
+    } else {
+        let .Some(oid) = sess.resolve_rev(spec) else {
+            std.sys.Stdio.eprintln("bgit log: unknown revision: ${spec}")
+            return 1u8
+        }
+        try { .Some(sess.walk_commits(oid, max_count)?) } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("bgit log: commit not found: ${oid.to_hex()}")
+                .None
+            },
+            std.Malformed { .. } => {
+                std.sys.Stdio.eprintln("bgit log: corrupt commit: ${oid.to_hex()}")
+                .None
+            },
+        }
+    }
+    let .Some(commits) = commits_opt else { return 1u8 }
+
+    let out = std.bytes.Bytes.new()
+    for j in 0..commits.len() {
+        let item = commits[j]
+        if oneline {
+            if use_color { out.push_str("\x1b[33m") }
+            out.push_str(item.oid.short_hex())
+            if use_color { out.push_str("\x1b[0m") }
+            out.push_byte(' ')
+            out.push_str(item.commit.subject())
+            out.push_byte('\n')
+        } else {
+            if j > 0 {
+                out.push_byte('\n')
+            }
+            if use_color { out.push_str("\x1b[33m") }
+            out.push_str("commit ")
+            out.push_str(item.oid.to_hex())
+            if use_color { out.push_str("\x1b[0m") }
+            out.push_str("\nAuthor: ")
+            out.push_str(item.commit.author.name)
+            out.push_str(" <")
+            out.push_str(item.commit.author.email)
+            out.push_str(">\n\n    ")
+            out.push_str(item.commit.subject())
+            out.push_byte('\n')
+        }
+        if show_stat || show_patch {
+            if (try sess.diff_commit(item.oid)).ok() is .Some(files) {
+                if show_stat {
+                    out.push_byte('\n')
+                    out.push_str(format_diff_stat(files.view_of(), use_color))
+                }
+                if show_patch {
+                    out.push_byte('\n')
+                    for fidx in 0..files.len() {
+                        let f = files[fidx]
+                        let old_p = if f.status == "added" { "/dev/null" } else { f.path }
+                        let new_p = if f.status == "deleted" { "/dev/null" } else { f.path }
+                        out.push_str(git.core.format_unified_diff(old_p, new_p, f.diff, 3, use_color))
+                    }
+                }
+            }
+        }
+    }
+    if write_stdout_bytes(out.view_of()) { 0u8 } else { 1u8 }
+}
+
+pub fn cmd_show(ctx: CliCtx, args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let stat_only = false
+    let name_only = false
+    let spec: str = "HEAD"
+    for i in 0..args.len() {
+        let a = args[i]
+        if a == "--stat" {
+            stat_only = true
+        } else if a == "--name-only" {
+            name_only = true
+        } else if a.starts_with("-") {
+            std.sys.Stdio.eprintln("bgit show: unknown option: ${a}")
+            return 1u8
+        } else {
+            spec = a.clone()
+        }
+    }
+
+    let .Some(repo) = open_repo_ctx(ctx) else { return 1u8 }
+    let sess = git.odb.OdbSession.open(repo)
+    defer git.odb.OdbSession.close(move sess)
+    let .Some(oid) = sess.resolve_rev(spec) else {
+        std.sys.Stdio.eprintln("bgit show: unknown object: ${spec}")
+        return 1u8
+    }
+    let obj = sess.read_object(oid) catch { _ => return 1u8 }
+    match obj.kind {
+        .Blob => {
+            if write_stdout_bytes(obj.payload.view_of()) { 0u8 } else { 1u8 }
+        },
+        .Tree => {
+            let entries = git.core.parse_tree(obj.payload.view_of()) catch { _ => return 1u8 }
+            let out = std.bytes.Bytes.new()
+            for i in 0..entries.len() {
+                out.push_str(entries[i].name)
+                if entries[i].is_dir() { out.push_byte('/') }
+                out.push_byte('\n')
+            }
+            if write_stdout_bytes(out.view_of()) { 0u8 } else { 1u8 }
+        },
+        .Tag => {
+            if write_stdout_bytes(obj.payload.view_of()) { 0u8 } else { 1u8 }
+        },
+        .Commit => {
+            let c = git.core.parse_commit(obj.payload.view_of()) catch { _ => return 1u8 }
+            let use_color = std.sys.Stdio.is_tty(1i32)
+            let out = std.bytes.Bytes.new()
+            if use_color { out.push_str("\x1b[33m") }
+            out.push_str("commit ")
+            out.push_str(oid.to_hex())
+            if use_color { out.push_str("\x1b[0m") }
+            out.push_str("\nAuthor: ")
+            out.push_str(c.author.name)
+            out.push_str(" <")
+            out.push_str(c.author.email)
+            out.push_str(">\nDate:   ")
+            out.push_str(format_timestamp(c.author.timestamp, c.author.tz))
+            out.push_str("\n\n")
+            let msg_lines = c.message.lines()
+            for i in 0..msg_lines.len() {
+                out.push_str("    ")
+                out.push_str(msg_lines[i])
+                out.push_byte('\n')
+            }
+            out.push_byte('\n')
+            if !write_stdout_bytes(out.view_of()) { return 1u8 }
+            let files = sess.diff_commit(oid) catch { _ => return 1u8 }
+            print_changed_files(files.view_of(), stat_only, name_only, false, use_color)
+        },
+    }
+}

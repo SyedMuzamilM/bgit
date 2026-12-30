@@ -1,0 +1,656 @@
+namespace git.odb
+
+priv fn make_sig(name: str, email: str, ts: i64) -> git.core.Signature {
+    git.core.Signature {
+        name: name.clone(),
+        email: email.clone(),
+        timestamp: ts,
+        tz: "+0000",
+    }
+}
+
+priv fn write_test_commit(r: Repo, tree: git.core.Oid, parents: Vec<git.core.Oid>, msg: str, ts: i64) -> git.core.Oid needs { std.sys.Fs } fails { std.sys.IoError } {
+    let sig = make_sig("Blood Tester", "test@bloodgit.dev", ts)
+    let c = git.core.Commit {
+        tree,
+        parents: parents.clone(),
+        author: sig.clone(),
+        committer: sig,
+        message: msg.clone(),
+    }
+    let payload = git.core.encode_commit(c)
+    r.write_object(.Commit, payload.view_of())?
+}
+
+test "init_bare init and open" {
+    provide { std.sys.MemFs() } {
+        let bare = Repo.init_bare("/bare.git")?
+        assert(bare.bare)
+        assert(bare.git_dir == "/bare.git")
+        assert(bare.work_dir.is_none())
+        assert(bare.head_ref()? == "refs/heads/main")
+        assert(std.sys.Fs.exists("/bare.git/objects/pack")?)
+        assert(std.sys.Fs.exists("/bare.git/refs/heads")?)
+        assert(std.sys.Fs.exists("/bare.git/refs/tags")?)
+        let cfg = std.sys.Fs.read_text("/bare.git/config")?
+        assert(cfg.contains("bare = true"))
+
+        let opened_bare = Repo.open("/bare.git/")?
+        assert(opened_bare.bare)
+        assert(opened_bare.git_dir == "/bare.git")
+
+        let work = Repo.init("/work")?
+        assert(!work.bare)
+        assert(work.git_dir == "/work/.git")
+        assert(work.work_dir == .Some("/work"))
+        assert(work.head_ref()? == "refs/heads/main")
+
+        let opened_work = Repo.open("/work")?
+        assert(!opened_work.bare)
+        assert(opened_work.git_dir == "/work/.git")
+        assert(opened_work.work_dir == .Some("/work"))
+
+        let missing = try {
+            let _ = Repo.open("/does-not-exist")?
+            false
+        } catch {
+            std.sys.IoError { .. } => true,
+        }
+        assert(missing)
+    }
+}
+
+test "write_object read_object has_object idempotent" {
+    provide { std.sys.MemFs() } {
+        let r = Repo.init_bare("/repo.git")?
+        let data = std.bytes.of_str("hello\n")
+        let oid = r.write_object(.Blob, data.view_of())?
+        assert(oid.to_hex() == "ce013625030ba8dba906f756967f9e9ca394464a")
+        assert(r.has_object(oid))
+
+        // Writing again is idempotent.
+        let oid2 = r.write_object(.Blob, data.view_of())?
+        assert(oid2 == oid)
+
+        let obj = r.read_object(oid)?
+        assert(obj.kind == .Blob)
+        assert(obj.payload == data)
+
+        let missing_oid = git.core.Oid.from_hex("1111111111111111111111111111111111111111")?
+        assert(!r.has_object(missing_oid))
+    }
+}
+
+test "refs update resolve list delete and packed-refs" {
+    provide { std.sys.MemFs() } {
+        let r = Repo.init_bare("/refs.git")?
+        let o1 = r.write_object(.Blob, std.bytes.of_str("one\n").view_of())?
+        let o2 = r.write_object(.Blob, std.bytes.of_str("two\n").view_of())?
+        let o3 = r.write_object(.Blob, std.bytes.of_str("three\n").view_of())?
+
+        assert(r.resolve_ref("HEAD").is_none())
+        r.update_ref("refs/heads/main", o1)?
+        r.update_ref("refs/heads/feat/ui", o2)?
+        r.update_ref("refs/tags/v0.1.0", o3)?
+
+        assert(r.resolve_ref("HEAD") == .Some(o1))
+        assert(r.resolve_ref("main") == .Some(o1))
+        assert(r.resolve_ref("refs/heads/feat/ui") == .Some(o2))
+        assert(r.resolve_ref("v0.1.0") == .Some(o3))
+        assert(r.resolve_ref(o2.to_hex()) == .Some(o2))
+
+        let refs = r.list_refs()
+        assert(refs.len() == 3)
+        assert(refs[0].name == "refs/heads/feat/ui")
+        assert(refs[1].name == "refs/heads/main")
+        assert(refs[2].name == "refs/tags/v0.1.0")
+
+        // Delete a loose ref.
+        r.delete_ref("refs/heads/feat/ui")?
+        assert(r.resolve_ref("refs/heads/feat/ui").is_none())
+
+        // Test packed-refs fallback & loose override.
+        let packed = "# pack-refs with: peeled\n${o2.to_hex()} refs/heads/packed-branch\n${o3.to_hex()} refs/heads/main\n^${o1.to_hex()}\n"
+        std.sys.Fs.write_atomic("/refs.git/packed-refs", std.bytes.of_str(packed).view_of())?
+        assert(r.resolve_ref("packed-branch") == .Some(o2))
+        // Loose refs/heads/main (o1) overrides packed-refs (o3).
+        assert(r.resolve_ref("main") == .Some(o1))
+
+        let refs2 = r.list_refs()
+        assert(refs2.len() == 3)
+        assert(refs2[0].name == "refs/heads/main" && refs2[0].oid == o1)
+        assert(refs2[1].name == "refs/heads/packed-branch" && refs2[1].oid == o2)
+        assert(refs2[2].name == "refs/tags/v0.1.0" && refs2[2].oid == o3)
+    }
+}
+
+test "write_tree_from_files list_tree and resolve_tree_path" {
+    provide { std.sys.MemFs() } {
+        let r = Repo.init_bare("/tree.git")?
+        let files: [(str, Vec<u8>)] = [
+            ("README.md", std.bytes.of_str("# BloodGit\n")),
+            ("src/main.blood", std.bytes.of_str("pub fn main() -> u8 { 0 }\n")),
+            ("src/lib/util.blood", std.bytes.of_str("pub fn ok() -> bool { true }\n")),
+        ]
+        let root_tree = r.write_tree_from_files(files)?
+        let top = r.list_tree(root_tree)?
+        assert(top.len() == 2)
+        assert(top[0].name == "README.md")
+        assert(top[1].name == "src" && top[1].is_dir())
+
+        let .Some(readme) = r.resolve_tree_path(root_tree, "README.md") else { assert(false) }
+        assert(!readme.is_dir())
+
+        let .Some(nested) = r.resolve_tree_path(root_tree, "src/lib/util.blood") else { assert(false) }
+        let blob = r.read_object(nested.oid)?
+        assert(blob.kind == .Blob)
+        assert(std.text.from_utf8(blob.payload)? == "pub fn ok() -> bool { true }\n")
+
+        assert(r.resolve_tree_path(root_tree, "src/missing.blood").is_none())
+        assert(r.resolve_tree_path(root_tree, "README.md/child").is_none())
+    }
+}
+
+test "walk_commits and diff_commit root and child" {
+    provide { std.sys.MemFs() } {
+        let r = Repo.init_bare("/log.git")?
+        let files1: [(str, Vec<u8>)] = [
+            ("README.md", std.bytes.of_str("line 1\nline 2\n")),
+            ("old.txt", std.bytes.of_str("goodbye\n")),
+        ]
+        let t1 = r.write_tree_from_files(files1)?
+        let c1 = write_test_commit(r, t1, [], "Initial commit\n", 1000)?
+
+        let files2: [(str, Vec<u8>)] = [
+            ("README.md", std.bytes.of_str("line 1\nline two\nline 3\n")),
+            ("src/app.blood", std.bytes.of_str("pub fn run() {}\n")),
+        ]
+        let t2 = r.write_tree_from_files(files2)?
+        let c2 = write_test_commit(r, t2, [c1], "Update README and add app\n", 2000)?
+
+        r.update_ref("refs/heads/main", c2)?
+
+        let log = r.walk_commits(c2, 10)?
+        assert(log.len() == 2)
+        assert(log[0].oid == c2 && log[0].commit.subject() == "Update README and add app")
+        assert(log[1].oid == c1 && log[1].commit.subject() == "Initial commit")
+
+        let log_one = r.walk_commits(c2, 1)?
+        assert(log_one.len() == 1)
+        assert(log_one[0].oid == c2)
+
+        // Root commit diff: both files added.
+        let d1 = r.diff_commit(c1)?
+        assert(d1.len() == 2)
+        assert(d1[0].path == "README.md" && d1[0].status == "added" && d1[0].diff.additions == 2)
+        assert(d1[1].path == "old.txt" && d1[1].status == "added" && d1[1].diff.additions == 1)
+
+        // Child commit diff: modified, deleted, added.
+        let d2 = r.diff_commit(c2)?
+        assert(d2.len() == 3)
+        assert(d2[0].path == "README.md" && d2[0].status == "modified")
+        assert(d2[0].diff.additions == 2 && d2[0].diff.deletions == 1)
+        assert(d2[1].path == "old.txt" && d2[1].status == "deleted" && d2[1].diff.deletions == 1)
+        assert(d2[2].path == "src/app.blood" && d2[2].status == "added" && d2[2].diff.additions == 1)
+    }
+}
+
+priv fn push_test_pack_header(pack_type: u8, size: u64, mut out: std.bytes.Bytes) {
+    let rem = size >> 4
+    let first: u8 = ((pack_type & 0x07u8) << 4) | (size & 0x0fu64).to_u8()
+    if rem > 0 {
+        out.push_byte(first | 0x80u8)
+        while rem > 0 {
+            let chunk: u8 = (rem & 0x7fu64).to_u8()
+            rem = rem >> 7
+            if rem > 0 {
+                out.push_byte(chunk | 0x80u8)
+            } else {
+                out.push_byte(chunk)
+            }
+        }
+    } else {
+        out.push_byte(first)
+    }
+}
+
+priv fn build_thin_ref_delta_pack(base_oid: git.core.Oid, base_len: u64, insert_bytes: [u8]) -> Vec<u8> {
+    // Delta: copy all base_len bytes from offset 0, then insert insert_bytes.
+    let delta = std.bytes.Bytes.new()
+    // Source size varint (single byte < 128).
+    delta.push_byte(base_len.to_u8())
+    // Dest size varint (single byte < 128).
+    let dst_len = base_len + insert_bytes.len()
+    delta.push_byte(dst_len.to_u8())
+    // Copy command: 0x80 | 0x10 (size byte 0).
+    delta.push_byte(0x90u8)
+    delta.push_byte(base_len.to_u8())
+    // Insert command: length byte (1..127), then literal bytes.
+    delta.push_byte(insert_bytes.len().to_u8())
+    delta.push_bytes(insert_bytes)
+
+    let out = std.bytes.Bytes.new()
+    out.push_str("PACK")
+    out.push_u32_be(2u32)
+    out.push_u32_be(1u32)
+    push_test_pack_header(7u8, delta.len(), mut out)
+    out.push_bytes(base_oid.bytes)
+    let z = std.compress.deflate.deflate_zlib(delta.view_of())
+    out.push_bytes(z.view_of())
+    let sha = std.crypto.sha1(out.view_of())
+    out.push_bytes(sha)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "collect_reachable build_packfile and ingest_pack roundtrip" {
+    provide { std.sys.MemFs() } {
+        let src = Repo.init_bare("/src.git")?
+        let t1 = src.write_tree_from_files([
+            ("a.txt", std.bytes.of_str("alpha\n")),
+            ("dir/b.txt", std.bytes.of_str("beta\n")),
+        ])?
+        let c1 = write_test_commit(src, t1, [], "c1\n", 1000)?
+
+        let t2 = src.write_tree_from_files([
+            ("a.txt", std.bytes.of_str("alpha\n")),
+            ("dir/b.txt", std.bytes.of_str("beta v2\n")),
+            ("c.txt", std.bytes.of_str("gamma\n")),
+        ])?
+        let c2 = write_test_commit(src, t2, [c1], "c2\n", 2000)?
+
+        // Full clone into brand-new bare repo.
+        let dst = Repo.init_bare("/dst.git")?
+        let all_entries = src.collect_reachable([c1], [])?
+        assert(all_entries.len() == 5) // c1, t1, dir, a.txt, dir/b.txt
+        let pack1 = git.core.build_packfile(all_entries.view_of())
+        let ingested1 = dst.ingest_pack(pack1.view_of())?
+        assert(ingested1.len() == 5)
+        assert(dst.has_object(c1))
+        dst.update_ref("refs/heads/main", c1)?
+
+        // Incremental push (haves = [c1]) sends only new objects for c2.
+        let inc_entries = src.collect_reachable([c2], [c1])?
+        assert(inc_entries.len() == 5) // c2, t2, new dir, beta v2, gamma (a.txt reused!)
+        let pack2 = git.core.build_packfile(inc_entries.view_of())
+        let ingested2 = dst.ingest_pack(pack2.view_of())?
+        assert(ingested2.len() == 5)
+        dst.update_ref("refs/heads/main", c2)?
+
+        let log = dst.walk_commits(c2, 10)?
+        assert(log.len() == 2)
+        assert(log[0].oid == c2)
+        assert(log[1].oid == c1)
+        let .Some(b_entry) = dst.resolve_tree_path(t2, "dir/b.txt") else { assert(false) }
+        assert(std.text.from_utf8(dst.read_object(b_entry.oid)?.payload)? == "beta v2\n")
+    }
+}
+
+test "read_object packfile fallback and thin REF_DELTA ingest" {
+    provide { std.sys.MemFs() } {
+        // Packfile fallback without loose objects.
+        let r_pack = Repo.init_bare("/packed.git")?
+        let base_data = std.bytes.of_str("hello ")
+        let base_oid = git.core.Oid.hash_object(.Blob, base_data.view_of())
+        let entry = git.core.PackEntry {
+            kind: .Blob,
+            oid: base_oid,
+            payload: base_data.clone(),
+        }
+        let pack = git.core.build_packfile([entry])
+        std.sys.Fs.write_atomic("/packed.git/objects/pack/pack-test.pack", pack.view_of())?
+
+        assert(r_pack.has_object(base_oid))
+        let read_back = r_pack.read_object(base_oid)?
+        assert(read_back.kind == .Blob)
+        assert(read_back.payload == base_data)
+
+        // Thin REF_DELTA pack referencing base_oid already stored in r_pack.
+        let suffix = std.bytes.of_str("bloodgit!\n")
+        let thin_pack = build_thin_ref_delta_pack(base_oid, base_data.len(), suffix.view_of())
+        let out_oids = r_pack.ingest_pack(thin_pack.view_of())?
+        assert(out_oids.len() == 1)
+        let expected_data = std.bytes.of_str("hello bloodgit!\n")
+        let expected_oid = git.core.Oid.hash_object(.Blob, expected_data.view_of())
+        assert(out_oids[0] == expected_oid)
+        assert(r_pack.read_object(expected_oid)?.payload == expected_data)
+    }
+}
+
+priv fn make_repo_file(rev: u64) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    for i in 0..80 {
+        if i == rev * 10 {
+            b.push_str("    pub fn handler_${i}() -> u64 { return ${rev * 100} }\n")
+        } else {
+            b.push_str("    pub fn handler_${i}() -> u64 { return ${i} }\n")
+        }
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn remove_all_loose_objects(git_dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let obj_dir = std.path.join(git_dir, "objects")
+    let subdirs = std.sys.Fs.list(obj_dir)?
+    for i in 0..subdirs.len() {
+        let de = subdirs[i]
+        if de.kind == .Dir && de.name.len() == 2 {
+            let fan_dir = std.path.join(obj_dir, de.name)
+            let files = std.sys.Fs.list(fan_dir)?
+            for j in 0..files.len() {
+                if files[j].kind == .File {
+                    std.sys.Fs.remove(std.path.join(fan_dir, files[j].name))?
+                }
+            }
+        }
+    }
+}
+
+test "repack writes delta pack and idx v2 and serves reads after deleting loose objects" {
+    provide { std.sys.MemFs() } {
+        let r = Repo.init_bare("/repack.git")?
+        let f1 = make_repo_file(1)
+        let f2 = make_repo_file(2)
+        let f3 = make_repo_file(3)
+
+        let t1 = r.write_tree_from_files([("app.blood", f1.clone())])?
+        let c1 = write_test_commit(r, t1, [], "rev 1\n", 1000)?
+        let t2 = r.write_tree_from_files([("app.blood", f2.clone())])?
+        let c2 = write_test_commit(r, t2, [c1], "rev 2\n", 2000)?
+        let t3 = r.write_tree_from_files([("app.blood", f3.clone())])?
+        let c3 = write_test_commit(r, t3, [c2], "rev 3\n", 3000)?
+        r.update_ref("refs/heads/main", c3)?
+
+        let b1 = git.core.Oid.hash_object(.Blob, f1.view_of())
+        let b2 = git.core.Oid.hash_object(.Blob, f2.view_of())
+        let b3 = git.core.Oid.hash_object(.Blob, f3.view_of())
+
+        let (pack_oid, count) = r.repack()?
+        assert(count == 9) // 3 commits + 3 trees + 3 blobs
+        let pack_hex = pack_oid.to_hex()
+        assert(std.sys.Fs.exists("/repack.git/objects/pack/pack-${pack_hex}.pack")?)
+        assert(std.sys.Fs.exists("/repack.git/objects/pack/pack-${pack_hex}.idx")?)
+
+        // Delete every loose object so reads MUST go through .idx v2 + read_pack_object_at.
+        remove_all_loose_objects("/repack.git")?
+
+        assert(r.has_object(c1))
+        assert(r.has_object(c2))
+        assert(r.has_object(c3))
+        assert(r.has_object(b1))
+        assert(r.has_object(b2))
+        assert(r.has_object(b3))
+
+        assert(r.read_object(b1)?.payload == f1)
+        assert(r.read_object(b2)?.payload == f2)
+        assert(r.read_object(b3)?.payload == f3)
+        let log = r.walk_commits(c3, 10)?
+        assert(log.len() == 3)
+        assert(log[0].oid == c3 && log[1].oid == c2 && log[2].oid == c1)
+    }
+}
+
+test "diff_refs commits_between and find_merge_base across diverged branches" {
+    provide { std.sys.MemFs() } {
+        let r = Repo.init_bare("/cmp.git")?
+        let t_base = r.write_tree_from_files([
+            ("README.md", std.bytes.of_str("base\n")),
+            ("shared.txt", std.bytes.of_str("same\n")),
+        ])?
+        let c_base = write_test_commit(r, t_base, [], "base\n", 1000)?
+
+        let t_main = r.write_tree_from_files([
+            ("README.md", std.bytes.of_str("main readme\n")),
+            ("shared.txt", std.bytes.of_str("same\n")),
+            ("main_only.txt", std.bytes.of_str("m\n")),
+        ])?
+        let c_main = write_test_commit(r, t_main, [c_base], "main 1\n", 2000)?
+
+        let t_feat1 = r.write_tree_from_files([
+            ("README.md", std.bytes.of_str("base\n")),
+            ("shared.txt", std.bytes.of_str("same\n")),
+            ("feat.txt", std.bytes.of_str("f1\n")),
+        ])?
+        let c_feat1 = write_test_commit(r, t_feat1, [c_base], "feat 1\n", 2500)?
+
+        let t_feat2 = r.write_tree_from_files([
+            ("README.md", std.bytes.of_str("base\n")),
+            ("shared.txt", std.bytes.of_str("same\n")),
+            ("feat.txt", std.bytes.of_str("f2\n")),
+            ("extra.txt", std.bytes.of_str("e\n")),
+        ])?
+        let c_feat2 = write_test_commit(r, t_feat2, [c_feat1], "feat 2\n", 3000)?
+
+        r.update_ref("refs/heads/main", c_main)?
+        r.update_ref("refs/heads/feat", c_feat2)?
+
+        assert(r.find_merge_base(c_main, c_feat2) == .Some(c_base))
+        assert(r.find_merge_base(c_base, c_feat2) == .Some(c_base))
+        assert(r.find_merge_base(c_feat2, c_feat2) == .Some(c_feat2))
+
+        let between = r.commits_between("main", "feat", 10)?
+        assert(between.len() == 2)
+        assert(between[0].oid == c_feat2)
+        assert(between[1].oid == c_feat1)
+
+        let between_one = r.commits_between("main", "feat", 1)?
+        assert(between_one.len() == 1)
+        assert(between_one[0].oid == c_feat2)
+
+        let diffs = r.diff_refs("main", "feat")?
+        assert(diffs.len() == 4)
+        assert(diffs[0].path == "README.md" && diffs[0].status == "modified")
+        assert(diffs[1].path == "extra.txt" && diffs[1].status == "added")
+        assert(diffs[2].path == "feat.txt" && diffs[2].status == "added")
+        assert(diffs[3].path == "main_only.txt" && diffs[3].status == "deleted")
+    }
+}
+
+test "merge_branches clean merge squash fast-forward and conflict" {
+    provide { std.sys.MemFs() } {
+        let r = Repo.init_bare("/merge.git")?
+        let author = make_sig("Merger", "merge@bloodgit.dev", 5000)
+
+        let t0 = r.write_tree_from_files([
+            ("file.txt", std.bytes.of_str("base\n")),
+            ("keep.txt", std.bytes.of_str("keep\n")),
+        ])?
+        let c0 = write_test_commit(r, t0, [], "root\n", 1000)?
+
+        let t_main = r.write_tree_from_files([
+            ("file.txt", std.bytes.of_str("base\n")),
+            ("keep.txt", std.bytes.of_str("keep\n")),
+            ("main.txt", std.bytes.of_str("from main\n")),
+        ])?
+        let c_main = write_test_commit(r, t_main, [c0], "main add\n", 2000)?
+
+        let t_feat = r.write_tree_from_files([
+            ("file.txt", std.bytes.of_str("base\n")),
+            ("keep.txt", std.bytes.of_str("keep\n")),
+            ("feat.txt", std.bytes.of_str("from feat\n")),
+        ])?
+        let c_feat = write_test_commit(r, t_feat, [c0], "feat add\n", 2500)?
+
+        r.update_ref("refs/heads/main", c_main)?
+        r.update_ref("refs/heads/feat", c_feat)?
+        r.update_ref("refs/heads/squash_target", c_main)?
+
+        // Up-to-date check.
+        assert(r.merge_branches("main", "main", author, "noop\n", "merge")? == .UpToDate(c_main))
+
+        // Clean 3-way mergeability check.
+        assert(r.check_mergeable("feat", "main").is_ok())
+
+        // Real 2-parent merge commit preserving both branches' files.
+        let m_res = r.merge_branches("feat", "main", author, "Merge feat\n", "merge")?
+        let m_oid = match m_res {
+            .Merged(o) => o,
+            _ => {
+                assert(false)
+                c0
+            },
+        }
+        assert(r.resolve_ref("main") == .Some(m_oid))
+        let m_commit = git.core.parse_commit(r.read_object(m_oid)?.payload.view_of())?
+        assert(m_commit.parents.len() == 2)
+        assert(m_commit.parents[0] == c_main && m_commit.parents[1] == c_feat)
+        assert(r.resolve_tree_path(m_commit.tree, "main.txt").is_some())
+        assert(r.resolve_tree_path(m_commit.tree, "feat.txt").is_some())
+        assert(r.resolve_tree_path(m_commit.tree, "file.txt").is_some())
+
+        // Squash merge creates a 1-parent commit with both files.
+        let s_res = r.merge_branches("feat", "squash_target", author, "Squash feat\n", "squash")?
+        let s_oid = match s_res {
+            .Squashed(o) => o,
+            _ => {
+                assert(false)
+                c0
+            },
+        }
+        let s_commit = git.core.parse_commit(r.read_object(s_oid)?.payload.view_of())?
+        assert(s_commit.parents.len() == 1 && s_commit.parents[0] == c_main)
+        assert(r.resolve_tree_path(s_commit.tree, "main.txt").is_some())
+        assert(r.resolve_tree_path(s_commit.tree, "feat.txt").is_some())
+
+        // Fast-forward merge.
+        r.update_ref("refs/heads/ff_base", c0)?
+        let ff_res = r.merge_branches("feat", "ff_base", author, "ff\n", "ff")?
+        assert(ff_res == .FastForward(c_feat))
+        assert(r.resolve_ref("ff_base") == .Some(c_feat))
+
+        // Conflict: both branches modify file.txt to different contents.
+        let t_ca = r.write_tree_from_files([
+            ("file.txt", std.bytes.of_str("version A\n")),
+            ("keep.txt", std.bytes.of_str("keep\n")),
+        ])?
+        let c_ca = write_test_commit(r, t_ca, [c0], "conflict A\n", 3000)?
+        let t_cb = r.write_tree_from_files([
+            ("file.txt", std.bytes.of_str("version B\n")),
+            ("keep.txt", std.bytes.of_str("keep\n")),
+        ])?
+        let c_cb = write_test_commit(r, t_cb, [c0], "conflict B\n", 3500)?
+        r.update_ref("refs/heads/conflict_a", c_ca)?
+        r.update_ref("refs/heads/conflict_b", c_cb)?
+
+        let chk = r.check_mergeable("conflict_b", "conflict_a")
+        assert(chk == .Err(["file.txt"]))
+
+        let c_res = r.merge_branches("conflict_b", "conflict_a", author, "should conflict\n", "merge")?
+        assert(c_res == .Conflict(["file.txt"]))
+        // Ref must NOT be mutated on conflict.
+        assert(r.resolve_ref("conflict_a") == .Some(c_ca))
+    }
+}
+
+test "create_branch create_tag and fork_to" {
+    provide { std.sys.MemFs() } {
+        let r = Repo.init_bare("/orig.git")?
+        let t1 = r.write_tree_from_files([
+            ("hello.txt", std.bytes.of_str("hello world\n")),
+        ])?
+        let c1 = write_test_commit(r, t1, [], "init\n", 1000)?
+        r.update_ref("refs/heads/main", c1)?
+
+        let b_oid = r.create_branch("feature/login", "main")?
+        assert(b_oid == c1)
+        assert(r.resolve_ref("refs/heads/feature/login") == .Some(c1))
+
+        let bad_branch = try {
+            let _ = r.create_branch("../escape", "main")?
+            false
+        } catch {
+            std.sys.IoError { .. } => true,
+        }
+        assert(bad_branch)
+
+        let tag_oid = r.create_tag("v1.0.0", "feature/login")?
+        assert(tag_oid == c1)
+        assert(r.resolve_ref("refs/tags/v1.0.0") == .Some(c1))
+
+        let fork = r.fork_to("/fork.git")?
+        assert(fork.bare)
+        assert(fork.head_ref()? == "refs/heads/main")
+        assert(fork.resolve_ref("main") == .Some(c1))
+        assert(fork.resolve_ref("refs/heads/feature/login") == .Some(c1))
+        assert(fork.resolve_ref("refs/tags/v1.0.0") == .Some(c1))
+        let fork_log = fork.walk_commits(c1, 5)?
+        assert(fork_log.len() == 1 && fork_log[0].oid == c1)
+
+        // Mutating original ref does not mutate forked repo.
+        let t2 = r.write_tree_from_files([
+            ("hello.txt", std.bytes.of_str("updated\n")),
+        ])?
+        let c2 = write_test_commit(r, t2, [c1], "second\n", 2000)?
+        r.update_ref("refs/heads/main", c2)?
+        assert(fork.resolve_ref("main") == .Some(c1))
+        assert(!fork.has_object(c2))
+    }
+}
+
+test "search_code and blame_file" {
+    provide { std.sys.MemFs() } {
+        let r = Repo.init_bare("/search_blame.git")?
+
+        let sig_alice = make_sig("Alice", "alice@bloodgit.dev", 1000)
+        let sig_bob = make_sig("Bob", "bob@bloodgit.dev", 2000)
+        let sig_carol = make_sig("Carol", "carol@bloodgit.dev", 3000)
+
+        let t1 = r.write_tree_from_files([
+            ("src/app.blood", std.bytes.of_str("line one\nline two\n")),
+            ("bin/blob.dat", [0u8, 1u8, 2u8, 65u8, 66u8]),
+        ])?
+        let c1_raw = git.core.encode_commit(git.core.Commit {
+            tree: t1,
+            parents: [],
+            author: sig_alice.clone(),
+            committer: sig_alice,
+            message: "alice init\n",
+        })
+        let c1 = r.write_object(.Commit, c1_raw.view_of())?
+
+        let t2 = r.write_tree_from_files([
+            ("src/app.blood", std.bytes.of_str("line one\nLINE TWO BY BOB\n")),
+            ("docs/notes.md", std.bytes.of_str("Remember the needle here\n")),
+            ("bin/blob.dat", [0u8, 1u8, 2u8, 65u8, 66u8]),
+        ])?
+        let c2_raw = git.core.encode_commit(git.core.Commit {
+            tree: t2,
+            parents: [c1],
+            author: sig_bob.clone(),
+            committer: sig_bob,
+            message: "bob edits line 2\n",
+        })
+        let c2 = r.write_object(.Commit, c2_raw.view_of())?
+
+        let t3 = r.write_tree_from_files([
+            ("src/app.blood", std.bytes.of_str("line one\nLINE TWO BY BOB\ncarol needle line\n")),
+            ("docs/notes.md", std.bytes.of_str("Remember the needle here\n")),
+            ("bin/blob.dat", [0u8, 1u8, 2u8, 65u8, 66u8]),
+        ])?
+        let c3_raw = git.core.encode_commit(git.core.Commit {
+            tree: t3,
+            parents: [c2],
+            author: sig_carol.clone(),
+            committer: sig_carol,
+            message: "carol appends line 3\n",
+        })
+        let c3 = r.write_object(.Commit, c3_raw.view_of())?
+        r.update_ref("refs/heads/main", c3)?
+
+        // Case-insensitive search skips binary blob.
+        let hits = r.search_code("main", "NEEDLE", 10)
+        assert(hits.len() == 2)
+        assert(hits[0].path == "docs/notes.md" && hits[0].line_num == 1)
+        assert(hits[1].path == "src/app.blood" && hits[1].line_num == 3)
+
+        let one_hit = r.search_code("main", "needle", 1)
+        assert(one_hit.len() == 1)
+
+        // Blame attributes each line to its exact author and commit.
+        let blame = r.blame_file("main", "src/app.blood")?
+        assert(blame.len() == 3)
+        assert(blame[0].line_num == 1 && blame[0].author == "Alice" && blame[0].oid_hex == c1.to_hex())
+        assert(blame[1].line_num == 2 && blame[1].author == "Bob" && blame[1].oid_hex == c2.to_hex())
+        assert(blame[2].line_num == 3 && blame[2].author == "Carol" && blame[2].oid_hex == c3.to_hex())
+        assert(blame[2].oid_short == c3.short_hex() && blame[2].timestamp == 3000)
+    }
+}

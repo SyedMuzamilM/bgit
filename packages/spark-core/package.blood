@@ -1,0 +1,6 @@
+/// Pure zero-capability React-like VDOM, keyed diff/patch reconciler, hooks, signals, and SPA router for wasm32.
+Package {
+    name: "spark.core"
+    src: "src"
+    caps: []
+}

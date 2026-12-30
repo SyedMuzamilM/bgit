@@ -1,0 +1,9 @@
+/// Pure zero-capability Git Smart HTTP wire protocol (pkt-line, upload-pack, receive-pack).
+Package {
+    name: "git.wire"
+    src: "src"
+    caps: []
+    deps: [
+        Dep { name: "git.core", caps: [] }
+    ]
+}

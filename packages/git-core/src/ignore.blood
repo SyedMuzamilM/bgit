@@ -1,0 +1,258 @@
+/// Pure-Blood `.gitignore` rule parser and matcher.
+namespace git.core
+
+@derive(Eq, Show)
+pub struct IgnoreRule {
+    pub base_dir: str,
+    pub pattern: str,
+    pub negated: bool,
+    pub dir_only: bool,
+    pub anchored: bool,
+}
+
+pub struct IgnoreMatcher {
+    pub rules: Vec<IgnoreRule>,
+}
+
+pub fn IgnoreMatcher.new() -> IgnoreMatcher {
+    IgnoreMatcher { rules: [] }
+}
+
+/// Parses `.gitignore` file content anchored at `base_dir` (`""` for repo root, or `"sub/dir"`).
+pub fn IgnoreMatcher.add_gitignore(mut m: IgnoreMatcher, base_dir: str, content: str) {
+    let lines = content.lines()
+    for i in 0..lines.len() {
+        let raw = lines[i]
+        // Strip trailing \r
+        let end = raw.len()
+        if end > 0 && raw.byte(end - 1) == '\r' {
+            end -= 1
+        }
+        // Strip unescaped trailing spaces
+        while end > 0 && raw.byte(end - 1) == ' ' {
+            if end >= 2 && raw.byte(end - 2) == '\\' {
+                break
+            }
+            end -= 1
+        }
+        let line = raw[0..end]
+        if line.is_empty() || line.byte(0) == '#' {
+            continue
+        }
+        let negated = false
+        let start: u64 = 0
+        if line.byte(0) == '!' {
+            negated = true
+            start = 1
+        } else if line.byte(0) == '\\' && line.len() > 1 && (line.byte(1) == '#' || line.byte(1) == '!') {
+            start = 1
+        }
+        if start >= line.len() {
+            continue
+        }
+        let pat_slice = line[start..line.len()]
+        let dir_only = false
+        let pend = pat_slice.len()
+        if pend > 0 && pat_slice.byte(pend - 1) == '/' {
+            dir_only = true
+            pend -= 1
+        }
+        if pend == 0 {
+            continue
+        }
+        let pat2 = pat_slice[0..pend]
+        let anchored = false
+        let pstart: u64 = 0
+        if pat2.byte(0) == '/' {
+            anchored = true
+            pstart = 1
+        }
+        let pat_final = pat2[pstart..pat2.len()]
+        if pat_final.is_empty() {
+            continue
+        }
+        // Any remaining '/' inside the pattern anchors it to base_dir.
+        if !anchored {
+            for j in 0..pat_final.len() {
+                if pat_final.byte(j) == '/' {
+                    anchored = true
+                    break
+                }
+            }
+        }
+        m.rules.push(IgnoreRule {
+            base_dir: base_dir.clone(),
+            pattern: pat_final.clone(),
+            negated,
+            dir_only,
+            anchored,
+        })
+    }
+}
+
+/// Zero-allocation glob matching directly over `str.byte(i)` supporting `*`, `?`, `**`, and `[...]`.
+priv fn glob_match_str_inner(pat: str, pi: u64, text: str, ti: u64) -> bool {
+    let plen = pat.len()
+    let tlen = text.len()
+    let p = pi
+    let t = ti
+
+    while p < plen {
+        let pc = pat.byte(p)
+        if pc == '*' {
+            if p + 1 < plen && pat.byte(p + 1) == '*' {
+                let next_p = p + 2
+                if next_p < plen && pat.byte(next_p) == '/' {
+                    next_p += 1
+                    if glob_match_str_inner(pat, next_p, text, t) {
+                        return true
+                    }
+                    let cur = t
+                    while cur < tlen {
+                        if text.byte(cur) == '/' {
+                            if glob_match_str_inner(pat, next_p, text, cur + 1) {
+                                return true
+                            }
+                        }
+                        cur += 1
+                    }
+                    return false
+                }
+                if next_p == plen {
+                    return true
+                }
+                let cur = t
+                while cur <= tlen {
+                    if glob_match_str_inner(pat, next_p, text, cur) {
+                        return true
+                    }
+                    cur += 1
+                }
+                return false
+            }
+            let next_p = p + 1
+            let cur = t
+            while true {
+                if glob_match_str_inner(pat, next_p, text, cur) {
+                    return true
+                }
+                if cur >= tlen || text.byte(cur) == '/' {
+                    break
+                }
+                cur += 1
+            }
+            return false
+        } else if pc == '?' {
+            if t >= tlen || text.byte(t) == '/' {
+                return false
+            }
+            p += 1
+            t += 1
+        } else if pc == '[' {
+            if t >= tlen || text.byte(t) == '/' {
+                return false
+            }
+            let tc = text.byte(t)
+            let q = p + 1
+            let inv = false
+            if q < plen && (pat.byte(q) == '!' || pat.byte(q) == '^') {
+                inv = true
+                q += 1
+            }
+            let matched = false
+            let closed = false
+            while q < plen {
+                let qc = pat.byte(q)
+                if qc == ']' {
+                    closed = true
+                    q += 1
+                    break
+                }
+                if q + 2 < plen && pat.byte(q + 1) == '-' && pat.byte(q + 2) != ']' {
+                    if tc >= qc && tc <= pat.byte(q + 2) {
+                        matched = true
+                    }
+                    q += 3
+                } else {
+                    if tc == qc {
+                        matched = true
+                    }
+                    q += 1
+                }
+            }
+            if !closed {
+                if tc != '[' { return false }
+                p += 1
+                t += 1
+            } else {
+                if inv { matched = !matched }
+                if !matched { return false }
+                p = q
+                t += 1
+            }
+        } else if pc == '\\' && p + 1 < plen {
+            if t >= tlen || text.byte(t) != pat.byte(p + 1) {
+                return false
+            }
+            p += 2
+            t += 1
+        } else {
+            if t >= tlen || text.byte(t) != pc {
+                return false
+            }
+            p += 1
+            t += 1
+        }
+    }
+    t == tlen
+}
+
+pub fn glob_match(pattern: str, text: str) -> bool {
+    glob_match_str_inner(pattern, 0, text, 0)
+}
+
+priv fn rule_matches(rule: IgnoreRule, rel_path: str, is_dir: bool) -> bool {
+    if rule.dir_only && !is_dir {
+        return false
+    }
+    let sub_start: u64 = if rule.base_dir.is_empty() {
+        0u64
+    } else {
+        let blen = rule.base_dir.len()
+        if rel_path.len() <= blen || !rel_path.starts_with(rule.base_dir) || rel_path.byte(blen) != '/' {
+            return false
+        }
+        blen + 1
+    }
+    let sub_path = rel_path[sub_start..rel_path.len()]
+    if rule.anchored {
+        glob_match_str_inner(rule.pattern, 0, sub_path, 0)
+    } else {
+        let last_slash: u64 = 0
+        let has_slash = false
+        for i in 0..sub_path.len() {
+            if sub_path.byte(i) == '/' {
+                last_slash = i
+                has_slash = true
+            }
+        }
+        let base_name = if has_slash {
+            sub_path[(last_slash + 1)..sub_path.len()]
+        } else {
+            sub_path
+        }
+        glob_match_str_inner(rule.pattern, 0, base_name, 0)
+    }
+}
+
+/// Evaluates all rules in order (last matching rule wins, respecting `!` negation).
+pub fn IgnoreMatcher.is_ignored(m: IgnoreMatcher, rel_path: str, is_dir: bool) -> bool {
+    let ignored = false
+    for i in 0..m.rules.len() {
+        let r = m.rules[i]
+        if rule_matches(r, rel_path, is_dir) {
+            ignored = !r.negated
+        }
+    }
+    ignored
+}

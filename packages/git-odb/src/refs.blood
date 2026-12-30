@@ -1,0 +1,274 @@
+namespace git.odb
+
+@derive(Eq, Show)
+pub struct RefEntry {
+    pub name: str,
+    pub oid: git.core.Oid,
+}
+
+priv fn validate_refname(refname: str) -> bool {
+    if refname.is_empty() || refname.starts_with("/") {
+        return false
+    }
+    if refname.contains("..") {
+        return false
+    }
+    true
+}
+
+priv fn compare_str(a: str, b: str) -> Ordering {
+    let min_len = std.num.min<u64>(a.len(), b.len())
+    for i in 0..min_len {
+        let ab = a.byte(i)
+        let bb = b.byte(i)
+        if ab < bb { return .Less }
+        if ab > bb { return .Greater }
+    }
+    if a.len() < b.len() {
+        .Less
+    } else if a.len() > b.len() {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+priv fn parse_packed_refs_text(text: str, mut out: Map<str, git.core.Oid>) {
+    let lines = text.lines()
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        if line.is_empty() || line.starts_with("#") || line.starts_with("^") {
+            continue
+        }
+        let sp = line.find(" ") catch { NotFound { .. } => continue }
+        let hex = line[0..sp]
+        let name = line[(sp + 1)..line.len()].trim()
+        if name.is_empty() {
+            continue
+        }
+        let oid = git.core.Oid.from_hex(hex) catch { std.Malformed { .. } => continue }
+        out.insert(name.clone(), oid)
+    }
+}
+
+priv fn load_packed_refs(r: Repo) -> Map<str, git.core.Oid> needs { std.sys.Fs } {
+    let out: Map<str, git.core.Oid> = Map.new()
+    let path = std.path.join(r.git_dir, "packed-refs")
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => return out,
+        std.Malformed { .. } => return out,
+    }
+    parse_packed_refs_text(text, mut out)
+    out
+}
+
+pub fn Repo.head_ref(r: Repo) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let head_path = std.path.join(r.git_dir, "HEAD")
+    let raw = std.sys.Fs.read(head_path)?
+    let text = std.text.from_utf8(raw) catch {
+        _ => fail std.sys.IoError { kind: .Invalid, path: head_path }
+    }
+    let trimmed = text.trim()
+    if trimmed.starts_with("ref: ") {
+        trimmed[5..trimmed.len()].trim().clone()
+    } else {
+        trimmed.clone()
+    }
+}
+
+priv fn resolve_ref_exact(r: Repo, refname: str, depth: u64) -> Option<git.core.Oid> needs { std.sys.Fs } {
+    if depth > 8 || !validate_refname(refname) {
+        return .None
+    }
+    let path = std.path.join(r.git_dir, refname)
+    let text_opt: Option<str> = try {
+        .Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+    if text_opt is .Some(raw) {
+        let trimmed = raw.trim()
+        if trimmed.starts_with("ref: ") {
+            let target = trimmed[5..trimmed.len()].trim()
+            return resolve_ref_exact(r, target, depth + 1)
+        }
+        let oid = git.core.Oid.from_hex(trimmed) catch { std.Malformed { .. } => return .None }
+        return .Some(oid)
+    }
+    let packed = load_packed_refs(r)
+    packed.lookup(refname)
+}
+
+pub fn Repo.resolve_ref(r: Repo, refname: str) -> Option<git.core.Oid> needs { std.sys.Fs } {
+    let name = refname.trim()
+    if name.is_empty() {
+        return .None
+    }
+    if name == "HEAD" || name == "@" {
+        return resolve_ref_exact(r, "HEAD", 0)
+    }
+    if name.starts_with("refs/") {
+        return resolve_ref_exact(r, name, 0)
+    }
+    if resolve_ref_exact(r, "refs/heads/${name}", 0) is .Some(o) {
+        return .Some(o)
+    }
+    if resolve_ref_exact(r, "refs/tags/${name}", 0) is .Some(o) {
+        return .Some(o)
+    }
+    if resolve_ref_exact(r, "refs/remotes/${name}", 0) is .Some(o) {
+        return .Some(o)
+    }
+    if resolve_ref_exact(r, "refs/remotes/origin/${name}", 0) is .Some(o) {
+        return .Some(o)
+    }
+    if resolve_ref_exact(r, name, 0) is .Some(o) {
+        return .Some(o)
+    }
+    if name.len() == 40 {
+        let oid = git.core.Oid.from_hex(name) catch { std.Malformed { .. } => return .None }
+        return .Some(oid)
+    }
+    if name.len() >= 4 && name.len() < 40 {
+        if r.resolve_oid_prefix(name) is .Some(o) {
+            return .Some(o)
+        }
+    }
+    .None
+}
+
+/// Lists all refs including `refs/heads`, `refs/tags`, `refs/remotes`, and `packed-refs`.
+pub fn Repo.list_all_refs(r: Repo) -> Vec<RefEntry> needs { std.sys.Fs } {
+    let by_name = load_packed_refs(r)
+    walk_refs_dir(r, "refs/heads", mut by_name)
+    walk_refs_dir(r, "refs/tags", mut by_name)
+    walk_refs_dir(r, "refs/remotes", mut by_name)
+
+    let keys = by_name.keys_view()
+    let entries: Vec<RefEntry> = []
+    for i in 0..keys.len() {
+        let name = keys[i]
+        if by_name.lookup(name) is .Some(oid) {
+            entries.push(RefEntry { name: name.clone(), oid })
+        }
+    }
+    entries.sort_by { a, b => compare_str(a.name, b.name) }
+    entries
+}
+
+/// Sets `HEAD` to point symbolically to `refname` (e.g. `"refs/heads/feature"`) or a detached OID hex.
+pub fn Repo.set_head_symref(r: Repo, refname: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let content = std.bytes.of_str("ref: ${refname}\n")
+    std.sys.Fs.write_atomic(std.path.join(r.git_dir, "HEAD"), content.view_of())?
+}
+
+/// Sets `HEAD` to a detached commit OID.
+pub fn Repo.set_head_detached(r: Repo, oid: git.core.Oid) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let content = std.bytes.of_str("${oid.to_hex()}\n")
+    std.sys.Fs.write_atomic(std.path.join(r.git_dir, "HEAD"), content.view_of())?
+}
+
+/// Returns the current branch short name if `HEAD` is on a branch (e.g. `Some("main")`), or `.None` if detached.
+pub fn Repo.current_branch(r: Repo) -> Option<str> needs { std.sys.Fs } {
+    let h = r.head_ref() catch { std.sys.IoError { .. } => return .None }
+    if h.starts_with("refs/heads/") {
+        .Some(h[11..h.len()].clone())
+    } else {
+        .None
+    }
+}
+
+pub fn Repo.update_ref(r: Repo, refname: str, oid: git.core.Oid) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !validate_refname(refname) {
+        fail std.sys.IoError { kind: .Invalid, path: refname.clone() }
+    }
+    let path = std.path.join(r.git_dir, refname)
+    let parent = std.path.parent(path) catch {
+        NotFound { .. } => fail std.sys.IoError { kind: .Invalid, path }
+    }
+    std.sys.Fs.make_dir_all(parent)?
+    let content = std.bytes.of_str("${oid.to_hex()}\n")
+    std.sys.Fs.write_atomic(path, content.view_of())?
+}
+
+pub fn Repo.delete_ref(r: Repo, refname: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !validate_refname(refname) {
+        fail std.sys.IoError { kind: .Invalid, path: refname.clone() }
+    }
+    let path = std.path.join(r.git_dir, refname)
+    if std.sys.Fs.exists(path)? {
+        std.sys.Fs.remove(path)?
+    }
+    let packed_path = std.path.join(r.git_dir, "packed-refs")
+    let packed_opt: Option<str> = try {
+        .Some(std.sys.Fs.read_text(packed_path)?)
+    } catch {
+        std.sys.IoError { kind, .. } if kind == .NotFound => .None,
+        std.Malformed { .. } => .None,
+        e => fail e,
+    }
+    if packed_opt is .Some(text) {
+        let out = std.bytes.Bytes.new()
+        let lines = text.lines()
+        let changed = false
+        let skip_peeled = false
+        for i in 0..lines.len() {
+            let line = lines[i]
+            let trimmed = line.trim()
+            if skip_peeled && trimmed.starts_with("^") {
+                continue
+            }
+            skip_peeled = false
+            if !trimmed.is_empty() && !trimmed.starts_with("#") && !trimmed.starts_with("^") {
+                let sp = trimmed.find(" ") catch { NotFound { .. } => 0 }
+                if sp > 0 {
+                    let name = trimmed[(sp + 1)..trimmed.len()].trim()
+                    if name == refname {
+                        changed = true
+                        skip_peeled = true
+                        continue
+                    }
+                }
+            }
+            out.push_str(line)
+            out.push_byte('\n')
+        }
+        if changed {
+            std.sys.Fs.write_atomic(packed_path, out.view_of())?
+        }
+    }
+}
+
+priv fn walk_refs_dir(r: Repo, rel_dir: str, mut out: Map<str, git.core.Oid>) needs { std.sys.Fs } {
+    let abs_dir = std.path.join(r.git_dir, rel_dir)
+    let entries = std.sys.Fs.list(abs_dir) catch { std.sys.IoError { .. } => return }
+    for i in 0..entries.len() {
+        let de = entries[i]
+        let child_rel = "${rel_dir}/${de.name}"
+        if de.kind == .Dir {
+            walk_refs_dir(r, child_rel, mut out)
+        } else if de.kind == .File {
+            if resolve_ref_exact(r, child_rel, 0) is .Some(oid) {
+                out.insert(child_rel, oid)
+            }
+        }
+    }
+}
+
+pub fn Repo.list_refs(r: Repo) -> Vec<RefEntry> needs { std.sys.Fs } {
+    let by_name = load_packed_refs(r)
+    walk_refs_dir(r, "refs/heads", mut by_name)
+    walk_refs_dir(r, "refs/tags", mut by_name)
+
+    let keys = by_name.keys_view()
+    let entries: Vec<RefEntry> = []
+    for i in 0..keys.len() {
+        let name = keys[i]
+        if by_name.lookup(name) is .Some(oid) {
+            entries.push(RefEntry { name: name.clone(), oid })
+        }
+    }
+    entries.sort_by { a, b => compare_str(a.name, b.name) }
+    entries
+}

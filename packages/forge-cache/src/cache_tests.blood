@@ -1,0 +1,213 @@
+namespace forge.cache
+
+priv fn wire_bytes(s: str) -> Vec<u8> {
+    std.bytes.of_str(s)
+}
+
+priv fn expect_fresh(res: LookupResult, expected: str) needs { std.r#test.Asserts } {
+    match res {
+        .Fresh(bs) => {
+            let exp = wire_bytes(expected)
+            assert bs == exp
+        }
+        .Stale(_) => assert false,
+        .Miss => assert false,
+    }
+}
+
+priv fn expect_stale(res: LookupResult, expected: str) needs { std.r#test.Asserts } {
+    match res {
+        .Stale(bs) => {
+            let exp = wire_bytes(expected)
+            assert bs == exp
+        }
+        .Fresh(_) => assert false,
+        .Miss => assert false,
+    }
+}
+
+priv fn expect_miss(res: LookupResult) needs { std.r#test.Asserts } {
+    match res {
+        .Miss => assert true,
+        .Fresh(_) => assert false,
+        .Stale(_) => assert false,
+    }
+}
+
+test "immutable cache hit never goes stale" {
+    let c = IsgCache.new(16, 4096, 11, 22)
+    let key = IsgCache.imm_key("blob", "deadbeef01234567", "/raw/main.blood")
+    assert key == "imm:blob:deadbeef01234567:/raw/main.blood"
+
+    expect_miss(IsgCache.get(mut c, key, 100))
+
+    let resp = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello"
+    IsgCache.put(mut c, key, .Immutable, wire_bytes(resp), 1, 100)
+
+    expect_fresh(IsgCache.get(mut c, key, 100), resp)
+    expect_fresh(IsgCache.get(mut c, key, 999999999), resp)
+
+    let st = IsgCache.stats(c)
+    assert st.hits == 2
+    assert st.misses == 1
+    assert st.immutable_hits == 2
+    assert st.isg_hits == 0
+    assert st.stale_hits == 0
+    assert st.entries == 1
+    assert st.bytes_cached == resp.len()
+}
+
+test "isg invalidation bumps generation in O(1) and isolates repos" {
+    let c = IsgCache.new(32, 8192, 101, 202)
+    assert IsgCache.repo_gen(c, "alice/core") == 0
+    assert IsgCache.repo_gen(c, "bob/ui") == 0
+
+    let k_alice_0 = IsgCache.isg_key(c, "alice/core", "/tree/main")
+    let k_bob_0 = IsgCache.isg_key(c, "bob/ui", "/tree/main")
+    assert k_alice_0 == "isg:alice/core:0:/tree/main"
+    assert k_bob_0 == "isg:bob/ui:0:/tree/main"
+
+    IsgCache.put(mut c, k_alice_0, .Isg, wire_bytes("alice-v0"), 10000, 1000)
+    IsgCache.put(mut c, k_bob_0, .Isg, wire_bytes("bob-v0"), 10000, 1000)
+
+    expect_fresh(IsgCache.get(mut c, k_alice_0, 1010), "alice-v0")
+    expect_fresh(IsgCache.get(mut c, k_bob_0, 1010), "bob-v0")
+
+    let g1 = IsgCache.invalidate_repo(mut c, "alice/core")
+    assert g1 == 1
+    assert IsgCache.repo_gen(c, "alice/core") == 1
+    assert IsgCache.repo_gen(c, "bob/ui") == 0
+
+    let k_alice_1 = IsgCache.isg_key(c, "alice/core", "/tree/main")
+    assert k_alice_1 == "isg:alice/core:1:/tree/main"
+    expect_miss(IsgCache.get(mut c, k_alice_1, 1020))
+
+    // Other repo remains unaffected and hits immediately.
+    let k_bob_still = IsgCache.isg_key(c, "bob/ui", "/tree/main")
+    expect_fresh(IsgCache.get(mut c, k_bob_still, 1020), "bob-v0")
+
+    // Re-populate new generation and hit.
+    IsgCache.put(mut c, k_alice_1, .Isg, wire_bytes("alice-v1"), 10000, 1020)
+    expect_fresh(IsgCache.get(mut c, k_alice_1, 1025), "alice-v1")
+
+    let st = IsgCache.stats(c)
+    assert st.invalidations == 1
+    assert st.isg_hits == 4
+    assert st.misses == 1
+}
+
+test "stale while revalidate transitions fresh to stale" {
+    let c = IsgCache.new(16, 4096, 7, 13)
+    let key = IsgCache.isg_key(c, "org/repo", "/issues")
+    IsgCache.put(mut c, key, .Isg, wire_bytes("issues-html"), 500, 1000)
+
+    expect_fresh(IsgCache.get(mut c, key, 1000), "issues-html")
+    expect_fresh(IsgCache.get(mut c, key, 1499), "issues-html")
+    expect_stale(IsgCache.get(mut c, key, 1500), "issues-html")
+    expect_stale(IsgCache.get(mut c, key, 9999), "issues-html")
+
+    let st = IsgCache.stats(c)
+    assert st.hits == 4
+    assert st.isg_hits == 4
+    assert st.stale_hits == 2
+    assert st.misses == 0
+}
+
+test "entry and byte eviction respects bounds" {
+    // Entry limit = 2, byte limit = 1000
+    let c = IsgCache.new(2, 1000, 3, 5)
+    IsgCache.put(mut c, "k1", .Isg, wire_bytes("aaaa"), 1000, 10)
+    IsgCache.put(mut c, "k2", .Isg, wire_bytes("bbbb"), 1000, 11)
+    // Touch k1 so k2 is LRU.
+    expect_fresh(IsgCache.get(mut c, "k1", 12), "aaaa")
+    IsgCache.put(mut c, "k3", .Isg, wire_bytes("cccc"), 1000, 13)
+
+    let st1 = IsgCache.stats(c)
+    assert st1.entries <= 2
+    assert st1.bytes_cached == 8
+    expect_miss(IsgCache.get(mut c, "k2", 14))
+    expect_fresh(IsgCache.get(mut c, "k1", 14), "aaaa")
+    expect_fresh(IsgCache.get(mut c, "k3", 14), "cccc")
+
+    // Byte limit = 10
+    let cb = IsgCache.new(10, 10, 9, 10)
+    IsgCache.put(mut cb, "a", .Immutable, wire_bytes("123456"), 0, 1)
+    IsgCache.put(mut cb, "b", .Immutable, wire_bytes("7890"), 0, 2)
+    assert IsgCache.stats(cb).bytes_cached == 10
+    assert IsgCache.stats(cb).entries == 2
+
+    // Inserting 5 bytes must evict "a" (6 bytes, oldest), leaving "b" (4) + "c" (5) = 9 bytes.
+    IsgCache.put(mut cb, "c", .Immutable, wire_bytes("abcde"), 0, 3)
+    let stb = IsgCache.stats(cb)
+    assert stb.bytes_cached == 9
+    assert stb.entries == 2
+    expect_miss(IsgCache.get(mut cb, "a", 4))
+    expect_fresh(IsgCache.get(mut cb, "b", 4), "7890")
+    expect_fresh(IsgCache.get(mut cb, "c", 4), "abcde")
+
+    // Oversized single entry (> max_bytes) is rejected without corrupting existing entries.
+    IsgCache.put(mut cb, "huge", .Immutable, wire_bytes("0123456789X"), 0, 5)
+    assert IsgCache.stats(cb).bytes_cached == 9
+    expect_miss(IsgCache.get(mut cb, "huge", 6))
+
+    // Overwriting an existing key updates byte count accurately.
+    IsgCache.put(mut cb, "b", .Immutable, wire_bytes("XY"), 0, 7)
+    assert IsgCache.stats(cb).bytes_cached == 7
+    expect_fresh(IsgCache.get(mut cb, "b", 8), "XY")
+
+    // Clear removes all cached entries and resets bytes_cached to 0.
+    IsgCache.clear(mut cb)
+    assert IsgCache.stats(cb).entries == 0
+    assert IsgCache.stats(cb).bytes_cached == 0
+}
+
+test "eviction prefers stale isg entries before fresh entries" {
+    let c = IsgCache.new(2, 1000, 41, 43)
+    // k_imm is inserted first (older last_access), k_isg is inserted second but expires quickly.
+    IsgCache.put(mut c, "k_imm", .Immutable, wire_bytes("imm"), 0, 10)
+    IsgCache.put(mut c, "k_isg", .Isg, wire_bytes("isg"), 50, 20)
+
+    // At t=100, k_isg is stale while k_imm never expires, so k_isg must be evicted.
+    IsgCache.put(mut c, "k_new", .Immutable, wire_bytes("new"), 0, 100)
+    expect_miss(IsgCache.get(mut c, "k_isg", 101))
+    expect_fresh(IsgCache.get(mut c, "k_imm", 101), "imm")
+    expect_fresh(IsgCache.get(mut c, "k_new", 101), "new")
+}
+
+test "shared isg cache roundtrip and stats" {
+    let s1 = SharedIsgCache.new(32, 8192, 0x1234, 0x5678)
+    let s2 = SharedIsgCache.share(s1)
+
+    expect_miss(SharedIsgCache.get_isg(s1, "org/app", "/", 100))
+    SharedIsgCache.put_isg(s1, "org/app", "/", wire_bytes("<html>v0</html>"), 200, 100)
+    expect_fresh(SharedIsgCache.get_isg(s2, "org/app", "/", 250), "<html>v0</html>")
+    expect_stale(SharedIsgCache.get_isg(s2, "org/app", "/", 300), "<html>v0</html>")
+
+    assert SharedIsgCache.repo_gen(s2, "org/app") == 0
+    let g = SharedIsgCache.invalidate_repo(s1, "org/app")
+    assert g == 1
+    assert SharedIsgCache.repo_gen(s2, "org/app") == 1
+    expect_miss(SharedIsgCache.get_isg(s2, "org/app", "/", 305))
+
+    let imm_body = "body{color:#fff}"
+    SharedIsgCache.put_immutable(s1, "asset", "abcd1234", "/style.css", wire_bytes(imm_body), 100)
+    expect_fresh(SharedIsgCache.get_immutable(s2, "asset", "abcd1234", "/style.css", 999999), imm_body)
+
+    let st = SharedIsgCache.stats(s2)
+    assert st.hits == 3
+    assert st.misses == 2
+    assert st.immutable_hits == 1
+    assert st.isg_hits == 2
+    assert st.stale_hits == 1
+    assert st.invalidations == 1
+    assert st.entries == 2
+    assert st.bytes_cached == 15 + imm_body.len()
+
+    SharedIsgCache.clear(s1)
+    let st_after = SharedIsgCache.stats(s2)
+    assert st_after.entries == 0
+    assert st_after.bytes_cached == 0
+
+    SharedIsgCache.release(move s2)
+    SharedIsgCache.release(move s1)
+}

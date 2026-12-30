@@ -1,0 +1,306 @@
+namespace forge.ssr
+
+/// An HTML fragment guaranteed safe for direct insertion into an HTML5 document.
+pub struct SafeHtml {
+    priv inner: str,
+}
+
+/// Returns a cloned copy of the underlying HTML string.
+pub fn SafeHtml.as_str(h: SafeHtml) -> str {
+    h.inner.clone()
+}
+
+/// Consumes this `SafeHtml` and returns its underlying `str`.
+pub fn SafeHtml.into_str(move h: SafeHtml) -> str {
+    h.inner
+}
+
+/// Consumes this `SafeHtml` and returns its UTF-8 bytes.
+pub fn SafeHtml.into_bytes(move h: SafeHtml) -> Vec<u8> {
+    std.bytes.of_str(h.inner)
+}
+
+/// Wraps a statically trusted HTML string without escaping.
+pub fn SafeHtml.raw_trusted(s: str) -> SafeHtml {
+    SafeHtml { inner: s.clone() }
+}
+
+/// Streaming XSS-safe HTML5 builder backed by `std.bytes.Bytes`.
+pub struct HtmlBuf {
+    priv out: std.bytes.Bytes,
+}
+
+/// Creates a new empty `HtmlBuf`.
+pub fn HtmlBuf.new() -> HtmlBuf {
+    HtmlBuf { out: std.bytes.Bytes.new() }
+}
+
+/// Creates a new `HtmlBuf` with at least `cap` bytes of pre-allocated capacity.
+pub fn HtmlBuf.with_capacity(cap: u64) -> HtmlBuf {
+    HtmlBuf { out: std.bytes.Bytes.with_capacity(cap) }
+}
+
+/// Appends the HTML entity for one of `<`, `>`, `&`, `"`, `'`.
+@inline(always)
+priv fn push_entity(mut out: std.bytes.Bytes, ch: u8) {
+    if ch == '<' {
+        out.push_str("&lt;")
+    } else if ch == '>' {
+        out.push_str("&gt;")
+    } else if ch == '&' {
+        out.push_str("&amp;")
+    } else if ch == '"' {
+        out.push_str("&quot;")
+    } else {
+        out.push_str("&#39;")
+    }
+}
+
+/// Scans `src` 32 bytes at a time using `std.simd.u8x32` for `<`, `>`, `&`, `"`, `'`,
+/// copying clean spans in bulk via `push_bytes` with zero per-byte branching.
+@overflow(wrap)
+priv fn push_escaped_bytes(mut out: std.bytes.Bytes, src: [u8]) {
+    let n = src.len()
+    if n == 0 {
+        return
+    }
+    let lt_v = std.simd.u8x32.splat('<')
+    let gt_v = std.simd.u8x32.splat('>')
+    let amp_v = std.simd.u8x32.splat('&')
+    let quot_v = std.simd.u8x32.splat('"')
+    let apos_v = std.simd.u8x32.splat('\'')
+    let clean_start: u64 = 0
+    let i: u64 = 0
+    while n >= 32 && i <= n - 32 {
+        let v = std.simd.u8x32.load(src, i)
+        let mask: u32 = std.simd.boolx32.bitmask(v == lt_v)
+            | std.simd.boolx32.bitmask(v == gt_v)
+            | std.simd.boolx32.bitmask(v == amp_v)
+            | std.simd.boolx32.bitmask(v == quot_v)
+            | std.simd.boolx32.bitmask(v == apos_v)
+        if mask != 0u32 {
+            let m: u32 = mask
+            while m != 0u32 {
+                let lane = std.u32.trailing_zeros(m).to_u64()
+                let pos = i + lane
+                if pos > clean_start {
+                    out.push_bytes(src[clean_start..pos])
+                }
+                push_entity(mut out, src[pos])
+                clean_start = pos + 1
+                m = m & (m - 1u32)
+            }
+        }
+        i += 32
+    }
+    while i < n {
+        let ch = src[i]
+        if ch == '<' || ch == '>' || ch == '&' || ch == '"' || ch == '\'' {
+            if i > clean_start {
+                out.push_bytes(src[clean_start..i])
+            }
+            push_entity(mut out, ch)
+            clean_start = i + 1
+        }
+        i += 1
+    }
+    if n > clean_start {
+        out.push_bytes(src[clean_start..n])
+    }
+}
+
+/// Lowercases an ASCII byte.
+@inline(always)
+priv fn ascii_lower(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+/// Returns true if `bs` equals lowercase ASCII `lit` case-insensitively.
+priv fn eq_ascii_ci(bs: [u8], lit: [u8]) -> bool {
+    if bs.len() != lit.len() {
+        return false
+    }
+    for i in 0..bs.len() {
+        if ascii_lower(bs[i]) != lit[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// Returns true if `name` is a valid HTML attribute name character.
+@inline(always)
+priv fn is_attr_name_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z')
+        || (b >= 'A' && b <= 'Z')
+        || (b >= '0' && b <= '9')
+        || b == '-'
+        || b == '_'
+        || b == ':'
+        || b == '.'
+}
+
+/// Returns true if an attribute name is dangerous (`on*` event handler or `srcdoc`) or malformed.
+priv fn is_blocked_attr_name(name: [u8]) -> bool {
+    let n = name.len()
+    if n == 0 {
+        return true
+    }
+    for i in 0..n {
+        if !is_attr_name_byte(name[i]) {
+            return true
+        }
+    }
+    if n >= 2 && ascii_lower(name[0]) == 'o' && ascii_lower(name[1]) == 'n' {
+        return true
+    }
+    let srcdoc_lit: [u8] = "srcdoc"
+    eq_ascii_ci(name, srcdoc_lit)
+}
+
+/// Returns true if `name` is a URL-bearing attribute that requires scheme sanitization.
+priv fn is_url_attr(name: [u8]) -> bool {
+    let href_lit: [u8] = "href"
+    let src_lit: [u8] = "src"
+    let action_lit: [u8] = "action"
+    let formaction_lit: [u8] = "formaction"
+    eq_ascii_ci(name, href_lit)
+        || eq_ascii_ci(name, src_lit)
+        || eq_ascii_ci(name, action_lit)
+        || eq_ascii_ci(name, formaction_lit)
+}
+
+/// Matches `scheme` (lowercase ASCII) at the start of `url`, skipping leading whitespace/controls
+/// and ignoring embedded ASCII control chars/whitespace.
+priv fn url_has_scheme_ci(url: [u8], scheme: [u8]) -> bool {
+    let n = url.len()
+    let m = scheme.len()
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < n && (url[i] <= 32u8 || url[i] == 127u8) {
+        i += 1
+    }
+    while j < m {
+        while i < n && (url[i] <= 32u8 || url[i] == 127u8) {
+            i += 1
+        }
+        if i >= n {
+            return false
+        }
+        if ascii_lower(url[i]) != scheme[j] {
+            return false
+        }
+        i += 1
+        j += 1
+    }
+    true
+}
+
+/// Returns true if `url` does not use a dangerous scheme (`javascript:`, `vbscript:`, `data:text/html`).
+priv fn is_safe_url(url: [u8]) -> bool {
+    let js_lit: [u8] = "javascript:"
+    let vb_lit: [u8] = "vbscript:"
+    let data_html_lit: [u8] = "data:text/html"
+    if url_has_scheme_ci(url, js_lit) {
+        return false
+    }
+    if url_has_scheme_ci(url, vb_lit) {
+        return false
+    }
+    if url_has_scheme_ci(url, data_html_lit) {
+        return false
+    }
+    true
+}
+
+/// Escapes `s` using SIMD `u8x32` scanning and appends it as HTML text content.
+pub fn HtmlBuf.push_text(mut b: HtmlBuf, s: str) {
+    let src: [u8] = s
+    push_escaped_bytes(mut b.out, src)
+}
+
+/// Appends raw trusted HTML markup without escaping.
+pub fn HtmlBuf.push_raw(mut b: HtmlBuf, s: str) {
+    b.out.push_str(s)
+}
+
+/// Appends an already-sanitized `SafeHtml` fragment.
+pub fn HtmlBuf.push_safe(mut b: HtmlBuf, h: SafeHtml) {
+    b.out.push_str(h.inner)
+}
+
+/// Appends a decimal `u64`.
+pub fn HtmlBuf.push_u64(mut b: HtmlBuf, v: u64) {
+    b.out.push_u64(v)
+}
+
+/// Appends a decimal `i64`.
+pub fn HtmlBuf.push_i64(mut b: HtmlBuf, v: i64) {
+    b.out.push_i64(v)
+}
+
+/// Appends a single HTML attribute `name="escaped_val"`.
+/// Drops dangerous attribute names (`on*`, `srcdoc`, or malformed names).
+/// Sanitizes URL attributes (`href`, `src`, `action`, `formaction`) by replacing
+/// `javascript:`, `vbscript:`, and `data:text/html` schemes with `#`.
+pub fn HtmlBuf.push_attr(mut b: HtmlBuf, name: str, val: str) {
+    let nb: [u8] = name
+    if is_blocked_attr_name(nb) {
+        return
+    }
+    b.out.push_byte(' ')
+    b.out.push_bytes(nb)
+    b.out.push_str("=\"")
+    let vb: [u8] = val
+    if is_url_attr(nb) && !is_safe_url(vb) {
+        b.out.push_byte('#')
+    } else {
+        push_escaped_bytes(mut b.out, vb)
+    }
+    b.out.push_byte('"')
+}
+
+/// Appends an opening HTML tag `<tag>`.
+pub fn HtmlBuf.open(mut b: HtmlBuf, tag: str) {
+    b.out.push_byte('<')
+    b.out.push_str(tag)
+    b.out.push_byte('>')
+}
+
+/// Appends an opening HTML tag `<tag class="cls">` (omitting `class` if `cls` is empty).
+pub fn HtmlBuf.open_class(mut b: HtmlBuf, tag: str, cls: str) {
+    b.out.push_byte('<')
+    b.out.push_str(tag)
+    if cls.len() > 0 {
+        b.out.push_str(" class=\"")
+        let cb: [u8] = cls
+        push_escaped_bytes(mut b.out, cb)
+        b.out.push_byte('"')
+    }
+    b.out.push_byte('>')
+}
+
+/// Appends a closing HTML tag `</tag>`.
+pub fn HtmlBuf.close(mut b: HtmlBuf, tag: str) {
+    b.out.push_str("</")
+    b.out.push_str(tag)
+    b.out.push_byte('>')
+}
+
+/// Appends a complete HTML element `<tag class="cls">escaped_text</tag>`.
+pub fn HtmlBuf.elem(mut b: HtmlBuf, tag: str, cls: str, text: str) {
+    b.open_class(tag, cls)
+    b.push_text(text)
+    b.close(tag)
+}
+
+/// Consumes this builder and returns the finished `SafeHtml`.
+pub fn HtmlBuf.finish(move b: HtmlBuf) -> SafeHtml {
+    let raw: Vec<u8> = std.bytes.Bytes.into_vec(move b.out)
+    SafeHtml { inner: std.text.from_utf8_lossy(raw.view_of()) }
+}
+
+/// Consumes this builder and returns the finished UTF-8 HTML bytes.
+pub fn HtmlBuf.finish_bytes(move b: HtmlBuf) -> Vec<u8> {
+    std.bytes.Bytes.into_vec(move b.out)
+}

@@ -1,0 +1,3086 @@
+namespace forge
+
+priv const GLOBAL_CACHE_KEY: str = "__global__"
+
+@derive(std.Json)
+priv struct CreateOrgReq {
+    slug: str,
+    display_name: str,
+    description: str,
+    website: str,
+}
+
+@derive(std.Json)
+priv struct AddMemberReq {
+    username: str,
+    role: str,
+}
+
+@derive(std.Json)
+priv struct CreateTeamReq {
+    slug: str,
+    name: str,
+    permission: str,
+    members: Vec<str>,
+}
+
+@derive(std.Json)
+priv struct ForkRepoReq {
+    target_owner: str,
+    target_name: str,
+}
+
+@derive(std.Json)
+priv struct CreateBranchReq {
+    name: str,
+    from: str,
+}
+
+@derive(std.Json)
+priv struct CreateReleaseReq {
+    tag_name: str,
+    title: str,
+    body: str,
+    author: str,
+    prerelease: bool,
+}
+
+@derive(std.Json)
+priv struct CreateReviewReq {
+    author: str,
+    verdict: str,
+    body: str,
+}
+
+@derive(std.Json)
+priv struct MergePrReq {
+    author: str,
+    message: str,
+    mode: str,
+}
+
+@derive(std.Json)
+priv struct CreateCommentReq {
+    author: str,
+    body: str,
+}
+
+@derive(std.Json)
+priv struct CreateInlineCommentReq {
+    path: str,
+    line: u64,
+    side: str,
+    author: str,
+    body: str,
+}
+
+@derive(std.Json)
+priv struct CreateLabelReq {
+    name: str,
+    color: str,
+    description: str,
+}
+
+@derive(std.Json)
+priv struct CreateMilestoneReq {
+    title: str,
+    description: str,
+    due_on: str,
+}
+
+@derive(std.Json)
+priv struct UpsertWikiReq {
+    slug: str,
+    title: str,
+    body: str,
+    author: str,
+}
+
+@derive(std.Json, Eq, Show)
+priv struct BranchApiResp {
+    name: str,
+    oid: str,
+    subject: str,
+    author: str,
+    is_default: bool,
+}
+
+@derive(std.Json, Eq, Show)
+priv struct SearchCodeHitResp {
+    repo_key: str,
+    path: str,
+    line_num: u64,
+    line_text: str,
+}
+
+@derive(std.Json, Eq, Show)
+priv struct SearchApiResp {
+    query: str,
+    repos: Vec<forge.db.RepoRecord>,
+    issues: Vec<forge.db.IssueRecord>,
+    code: Vec<SearchCodeHitResp>,
+}
+
+@derive(std.Json, Eq, Show)
+priv struct PrDetailApiResp {
+    pr: forge.db.PrRecord,
+    mergeable: bool,
+    conflict_files: Vec<str>,
+    comments: Vec<forge.db.CommentRecord>,
+    reviews: Vec<forge.db.ReviewRecord>,
+    inline_comments: Vec<forge.db.InlineCommentRecord>,
+    labels: Vec<str>,
+    assignees: Vec<str>,
+    milestone_number: Option<u64>,
+    reactions: Vec<forge.db.ReactionRecord>,
+}
+
+@derive(std.Json, Eq, Show)
+priv struct MergeApiResp {
+    status: str,
+    commit_oid: str,
+    conflicts: Vec<str>,
+}
+
+@derive(std.Json, Eq, Show)
+priv struct OrgDetailApiResp {
+    org: forge.db.OrgRecord,
+    repos: Vec<forge.db.RepoRecord>,
+    members: Vec<forge.db.OrgMember>,
+    teams: Vec<forge.db.TeamRecord>,
+}
+
+@derive(std.Json, Eq, Show)
+priv struct UserDetailApiResp {
+    user: forge.db.UserRecord,
+    repos: Vec<forge.db.RepoRecord>,
+    orgs: Vec<forge.db.OrgRecord>,
+}
+
+/// Parses an `application/x-www-form-urlencoded` body into decoded `(key, value)` pairs.
+pub fn parse_form_urlencoded(body: [u8]) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let total = body.len()
+    let pos: u64 = 0
+    while pos < total {
+        let seg_end = pos
+        while seg_end < total && body[seg_end] != '&' {
+            seg_end += 1
+        }
+        if seg_end > pos {
+            let eq_pos = pos
+            while eq_pos < seg_end && body[eq_pos] != '=' {
+                eq_pos += 1
+            }
+            let raw_k = std.text.from_utf8_slice(body[pos..eq_pos]) catch {
+                std.Malformed { .. } => std.text.from_utf8_lossy(body[pos..eq_pos]),
+            }
+            let raw_v = if eq_pos < seg_end {
+                std.text.from_utf8_slice(body[(eq_pos + 1)..seg_end]) catch {
+                    std.Malformed { .. } => std.text.from_utf8_lossy(body[(eq_pos + 1)..seg_end]),
+                }
+            } else {
+                ""
+            }
+            out.push((forge.http.url_decode(raw_k), forge.http.url_decode(raw_v)))
+        }
+        pos = seg_end + 1
+    }
+    out
+}
+
+priv fn form_get(params: [(str, str)], key: str) -> Option<str> {
+    for i in 0..params.len() {
+        let (k, v) = params[i]
+        if k == key {
+            return .Some(v.clone())
+        }
+    }
+    .None
+}
+
+priv fn form_str(params: [(str, str)], key: str, default_val: str) -> str {
+    match form_get(params, key) {
+        .Some(v) => {
+            let t = v.trim()
+            if t.is_empty() { default_val.clone() } else { t.clone() }
+        },
+        .None => default_val.clone(),
+    }
+}
+
+priv fn form_raw(params: [(str, str)], key: str) -> str {
+    match form_get(params, key) {
+        .Some(v) => v.clone(),
+        .None => "",
+    }
+}
+
+priv fn parse_u64_opt(s: str) -> Option<u64> {
+    let t = s.trim()
+    if t.is_empty() {
+        return .None
+    }
+    let v = std.num.parse_u64(t) catch {
+        std.Malformed { .. } => return .None,
+        std.Overflow { .. } => return .None,
+    }
+    .Some(v)
+}
+
+priv fn ascii_lower_str(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
+priv fn slugify_ascii(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let prev_dash = false
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32u8)
+            prev_dash = false
+        } else if (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') {
+            out.push_byte(b)
+            prev_dash = false
+        } else if !prev_dash && out.len() > 0 {
+            out.push_byte('-')
+            prev_dash = true
+        }
+    }
+    let raw = out.to_str() catch { std.Malformed { .. } => "" }
+    if raw.ends_with("-") && raw.len() > 1 {
+        raw[0..(raw.len() - 1)].clone()
+    } else {
+        raw
+    }
+}
+
+priv fn normalize_verdict(raw: str) -> str {
+    let l = ascii_lower_str(raw.trim())
+    if l == "approved" || l == "approve" {
+        "approved"
+    } else if l == "changes_requested" || l == "request_changes" {
+        "changes_requested"
+    } else {
+        "commented"
+    }
+}
+
+priv fn normalize_merge_mode(raw: str) -> str {
+    let l = ascii_lower_str(raw.trim())
+    if l == "squash" {
+        "squash"
+    } else if l == "ff" || l == "fast-forward" {
+        "ff"
+    } else {
+        "merge"
+    }
+}
+
+priv fn invalidate_repo_and_global(
+    cache: std.sync.Shared<std.sync.Mutex<forge.cache.IsgCache>>,
+    repo_key: str,
+) {
+    if !repo_key.is_empty() {
+        let _ = cache_invalidate_repo(cache, repo_key)
+    }
+    let _ = cache_invalidate_repo(cache, "__explore__")
+    let _ = cache_invalidate_repo(cache, GLOBAL_CACHE_KEY)
+}
+
+priv fn cache_key_for_req(req: forge.http.Request) -> str {
+    if req.query.is_empty() {
+        return req.path.clone()
+    }
+    let kept = ""
+    let parts = req.query.split("&")
+    for i in 0..parts.len() {
+        let p = parts[i]
+        if p.is_empty() || p.starts_with("nocache=") || p == "nocache" {
+            continue
+        }
+        if !kept.is_empty() {
+            kept.push("&")
+        }
+        kept.push(p)
+    }
+    if kept.is_empty() {
+        req.path.clone()
+    } else {
+        "${req.path}?$kept"
+    }
+}
+
+priv fn build_safe_segments_for_compare(path: str) -> Option<Vec<str>> {
+    if path.is_empty() || !path.starts_with("/") {
+        return .None
+    }
+    let raw = path[1..path.len()].clone().split("/")
+    let out: Vec<str> = []
+    for i in 0..raw.len() {
+        let seg = raw[i]
+        if seg.is_empty() && i + 1 == raw.len() {
+            continue
+        }
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return .None
+        }
+        for j in 0..seg.len() {
+            let b = seg.byte(j)
+            if b == '\\' || b == 0u8 || b < 32u8 || b == 127u8 {
+                return .None
+            }
+        }
+        // Only permit ".." inside the compare spec segment (index 3 when segs[2] == "compare").
+        if seg.contains("..") {
+            let is_cmp_spec = out.len() == 3 && out[2] == "compare"
+            if !is_cmp_spec {
+                return .None
+            }
+        }
+        out.push(seg.clone())
+    }
+    .Some(out)
+}
+
+priv fn is_safe_ref_path(ref_str: str) -> bool {
+    if ref_str.is_empty() || ref_str.starts_with("/") || ref_str.ends_with("/") {
+        return false
+    }
+    if ref_str.contains("..") || ref_str.contains("//") {
+        return false
+    }
+    let parts = ref_str.split("/")
+    for i in 0..parts.len() {
+        if !is_safe_segment(parts[i]) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn split_compare_spec(spec: str) -> Option<(str, str)> {
+    let sep_len: u64 = 0
+    let sep_pos: Option<u64> = try {
+        .Some(spec.find("...")?)
+    } catch {
+        NotFound { .. } => .None,
+    }
+    if sep_pos is .Some(_) {
+        sep_len = 3u64
+    } else {
+        sep_pos = try {
+            .Some(spec.find("..")?)
+        } catch {
+            NotFound { .. } => .None,
+        }
+        if sep_pos is .Some(_) {
+            sep_len = 2u64
+        }
+    }
+    let .Some(idx) = sep_pos else {
+        return .None
+    }
+    let base_ref = spec[0..idx].clone()
+    let head_ref = spec[(idx + sep_len)..spec.len()].clone()
+    if !is_safe_ref_path(base_ref) || !is_safe_ref_path(head_ref) {
+        return .None
+    }
+    .Some((base_ref, head_ref))
+}
+
+/// Splits `segs[start..]` into `(ref_name, rel_path)` supporting branch names containing `/`
+/// (e.g. `feat/packfile-v2` in `/tree/feat/packfile-v2` or `/blob/feat/packfile-v2/src/pack.blood`).
+pub fn split_ref_and_path(r: git.odb.Repo, segs: [str], start: u64) -> (str, str) needs { std.sys.Fs } {
+    if start >= segs.len() {
+        return ("main", "")
+    }
+    let max_parts = std.num.min<u64>(segs.len() - start, 4u64)
+    let best_len: u64 = 0
+    let best_ref = segs[start].clone()
+    let cand = ""
+    for offset in 0..max_parts {
+        if offset > 0 {
+            cand.push("/")
+        }
+        cand.push(segs[start + offset])
+        if r.resolve_ref("refs/heads/$cand") is .Some(_)
+            || r.resolve_ref("refs/tags/$cand") is .Some(_)
+            || r.resolve_ref(cand) is .Some(_) {
+            best_len = offset + 1
+            best_ref = cand.clone()
+        }
+    }
+    let used = if best_len > 0 { best_len } else { 1u64 }
+    let rel_path = if start + used < segs.len() {
+        join_segments(segs, start + used)
+    } else {
+        ""
+    }
+    (best_ref, rel_path)
+}
+
+priv fn init_repo_with_readme(
+    data_dir: str,
+    owner: str,
+    name: str,
+    description: str,
+    default_branch: str,
+    author_name: str,
+) -> bool needs { std.sys.Fs } {
+    let git_dir = repo_git_dir(data_dir, owner, name)
+    let ok: bool = try {
+        let r = git.odb.Repo.init_bare(git_dir)?
+        let desc = if description.is_empty() { "Repository hosted on BloodGit Forge." } else { description.clone() }
+        let readme = "# $name\n\n$desc\n"
+        let files: Vec<(str, Vec<u8>)> = []
+        files.push(("README.md", std.bytes.of_str(readme)))
+        let tree = r.write_tree_from_files(files.view_of())?
+        let sig = git.core.Signature {
+            name: author_name.clone(),
+            email: "${author_name}@bloodgit.dev",
+            timestamp: 1766470000i64,
+            tz: "+0000",
+        }
+        let commit = git.core.Commit {
+            tree: tree,
+            parents: [],
+            author: sig.clone(),
+            committer: sig,
+            message: "Initial commit: add README.md\n",
+        }
+        let c_oid = r.write_object(.Commit, git.core.encode_commit(commit).view_of())?
+        r.update_ref("refs/heads/$default_branch", c_oid)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    ok
+}
+
+priv fn build_owner_repo_cards(
+    cfg: ForgeConfig,
+    recs: [forge.db.RepoRecord],
+) -> Vec<forge.ssr.RepoCard> needs { std.sys.Fs } {
+    let cards: Vec<forge.ssr.RepoCard> = Vec.with_capacity(recs.len())
+    for i in 0..recs.len() {
+        let rec = recs[i]
+        let git_dir = repo_git_dir(cfg.data_dir, rec.owner, rec.name)
+        let repo_opt: Option<git.odb.Repo> = try {
+            .Some(git.odb.Repo.open(git_dir)?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        match repo_opt {
+            .Some(r) => {
+                let (card, _) = build_repo_card(r, rec)
+                cards.push(card)
+            },
+            .None => {
+                cards.push(forge.ssr.RepoCard {
+                    owner: rec.owner.clone(),
+                    name: rec.name.clone(),
+                    description: rec.description.clone(),
+                    default_branch: rec.default_branch.clone(),
+                    stars: rec.stars,
+                    open_issues: rec.open_issues,
+                    open_prs: rec.open_prs,
+                    head_short_oid: "",
+                    commit_count: 0u64,
+                })
+            },
+        }
+    }
+    cards
+}
+
+priv fn aggregate_reactions(recs: [forge.db.ReactionRecord]) -> Vec<forge.ssr.ReactionSummary> {
+    let out: Vec<forge.ssr.ReactionSummary> = []
+    for i in 0..recs.len() {
+        let em = recs[i].emoji
+        let found = false
+        for j in 0..out.len() {
+            if out[j].emoji == em {
+                out[j].count += 1u64
+                found = true
+                break
+            }
+        }
+        if !found {
+            out.push(forge.ssr.ReactionSummary { emoji: em.clone(), count: 1u64 })
+        }
+    }
+    out
+}
+
+priv fn resolve_labels_view(
+    repo_labels: [forge.db.LabelRecord],
+    names: [str],
+) -> Vec<forge.ssr.LabelView> {
+    let out: Vec<forge.ssr.LabelView> = []
+    for i in 0..names.len() {
+        let nm = names[i]
+        let color = "#34d399"
+        let desc = ""
+        for j in 0..repo_labels.len() {
+            if repo_labels[j].name == nm {
+                color = repo_labels[j].color.clone()
+                desc = repo_labels[j].description.clone()
+                break
+            }
+        }
+        out.push(forge.ssr.LabelView {
+            name: nm.clone(),
+            color: color,
+            description: desc,
+        })
+    }
+    out
+}
+
+priv fn build_milestone_views(
+    milestones: [forge.db.MilestoneRecord],
+    issues: [forge.db.IssueRecord],
+    prs: [forge.db.PrRecord],
+    metas: [Option<forge.db.IssueMeta>],
+    pr_metas: [Option<forge.db.IssueMeta>],
+) -> Vec<forge.ssr.MilestoneView> {
+    let out: Vec<forge.ssr.MilestoneView> = []
+    for i in 0..milestones.len() {
+        let ms = milestones[i]
+        let open_c: u64 = 0
+        let closed_c: u64 = 0
+        for j in 0..issues.len() {
+            if metas[j] is .Some(m) {
+                if m.milestone_number == .Some(ms.number) {
+                    if issues[j].state == "open" { open_c += 1u64 } else { closed_c += 1u64 }
+                }
+            }
+        }
+        for j in 0..prs.len() {
+            if pr_metas[j] is .Some(m) {
+                if m.milestone_number == .Some(ms.number) {
+                    if prs[j].state == "open" { open_c += 1u64 } else { closed_c += 1u64 }
+                }
+            }
+        }
+        out.push(forge.ssr.MilestoneView {
+            number: ms.number,
+            title: ms.title.clone(),
+            description: ms.description.clone(),
+            due_on: ms.due_on.clone(),
+            state: ms.state.clone(),
+            open_count: open_c,
+            closed_count: closed_c,
+        })
+    }
+    out
+}
+
+priv fn load_milestone_views(
+    st: forge.db.ForgeStore,
+    rk: str,
+) -> Vec<forge.ssr.MilestoneView> {
+    let milestones = forge.db.list_milestones(st, rk)
+    let issues = forge.db.list_issues(st, rk)
+    let prs = forge.db.list_prs(st, rk)
+    let imetas: Vec<Option<forge.db.IssueMeta>> = []
+    for i in 0..issues.len() {
+        imetas.push(forge.db.get_target_meta(st, rk, "issue", issues[i].number))
+    }
+    let pmetas: Vec<Option<forge.db.IssueMeta>> = []
+    for i in 0..prs.len() {
+        pmetas.push(forge.db.get_target_meta(st, rk, "pr", prs[i].number))
+    }
+    build_milestone_views(
+        milestones.view_of(),
+        issues.view_of(),
+        prs.view_of(),
+        imetas.view_of(),
+        pmetas.view_of(),
+    )
+}
+
+priv fn find_milestone_view(views: [forge.ssr.MilestoneView], ms_num: Option<u64>) -> Option<forge.ssr.MilestoneView> {
+    let .Some(target) = ms_num else { return .None }
+    for i in 0..views.len() {
+        if views[i].number == target {
+            let v = views[i]
+            return .Some(forge.ssr.MilestoneView {
+                number: v.number,
+                title: v.title.clone(),
+                description: v.description.clone(),
+                due_on: v.due_on.clone(),
+                state: v.state.clone(),
+                open_count: v.open_count,
+                closed_count: v.closed_count,
+            })
+        }
+    }
+    .None
+}
+
+priv fn list_branch_views(r: git.odb.Repo, default_branch: str) -> Vec<forge.ssr.BranchView> needs { std.sys.Fs } {
+    let refs = r.list_refs()
+    let out: Vec<forge.ssr.BranchView> = []
+    for i in 0..refs.len() {
+        let re = refs[i]
+        if re.name.starts_with("refs/heads/") {
+            let short_name = re.name[11..re.name.len()].clone()
+            let subject = ""
+            let author = ""
+            let c_opt: Option<git.core.Commit> = try {
+                let obj = r.read_object(re.oid)?
+                if obj.kind == .Commit {
+                    .Some(git.core.parse_commit(obj.payload.view_of())?)
+                } else {
+                    .None
+                }
+            } catch {
+                std.sys.IoError { .. } => .None,
+                std.Malformed { .. } => .None,
+            }
+            if c_opt is .Some(c) {
+                subject = c.subject()
+                author = c.author.name.clone()
+            }
+            out.push(forge.ssr.BranchView {
+                name: short_name.clone(),
+                oid_short: re.oid.short_hex(),
+                subject: subject,
+                author: author,
+                is_default: short_name == default_branch,
+            })
+        }
+    }
+    out
+}
+
+priv fn build_diff_views(changed: [git.odb.ChangedFile]) -> Vec<forge.ssr.DiffFileView> {
+    let out: Vec<forge.ssr.DiffFileView> = Vec.with_capacity(changed.len())
+    for i in 0..changed.len() {
+        let cf = changed[i]
+        out.push(forge.ssr.DiffFileView {
+            path: cf.path.clone(),
+            status: cf.status.clone(),
+            diff: cf.diff.clone(),
+        })
+    }
+    out
+}
+
+priv fn build_commit_rows(summaries: [git.odb.CommitSummary]) -> Vec<forge.ssr.CommitRow> {
+    let out: Vec<forge.ssr.CommitRow> = Vec.with_capacity(summaries.len())
+    for i in 0..summaries.len() {
+        let s = summaries[i]
+        out.push(forge.ssr.CommitRow {
+            oid_hex: s.oid.to_hex(),
+            short_oid: s.oid.short_hex(),
+            subject: s.commit.subject(),
+            author_name: s.commit.author.name.clone(),
+            timestamp: s.commit.committer.timestamp,
+        })
+    }
+    out
+}
+
+priv fn make_render_meta(
+    cache: std.sync.Shared<std.sync.Mutex<forge.cache.IsgCache>>,
+    cache_key: str,
+    start_ns: u64,
+    end_ns: u64,
+) -> forge.ssr.RenderMeta {
+    forge.ssr.RenderMeta {
+        cache_tier: "HIT-ISG",
+        repo_gen: cache_repo_gen(cache, cache_key),
+        render_us: elapsed_us(start_ns, end_ns),
+        cache_stats: cache_stats(cache),
+    }
+}
+
+pub fn handle_new_repo_page() -> forge.http.Response {
+    forge.http.Response.bytes(200u16, "text/html; charset=utf-8", forge.ssr.new_repository())
+        .with_header("Cache-Control", "no-cache")
+}
+
+pub fn handle_orgs_directory(
+    cfg: ForgeConfig,
+    store: std.sync.Shared<std.sync.Mutex<forge.db.ForgeStore>>,
+    cache: std.sync.Shared<std.sync.Mutex<forge.cache.IsgCache>>,
+    route_key: str,
+    bypass_cache: bool,
+    start_ns: u64,
+) -> forge.http.Response needs { std.sys.Fs, std.sys.Clock } {
+    let now_ms = start_ns / 1_000_000u64
+    if !bypass_cache {
+        if cache_get_isg(cache, GLOBAL_CACHE_KEY, route_key, now_ms) is .Fresh(wire) {
+            return forge.http.Response.prebuilt(wire)
+        }
+    }
+    let views: Vec<forge.ssr.OrgView> = store.with_mutex { mut st =>
+        let orgs = forge.db.list_orgs(st)
+        let out: Vec<forge.ssr.OrgView> = []
+        for i in 0..orgs.len() {
+            let o = orgs[i]
+            let members = forge.db.list_org_members(st, o.slug)
+            let repos = forge.db.list_owner_repos(st, o.slug)
+            out.push(forge.ssr.OrgView {
+                slug: o.slug.clone(),
+                display_name: o.display_name.clone(),
+                description: o.description.clone(),
+                website: o.website.clone(),
+                member_count: members.len(),
+                repo_count: repos.len(),
+            })
+        }
+        out
+    }
+    let end_ns = std.sys.Clock.now()
+    let meta = make_render_meta(cache, GLOBAL_CACHE_KEY, start_ns, end_ns)
+    let html_bytes = forge.ssr.render_orgs_directory(views.view_of(), meta).into_bytes()
+    build_html_miss_and_cache_isg(cache, GLOBAL_CACHE_KEY, route_key, html_bytes, cfg.isg_revalidate_ms, now_ms)
+}
+
+pub fn handle_org_profile(
+    cfg: ForgeConfig,
+    store: std.sync.Shared<std.sync.Mutex<forge.db.ForgeStore>>,
+    cache: std.sync.Shared<std.sync.Mutex<forge.cache.IsgCache>>,
+    org_slug: str,
+    active_tab: str,
+    route_key: str,
+    bypass_cache: bool,
+    start_ns: u64,
+) -> forge.http.Response needs { std.sys.Fs, std.sys.Clock } {
+    let now_ms = start_ns / 1_000_000u64
+    if !bypass_cache {
+        if cache_get_isg(cache, GLOBAL_CACHE_KEY, route_key, now_ms) is .Fresh(wire) {
+            return forge.http.Response.prebuilt(wire)
+        }
+    }
+    let loaded: Option<(forge.db.OrgRecord, Vec<forge.db.RepoRecord>, Vec<forge.db.OrgMember>, Vec<forge.db.TeamRecord>)> = store.with_mutex { mut st =>
+        match forge.db.get_org(st, org_slug) {
+            .Some(org) => {
+                let repos = forge.db.list_owner_repos(st, org_slug)
+                let members = forge.db.list_org_members(st, org_slug)
+                let teams = forge.db.list_org_teams(st, org_slug)
+                .Some((org, repos, members, teams))
+            },
+            .None => Option.None,
+        }
+    }
+    let .Some((org, repos, members, teams)) = loaded else {
+        return not_found_html(route_key)
+    }
+    let cards = build_owner_repo_cards(cfg, repos.view_of())
+    let mviews: Vec<forge.ssr.OrgMemberView> = []
+    for i in 0..members.len() {
+        mviews.push(forge.ssr.OrgMemberView {
+            username: members[i].username.clone(),
+            role: members[i].role.clone(),
+        })
+    }
+    let tviews: Vec<forge.ssr.TeamView> = []
+    for i in 0..teams.len() {
+        tviews.push(forge.ssr.TeamView {
+            slug: teams[i].slug.clone(),
+            name: teams[i].name.clone(),
+            permission: teams[i].permission.clone(),
+            members: teams[i].members.clone(),
+        })
+    }
+    let oview = forge.ssr.OrgView {
+        slug: org.slug.clone(),
+        display_name: org.display_name.clone(),
+        description: org.description.clone(),
+        website: org.website.clone(),
+        member_count: mviews.len(),
+        repo_count: cards.len(),
+    }
+    let end_ns = std.sys.Clock.now()
+    let meta = make_render_meta(cache, GLOBAL_CACHE_KEY, start_ns, end_ns)
+    let html_bytes = forge.ssr.render_org_profile(
+        oview,
+        active_tab,
+        cards.view_of(),
+        mviews.view_of(),
+        tviews.view_of(),
+        meta,
+    ).into_bytes()
+    build_html_miss_and_cache_isg(cache, GLOBAL_CACHE_KEY, route_key, html_bytes, cfg.isg_revalidate_ms, now_ms)
+}
+
+pub fn handle_user_profile(
+    cfg: ForgeConfig,
+    store: std.sync.Shared<std.sync.Mutex<forge.db.ForgeStore>>,
+    cache: std.sync.Shared<std.sync.Mutex<forge.cache.IsgCache>>,
+    username: str,
+    route_key: str,
+    bypass_cache: bool,
+    start_ns: u64,
+) -> forge.http.Response needs { std.sys.Fs, std.sys.Clock } {
+    let now_ms = start_ns / 1_000_000u64
+    if !bypass_cache {
+        if cache_get_isg(cache, GLOBAL_CACHE_KEY, route_key, now_ms) is .Fresh(wire) {
+            return forge.http.Response.prebuilt(wire)
+        }
+    }
+    let loaded: Option<(forge.db.UserRecord, Vec<forge.db.RepoRecord>, Vec<forge.ssr.OrgView>, Vec<forge.ssr.ActivityView>)> = store.with_mutex { mut st =>
+        match forge.db.get_user(st, username) {
+            .Some(user) => {
+                let repos = forge.db.list_owner_repos(st, username)
+                let orgs = forge.db.list_user_orgs(st, username)
+                let oviews: Vec<forge.ssr.OrgView> = []
+                for i in 0..orgs.len() {
+                    let o = orgs[i]
+                    oviews.push(forge.ssr.OrgView {
+                        slug: o.slug.clone(),
+                        display_name: o.display_name.clone(),
+                        description: o.description.clone(),
+                        website: o.website.clone(),
+                        member_count: forge.db.list_org_members(st, o.slug).len(),
+                        repo_count: forge.db.list_owner_repos(st, o.slug).len(),
+                    })
+                }
+                let acts = forge.db.list_activity(st, 50)
+                let aviews: Vec<forge.ssr.ActivityView> = []
+                for i in 0..acts.len() {
+                    if acts[i].actor == username {
+                        aviews.push(forge.ssr.ActivityView {
+                            actor: acts[i].actor.clone(),
+                            action: acts[i].action.clone(),
+                            repo_key: acts[i].repo_key.clone(),
+                            target_url: acts[i].target_url.clone(),
+                            summary: acts[i].summary.clone(),
+                        })
+                    }
+                }
+                .Some((user, repos, oviews, aviews))
+            },
+            .None => Option.None,
+        }
+    }
+    let .Some((user, repos, oviews, aviews)) = loaded else {
+        return not_found_html(route_key)
+    }
+    let cards = build_owner_repo_cards(cfg, repos.view_of())
+    let uview = forge.ssr.UserView {
+        username: user.username.clone(),
+        display_name: user.display_name.clone(),
+        bio: user.bio.clone(),
+        location: user.location.clone(),
+        website: user.website.clone(),
+    }
+    let end_ns = std.sys.Clock.now()
+    let meta = make_render_meta(cache, GLOBAL_CACHE_KEY, start_ns, end_ns)
+    let html_bytes = forge.ssr.render_user_profile(
+        uview,
+        cards.view_of(),
+        oviews.view_of(),
+        aviews.view_of(),
+        meta,
+    ).into_bytes()
+    build_html_miss_and_cache_isg(cache, GLOBAL_CACHE_KEY, route_key, html_bytes, cfg.isg_revalidate_ms, now_ms)
+}
+
+pub fn handle_owner_route(
+    cfg: ForgeConfig,
+    store: std.sync.Shared<std.sync.Mutex<forge.db.ForgeStore>>,
+    cache: std.sync.Shared<std.sync.Mutex<forge.cache.IsgCache>>,
+    owner: str,
+    active_tab: str,
+    route_key: str,
+    bypass_cache: bool,
+    start_ns: u64,
+) -> forge.http.Response needs { std.sys.Fs, std.sys.Clock } {
+    let is_org = store.with_mutex { mut st => forge.db.get_org(st, owner).is_some() }
+    if is_org {
+        return handle_org_profile(cfg, store, cache, owner, active_tab, route_key, bypass_cache, start_ns)
+    }
+    let is_user = store.with_mutex { mut st => forge.db.get_user(st, owner).is_some() }
+    if is_user {
+        return handle_user_profile(cfg, store, cache, owner, route_key, bypass_cache, start_ns)
+    }
+    not_found_html(route_key)
+}
+
+pub fn handle_activity_page(
+    cfg: ForgeConfig,
+    store: std.sync.Shared<std.sync.Mutex<forge.db.ForgeStore>>,
+    cache: std.sync.Shared<std.sync.Mutex<forge.cache.IsgCache>>,
+    route_key: str,
+    bypass_cache: bool,
+    start_ns: u64,
+) -> forge.http.Response needs { std.sys.Fs, std.sys.Clock } {
+    let now_ms = start_ns / 1_000_000u64
+    if !bypass_cache {
+        if cache_get_isg(cache, GLOBAL_CACHE_KEY, route_key, now_ms) is .Fresh(wire) {
+            return forge.http.Response.prebuilt(wire)
+        }
+    }
+    let views: Vec<forge.ssr.ActivityView> = store.with_mutex { mut st =>
+        let acts = forge.db.list_activity(st, 50)
+        let out: Vec<forge.ssr.ActivityView> = []
+        for i in 0..acts.len() {
+            out.push(forge.ssr.ActivityView {
+                actor: acts[i].actor.clone(),
+                action: acts[i].action.clone(),
+                repo_key: acts[i].repo_key.clone(),
+                target_url: acts[i].target_url.clone(),
+                summary: acts[i].summary.clone(),
+            })
+        }
+        out
+    }
+    let end_ns = std.sys.Clock.now()
+    let meta = make_render_meta(cache, GLOBAL_CACHE_KEY, start_ns, end_ns)
+    let html_bytes = forge.ssr.render_activity(views.view_of(), meta).into_bytes()
+    build_html_miss_and_cache_isg(cache, GLOBAL_CACHE_KEY, route_key, html_bytes, cfg.isg_revalidate_ms, now_ms)
+}
+
+priv fn run_global_search(
+    cfg: ForgeConfig,
+    store: std.sync.Shared<std.sync.Mutex<forge.db.ForgeStore>>,
+    query: str,
+) -> (Vec<forge.db.RepoRecord>, Vec<forge.db.IssueRecord>, Vec<SearchCodeHitResp>) needs { std.sys.Fs } {
+    let (repos, issues, all_repos) = store.with_mutex { mut st =>
+        let matched_repos = forge.db.search_repos(st, query)
+        let every_repo = forge.db.list_repos(st)
+        let matched_issues: Vec<forge.db.IssueRecord> = []
+        for i in 0..every_repo.len() {
+            let rk = forge.db.make_repo_key(every_repo[i].owner, every_repo[i].name)
+            let hits = forge.db.search_issues(st, rk, query, .None)
+            for j in 0..hits.len() {
+                matched_issues.push(hits[j].clone())
+            }
+        }
+        (matched_repos, matched_issues, every_repo)
+    }
+    let code_hits: Vec<SearchCodeHitResp> = []
+    if !query.is_empty() {
+        for i in 0..all_repos.len() {
+            if code_hits.len() >= 50 {
+                break
+            }
+            let rec = all_repos[i]
+            let git_dir = repo_git_dir(cfg.data_dir, rec.owner, rec.name)
+            let r_opt: Option<git.odb.Repo> = try {
+                .Some(git.odb.Repo.open(git_dir)?)
+            } catch {
+                std.sys.IoError { .. } => .None,
+            }
+            if r_opt is .Some(r) {
+                let matches = r.search_code(rec.default_branch, query, 20)
+                let rk = forge.db.make_repo_key(rec.owner, rec.name)
+                for j in 0..matches.len() {
+                    let m = matches[j]
+                    code_hits.push(SearchCodeHitResp {
+                        repo_key: rk.clone(),
+                        path: m.path.clone(),
+                        line_num: m.line_num,
+                        line_text: m.line_text.clone(),
+                    })
+                }
+            }
+        }
+    }
+    (repos, issues, code_hits)
+}
+
+pub fn handle_search_page(
+    cfg: ForgeConfig,
+    store: std.sync.Shared<std.sync.Mutex<forge.db.ForgeStore>>,
+    cache: std.sync.Shared<std.sync.Mutex<forge.cache.IsgCache>>,
+    query: str,
+    active_type: str,
+    start_ns: u64,
+) -> forge.http.Response needs { std.sys.Fs, std.sys.Clock } {
+    let (repos, issues, code_hits) = run_global_search(cfg, store, query)
+    let cards = build_owner_repo_cards(cfg, repos.view_of())
+    let iviews: Vec<forge.ssr.IssueView> = []
+    for i in 0..issues.len() {
+        let iss = issues[i]
+        iviews.push(forge.ssr.IssueView {
+            number: iss.number,
+            title: iss.title.clone(),
+            body: iss.body.clone(),
+            author: iss.author.clone(),
+            state: iss.state.clone(),
+        })
+    }
+    let cviews: Vec<forge.ssr.CodeHitView> = []
+    for i in 0..code_hits.len() {
+        let h = code_hits[i]
+        cviews.push(forge.ssr.CodeHitView {
+            repo_key: h.repo_key.clone(),
+            path: h.path.clone(),
+            line_num: h.line_num,
+            line_text: h.line_text.clone(),
+        })
+    }
+    let end_ns = std.sys.Clock.now()
+    let meta = make_render_meta(cache, GLOBAL_CACHE_KEY, start_ns, end_ns)
+    let html_bytes = forge.ssr.render_search(
+        query,
+        active_type,
+        cards.view_of(),
+        iviews.view_of(),
+        cviews.view_of(),
+        meta,
+    ).into_bytes()
+    forge.http.Response.bytes(200u16, "text/html; charset=utf-8", html_bytes)
+        .with_header("Cache-Control", "no-cache")
+        .with_header("X-Cache", "BYPASS")
+}
+
+pub fn handle_pr_detail_page(
+    cfg: ForgeConfig,
+    store: std.sync.Shared<std.sync.Mutex<forge.db.ForgeStore>>,
+    cache: std.sync.Shared<std.sync.Mutex<forge.cache.IsgCache>>,
+    owner: str,
+    repo_name: str,
+    pr_num: u64,
+    active_tab: str,
+    diff_mode: str,
+    route_key: str,
+    bypass_cache: bool,
+    start_ns: u64,
+) -> forge.http.Response needs { std.sys.Fs, std.sys.Clock } {
+    let now_ms = start_ns / 1_000_000u64
+    let rk = forge.db.make_repo_key(owner, repo_name)
+    if !bypass_cache {
+        if cache_get_isg(cache, rk, route_key, now_ms) is .Fresh(wire) {
+            return forge.http.Response.prebuilt(wire)
+        }
+    }
+    let .Some((r, rec)) = load_repo_and_record(cfg.data_dir, store, owner, repo_name) else {
+        return not_found_html(route_key)
+    }
+    let loaded: Option<(forge.db.PrRecord, Vec<forge.db.CommentRecord>, Vec<forge.db.ReviewRecord>, Vec<forge.db.InlineCommentRecord>, Option<forge.db.IssueMeta>, Vec<forge.db.LabelRecord>, Vec<forge.ssr.MilestoneView>, Vec<forge.db.ReactionRecord>)> = store.with_mutex { mut st =>
+        match forge.db.get_pr(st, rk, pr_num) {
+            .Some(pr) => {
+                let comments = forge.db.list_comments(st, rk, "pr", pr_num)
+                let reviews = forge.db.list_pr_reviews(st, rk, pr_num)
+                let inlines = forge.db.list_inline_comments(st, rk, pr_num)
+                let meta_opt = forge.db.get_target_meta(st, rk, "pr", pr_num)
+                let repo_labels = forge.db.list_labels(st, rk)
+                let ms_views = load_milestone_views(st, rk)
+                let reactions = forge.db.list_reactions(st, rk, "pr", pr_num)
+                .Some((pr, comments, reviews, inlines, meta_opt, repo_labels, ms_views, reactions))
+            },
+            .None => Option.None,
+        }
+    }
+    let .Some((pr, comments, reviews, inlines, meta_opt, repo_labels, ms_views, reactions)) = loaded else {
+        return not_found_html(route_key)
+    }
+
+    let files_raw = r.diff_refs(pr.target_branch, pr.source_branch) catch {
+        std.sys.IoError { .. } => [],
+        std.Malformed { .. } => [],
+    }
+    let commits_raw = r.commits_between(pr.target_branch, pr.source_branch, 50) catch {
+        std.sys.IoError { .. } => [],
+        std.Malformed { .. } => [],
+    }
+    let mergeable = true
+    let conflict_files: Vec<str> = []
+    if pr.state == "open" {
+        match r.check_mergeable(pr.source_branch, pr.target_branch) {
+            .Ok(ok) => { mergeable = ok },
+            .Err(conflicts) => {
+                mergeable = false
+                conflict_files = conflicts
+            },
+        }
+    }
+
+    let cviews: Vec<forge.ssr.CommentView> = []
+    for i in 0..comments.len() {
+        cviews.push(forge.ssr.CommentView {
+            author: comments[i].author.clone(),
+            body: comments[i].body.clone(),
+            created_at_ms: comments[i].created_at_ms,
+        })
+    }
+    let rviews: Vec<forge.ssr.ReviewView> = []
+    for i in 0..reviews.len() {
+        let rv = reviews[i]
+        let short_oid = if rv.commit_oid.len() >= 7 { rv.commit_oid[0..7].clone() } else { rv.commit_oid.clone() }
+        rviews.push(forge.ssr.ReviewView {
+            author: rv.author.clone(),
+            verdict: rv.verdict.clone(),
+            body: rv.body.clone(),
+            commit_short: short_oid,
+            created_at_ms: rv.created_at_ms,
+        })
+    }
+    let iviews: Vec<forge.ssr.InlineCommentView> = []
+    for i in 0..inlines.len() {
+        let ic = inlines[i]
+        iviews.push(forge.ssr.InlineCommentView {
+            path: ic.path.clone(),
+            line: ic.line,
+            side: ic.side.clone(),
+            author: ic.author.clone(),
+            body: ic.body.clone(),
+            created_at_ms: ic.created_at_ms,
+        })
+    }
+    let label_names: Vec<str> = []
+    let assignees: Vec<str> = []
+    let ms_num: Option<u64> = .None
+    if meta_opt is .Some(m) {
+        label_names = m.labels.clone()
+        assignees = m.assignees.clone()
+        ms_num = m.milestone_number
+    }
+
+    let (card, _) = build_repo_card(r, rec)
+    let data = forge.ssr.PrDetailData {
+        repo: card,
+        pr: forge.ssr.PrView {
+            number: pr.number,
+            title: pr.title.clone(),
+            body: pr.body.clone(),
+            author: pr.author.clone(),
+            source_branch: pr.source_branch.clone(),
+            target_branch: pr.target_branch.clone(),
+            state: pr.state.clone(),
+        },
+        active_tab: active_tab.clone(),
+        diff_mode: diff_mode.clone(),
+        mergeable: mergeable,
+        conflict_files: conflict_files,
+        comments: cviews,
+        reviews: rviews,
+        inline_comments: iviews,
+        commits: build_commit_rows(commits_raw.view_of()),
+        files: build_diff_views(files_raw.view_of()),
+        labels: resolve_labels_view(repo_labels.view_of(), label_names.view_of()),
+        assignees: assignees,
+        milestone: find_milestone_view(ms_views.view_of(), ms_num),
+        reactions: aggregate_reactions(reactions.view_of()),
+    }
+    let end_ns = std.sys.Clock.now()
+    let meta = make_render_meta(cache, rk, start_ns, end_ns)
+    let html_bytes = forge.ssr.render_pr_detail(data, meta).into_bytes()
+    build_html_miss_and_cache_isg(cache, rk, route_key, html_bytes, cfg.isg_revalidate_ms, now_ms)
+}
+
+pub fn handle_issue_detail_page(
+    cfg: ForgeConfig,
+    store: std.sync.Shared<std.sync.Mutex<forge.db.ForgeStore>>,
+    cache: std.sync.Shared<std.sync.Mutex<forge.cache.IsgCache>>,
+    owner: str,
+    repo_name: str,
+    issue_num: u64,
+    route_key: str,
+    bypass_cache: bool,
+    start_ns: u64,
+) -> forge.http.Response needs { std.sys.Fs, std.sys.Clock } {
+    let now_ms = start_ns / 1_000_000u64
+    let rk = forge.db.make_repo_key(owner, repo_name)
+    if !bypass_cache {
+        if cache_get_isg(cache, rk, route_key, now_ms) is .Fresh(wire) {
+            return forge.http.Response.prebuilt(wire)
+        }
+    }
+    let .Some((r, rec)) = load_repo_and_record(cfg.data_dir, store, owner, repo_name) else {
+        return not_found_html(route_key)
+    }
+    let loaded: Option<(forge.db.IssueRecord, Vec<forge.db.CommentRecord>, Option<forge.db.IssueMeta>, Vec<forge.db.LabelRecord>, Vec<forge.ssr.MilestoneView>, Vec<forge.db.ReactionRecord>)> = store.with_mutex { mut st =>
+        match forge.db.get_issue(st, rk, issue_num) {
+            .Some(iss) => {
+                let comments = forge.db.list_comments(st, rk, "issue", issue_num)
+                let meta_opt = forge.db.get_target_meta(st, rk, "issue", issue_num)
+                let repo_labels = forge.db.list_labels(st, rk)
+                let ms_views = load_milestone_views(st, rk)
+                let reactions = forge.db.list_reactions(st, rk, "issue", issue_num)
+                .Some((iss, comments, meta_opt, repo_labels, ms_views, reactions))
+            },
+            .None => Option.None,
+        }
+    }
+    let .Some((iss, comments, meta_opt, repo_labels, ms_views, reactions)) = loaded else {
+        return not_found_html(route_key)
+    }
+    let cviews: Vec<forge.ssr.CommentView> = []
+    for i in 0..comments.len() {
+        cviews.push(forge.ssr.CommentView {
+            author: comments[i].author.clone(),
+            body: comments[i].body.clone(),
+            created_at_ms: comments[i].created_at_ms,
+        })
+    }
+    let label_names: Vec<str> = []
+    let assignees: Vec<str> = []
+    let ms_num: Option<u64> = .None
+    if meta_opt is .Some(m) {
+        label_names = m.labels.clone()
+        assignees = m.assignees.clone()
+        ms_num = m.milestone_number
+    }
+    let (card, _) = build_repo_card(r, rec)
+    let iview = forge.ssr.IssueView {
+        number: iss.number,
+        title: iss.title.clone(),
+        body: iss.body.clone(),
+        author: iss.author.clone(),
+        state: iss.state.clone(),
+    }
+    let lviews = resolve_labels_view(repo_labels.view_of(), label_names.view_of())
+    let rsums = aggregate_reactions(reactions.view_of())
+    let end_ns = std.sys.Clock.now()
+    let meta = make_render_meta(cache, rk, start_ns, end_ns)
+    let html_bytes = forge.ssr.render_issue_detail(
+        card,
+        iview,
+        cviews.view_of(),
+        lviews.view_of(),
+        assignees.view_of(),
+        find_milestone_view(ms_views.view_of(), ms_num),
+        rsums.view_of(),
+        meta,
+    ).into_bytes()
+    build_html_miss_and_cache_isg(cache, rk, route_key, html_bytes, cfg.isg_revalidate_ms, now_ms)
+}
+
+pub fn handle_branches_page(
+    cfg: ForgeConfig,
+    store: std.sync.Shared<std.sync.Mutex<forge.db.ForgeStore>>,
+    cache: std.sync.Shared<std.sync.Mutex<forge.cache.IsgCache>>,
+    owner: str,
+    repo_name: str,
+    route_key: str,
+    bypass_cache: bool,
+    start_ns: u64,
+) -> forge.http.Response needs { std.sys.Fs, std.sys.Clock } {
+    let now_ms = start_ns / 1_000_000u64
+    let rk = forge.db.make_repo_key(owner, repo_name)
+    if !bypass_cache {
+        if cache_get_isg(cache, rk, route_key, now_ms) is .Fresh(wire) {
+            return forge.http.Response.prebuilt(wire)
+        }
+    }
+    let .Some((r, rec)) = load_repo_and_record(cfg.data_dir, store, owner, repo_name) else {
+        return not_found_html(route_key)
+    }
+    let branches = list_branch_views(r, rec.default_branch)
+    let (card, _) = build_repo_card(r, rec)
+    let end_ns = std.sys.Clock.now()
+    let meta = make_render_meta(cache, rk, start_ns, end_ns)
+    let html_bytes = forge.ssr.render_branches(card, branches.view_of(), meta).into_bytes()
+    build_html_miss_and_cache_isg(cache, rk, route_key, html_bytes, cfg.isg_revalidate_ms, now_ms)
+}
+
+pub fn handle_releases_page(
+    cfg: ForgeConfig,
+    store: std.sync.Shared<std.sync.Mutex<forge.db.ForgeStore>>,
+    cache: std.sync.Shared<std.sync.Mutex<forge.cache.IsgCache>>,
+    owner: str,
+    repo_name: str,
+    route_key: str,
+    bypass_cache: bool,
+    start_ns: u64,
+) -> forge.http.Response needs { std.sys.Fs, std.sys.Clock } {
+    let now_ms = start_ns / 1_000_000u64
+    let rk = forge.db.make_repo_key(owner, repo_name)
+    if !bypass_cache {
+        if cache_get_isg(cache, rk, route_key, now_ms) is .Fresh(wire) {
+            return forge.http.Response.prebuilt(wire)
+        }
+    }
+    let .Some((r, rec)) = load_repo_and_record(cfg.data_dir, store, owner, repo_name) else {
+        return not_found_html(route_key)
+    }
+    let rels = store.with_mutex { mut st => forge.db.list_releases(st, rk) }
+    let views: Vec<forge.ssr.ReleaseView> = []
+    let i = rels.len()
+    while i > 0 {
+        i -= 1
+        let rl = rels[i]
+        views.push(forge.ssr.ReleaseView {
+            tag_name: rl.tag_name.clone(),
+            title: rl.title.clone(),
+            body: rl.body.clone(),
+            author: rl.author.clone(),
+            prerelease: rl.prerelease,
+            created_at_ms: rl.created_at_ms,
+        })
+    }
+    let (card, _) = build_repo_card(r, rec)
+    let end_ns = std.sys.Clock.now()
+    let meta = make_render_meta(cache, rk, start_ns, end_ns)
+    let html_bytes = forge.ssr.render_releases(card, views.view_of(), meta).into_bytes()
+    build_html_miss_and_cache_isg(cache, rk, route_key, html_bytes, cfg.isg_revalidate_ms, now_ms)
+}
+
+pub fn handle_compare_page(
+    cfg: ForgeConfig,
+    store: std.sync.Shared<std.sync.Mutex<forge.db.ForgeStore>>,
+    cache: std.sync.Shared<std.sync.Mutex<forge.cache.IsgCache>>,
+    owner: str,
+    repo_name: str,
+    spec: str,
+    diff_mode: str,
+    route_key: str,
+    bypass_cache: bool,
+    start_ns: u64,
+) -> forge.http.Response needs { std.sys.Fs, std.sys.Clock } {
+    let .Some((base_ref, head_ref)) = split_compare_spec(spec) else {
+        return not_found_html(route_key)
+    }
+    let now_ms = start_ns / 1_000_000u64
+    let rk = forge.db.make_repo_key(owner, repo_name)
+    if !bypass_cache {
+        if cache_get_isg(cache, rk, route_key, now_ms) is .Fresh(wire) {
+            return forge.http.Response.prebuilt(wire)
+        }
+    }
+    let .Some((r, rec)) = load_repo_and_record(cfg.data_dir, store, owner, repo_name) else {
+        return not_found_html(route_key)
+    }
+    let commits_raw = r.commits_between(base_ref, head_ref, 50) catch {
+        std.sys.IoError { .. } => [],
+        std.Malformed { .. } => [],
+    }
+    let files_raw = r.diff_refs(base_ref, head_ref) catch {
+        std.sys.IoError { .. } => [],
+        std.Malformed { .. } => [],
+    }
+    let crows = build_commit_rows(commits_raw.view_of())
+    let fviews = build_diff_views(files_raw.view_of())
+    let (card, _) = build_repo_card(r, rec)
+    let end_ns = std.sys.Clock.now()
+    let meta = make_render_meta(cache, rk, start_ns, end_ns)
+    let html_bytes = forge.ssr.render_compare(
+        card,
+        base_ref,
+        head_ref,
+        diff_mode,
+        crows.view_of(),
+        fviews.view_of(),
+        meta,
+    ).into_bytes()
+    build_html_miss_and_cache_isg(cache, rk, route_key, html_bytes, cfg.isg_revalidate_ms, now_ms)
+}
+
+pub fn handle_blame_page(
+    cfg: ForgeConfig,
+    store: std.sync.Shared<std.sync.Mutex<forge.db.ForgeStore>>,
+    cache: std.sync.Shared<std.sync.Mutex<forge.cache.IsgCache>>,
+    owner: str,
+    repo_name: str,
+    ref_name: str,
+    filepath: str,
+    route_key: str,
+    bypass_cache: bool,
+    start_ns: u64,
+) -> forge.http.Response needs { std.sys.Fs, std.sys.Clock } {
+    let now_ms = start_ns / 1_000_000u64
+    let rk = forge.db.make_repo_key(owner, repo_name)
+    if !bypass_cache {
+        if cache_get_isg(cache, rk, route_key, now_ms) is .Fresh(wire) {
+            return forge.http.Response.prebuilt(wire)
+        }
+    }
+    let .Some((r, rec)) = load_repo_and_record(cfg.data_dir, store, owner, repo_name) else {
+        return not_found_html(route_key)
+    }
+    let blame_lines = r.blame_file(ref_name, filepath) catch {
+        std.sys.IoError { .. } => return not_found_html(route_key),
+        std.Malformed { .. } => return not_found_html(route_key),
+    }
+    let rows: Vec<forge.ssr.BlameRow> = []
+    for i in 0..blame_lines.len() {
+        let bl = blame_lines[i]
+        rows.push(forge.ssr.BlameRow {
+            line_num: bl.line_num,
+            oid_hex: bl.oid_hex.clone(),
+            oid_short: bl.oid_short.clone(),
+            author: bl.author.clone(),
+            text: bl.text.clone(),
+        })
+    }
+    let (card, _) = build_repo_card(r, rec)
+    let end_ns = std.sys.Clock.now()
+    let meta = make_render_meta(cache, rk, start_ns, end_ns)
+    let html_bytes = forge.ssr.render_blame(card, ref_name, filepath, rows.view_of(), meta).into_bytes()
+    build_html_miss_and_cache_isg(cache, rk, route_key, html_bytes, cfg.isg_revalidate_ms, now_ms)
+}
+
+pub fn handle_labels_milestones_page(
+    cfg: ForgeConfig,
+    store: std.sync.Shared<std.sync.Mutex<forge.db.ForgeStore>>,
+    cache: std.sync.Shared<std.sync.Mutex<forge.cache.IsgCache>>,
+    owner: str,
+    repo_name: str,
+    route_key: str,
+    bypass_cache: bool,
+    start_ns: u64,
+) -> forge.http.Response needs { std.sys.Fs, std.sys.Clock } {
+    let now_ms = start_ns / 1_000_000u64
+    let rk = forge.db.make_repo_key(owner, repo_name)
+    if !bypass_cache {
+        if cache_get_isg(cache, rk, route_key, now_ms) is .Fresh(wire) {
+            return forge.http.Response.prebuilt(wire)
+        }
+    }
+    let .Some((r, rec)) = load_repo_and_record(cfg.data_dir, store, owner, repo_name) else {
+        return not_found_html(route_key)
+    }
+    let (lviews, mviews) = store.with_mutex { mut st =>
+        let raw_labels = forge.db.list_labels(st, rk)
+        let lv: Vec<forge.ssr.LabelView> = []
+        for i in 0..raw_labels.len() {
+            lv.push(forge.ssr.LabelView {
+                name: raw_labels[i].name.clone(),
+                color: raw_labels[i].color.clone(),
+                description: raw_labels[i].description.clone(),
+            })
+        }
+        let mv = load_milestone_views(st, rk)
+        (lv, mv)
+    }
+    let (card, _) = build_repo_card(r, rec)
+    let end_ns = std.sys.Clock.now()
+    let meta = make_render_meta(cache, rk, start_ns, end_ns)
+    let html_bytes = forge.ssr.render_labels_milestones(
+        card,
+        lviews.view_of(),
+        mviews.view_of(),
+        meta,
+    ).into_bytes()
+    build_html_miss_and_cache_isg(cache, rk, route_key, html_bytes, cfg.isg_revalidate_ms, now_ms)
+}
+
+pub fn handle_wiki_page(
+    cfg: ForgeConfig,
+    store: std.sync.Shared<std.sync.Mutex<forge.db.ForgeStore>>,
+    cache: std.sync.Shared<std.sync.Mutex<forge.cache.IsgCache>>,
+    owner: str,
+    repo_name: str,
+    slug_opt: Option<str>,
+    route_key: str,
+    bypass_cache: bool,
+    start_ns: u64,
+) -> forge.http.Response needs { std.sys.Fs, std.sys.Clock } {
+    let now_ms = start_ns / 1_000_000u64
+    let rk = forge.db.make_repo_key(owner, repo_name)
+    if !bypass_cache {
+        if cache_get_isg(cache, rk, route_key, now_ms) is .Fresh(wire) {
+            return forge.http.Response.prebuilt(wire)
+        }
+    }
+    let .Some((r, rec)) = load_repo_and_record(cfg.data_dir, store, owner, repo_name) else {
+        return not_found_html(route_key)
+    }
+    let pages_raw = store.with_mutex { mut st => forge.db.list_wiki_pages(st, rk) }
+    let pviews: Vec<forge.ssr.WikiView> = []
+    let active: Option<forge.ssr.WikiView> = .None
+    for i in 0..pages_raw.len() {
+        let p = pages_raw[i]
+        let wv = forge.ssr.WikiView {
+            slug: p.slug.clone(),
+            title: p.title.clone(),
+            body: p.body.clone(),
+            author: p.author.clone(),
+        }
+        if slug_opt is .Some(target) {
+            if p.slug == target || ascii_lower_str(p.slug) == ascii_lower_str(target) {
+                active = .Some(forge.ssr.WikiView {
+                    slug: wv.slug.clone(),
+                    title: wv.title.clone(),
+                    body: wv.body.clone(),
+                    author: wv.author.clone(),
+                })
+            }
+        }
+        pviews.push(wv)
+    }
+    if active is .None && pviews.len() > 0 {
+        let first = pviews[0]
+        active = .Some(forge.ssr.WikiView {
+            slug: first.slug.clone(),
+            title: first.title.clone(),
+            body: first.body.clone(),
+            author: first.author.clone(),
+        })
+    }
+    let (card, _) = build_repo_card(r, rec)
+    let end_ns = std.sys.Clock.now()
+    let meta = make_render_meta(cache, rk, start_ns, end_ns)
+    let html_bytes = forge.ssr.render_wiki(card, pviews.view_of(), active, meta).into_bytes()
+    build_html_miss_and_cache_isg(cache, rk, route_key, html_bytes, cfg.isg_revalidate_ms, now_ms)
+}
+
+pub fn handle_repo_settings_page(
+    cfg: ForgeConfig,
+    store: std.sync.Shared<std.sync.Mutex<forge.db.ForgeStore>>,
+    cache: std.sync.Shared<std.sync.Mutex<forge.cache.IsgCache>>,
+    owner: str,
+    repo_name: str,
+    route_key: str,
+    bypass_cache: bool,
+    start_ns: u64,
+) -> forge.http.Response needs { std.sys.Fs, std.sys.Clock } {
+    let now_ms = start_ns / 1_000_000u64
+    let rk = forge.db.make_repo_key(owner, repo_name)
+    if !bypass_cache {
+        if cache_get_isg(cache, rk, route_key, now_ms) is .Fresh(wire) {
+            return forge.http.Response.prebuilt(wire)
+        }
+    }
+    let .Some((r, rec)) = load_repo_and_record(cfg.data_dir, store, owner, repo_name) else {
+        return not_found_html(route_key)
+    }
+    let settings_opt = store.with_mutex { mut st => forge.db.get_repo_settings(st, rk) }
+    let sview = match settings_opt {
+        .Some(rs) => forge.ssr.RepoMetaView {
+            visibility: rs.visibility.clone(),
+            topics: rs.topics.clone(),
+            forked_from: rs.forked_from.clone(),
+            archived: rs.archived,
+            license: rs.license.clone(),
+            watchers: rs.watchers,
+        },
+        .None => forge.ssr.RepoMetaView {
+            visibility: "public",
+            topics: [],
+            forked_from: .None,
+            archived: false,
+            license: "MIT",
+            watchers: 0u64,
+        },
+    }
+    let bviews = list_branch_views(r, rec.default_branch)
+    let branch_names: Vec<str> = []
+    for i in 0..bviews.len() {
+        branch_names.push(bviews[i].name.clone())
+    }
+    if branch_names.len() == 0 {
+        branch_names.push(rec.default_branch.clone())
+    }
+    let (card, _) = build_repo_card(r, rec)
+    let end_ns = std.sys.Clock.now()
+    let meta = make_render_meta(cache, rk, start_ns, end_ns)
+    let html_bytes = forge.ssr.render_repo_settings(card, sview, branch_names.view_of(), meta).into_bytes()
+    build_html_miss_and_cache_isg(cache, rk, route_key, html_bytes, cfg.isg_revalidate_ms, now_ms)
+}
+
+// =====================================================================
+// Shared Domain Mutations (used by both HTML Forms and JSON REST API)
+// =====================================================================
+
+priv fn perform_fork_repo(
+    cfg: ForgeConfig,
+    store: std.sync.Shared<std.sync.Mutex<forge.db.ForgeStore>>,
+    cache: std.sync.Shared<std.sync.Mutex<forge.cache.IsgCache>>,
+    src_owner: str,
+    src_repo: str,
+    dst_owner: str,
+    dst_repo: str,
+    now_ms: u64,
+) -> Result<forge.db.RepoRecord, str> needs { std.sys.Fs } {
+    if !is_safe_segment(dst_owner) || !is_safe_segment(dst_repo) {
+        return .Err("invalid fork target")
+    }
+    let src_dir = repo_git_dir(cfg.data_dir, src_owner, src_repo)
+    let dst_dir = repo_git_dir(cfg.data_dir, dst_owner, dst_repo)
+    let src_rk = forge.db.make_repo_key(src_owner, src_repo)
+    let dst_rk = forge.db.make_repo_key(dst_owner, dst_repo)
+
+    let exists = std.sys.Fs.exists(std.path.join(dst_dir, "HEAD")) catch {
+        std.sys.IoError { .. } => false,
+    }
+    if exists {
+        return .Err("target repository already exists")
+    }
+
+    let src_rec_opt = store_get_repo(store, src_owner, src_repo)
+    let desc = match src_rec_opt {
+        .Some(sr) => sr.description.clone(),
+        .None => "",
+    }
+    let def_branch = match src_rec_opt {
+        .Some(sr) => sr.default_branch.clone(),
+        .None => "main",
+    }
+
+    let forked_ok: bool = try {
+        let src_r = git.odb.Repo.open(src_dir)?
+        let _ = src_r.fork_to(dst_dir)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+        std.Malformed { .. } => false,
+    }
+    if !forked_ok {
+        return .Err("failed to fork git repository")
+    }
+
+    let res: Result<forge.db.RepoRecord, std.sys.IoError> = store.with_mutex { mut st =>
+        try {
+            let created = forge.db.create_repo(mut st, dst_owner, dst_repo, desc, def_branch, now_ms)?
+            let _ = forge.db.update_repo_settings(
+                mut st,
+                forge.db.RepoSettings {
+                    repo_key: dst_rk.clone(),
+                    visibility: "public",
+                    topics: [],
+                    forked_from: .Some(src_rk.clone()),
+                    archived: false,
+                    license: "MIT",
+                    watchers: 1u64,
+                },
+            )?
+            let _ = forge.db.record_activity(
+                mut st,
+                dst_owner,
+                "forked $src_rk to",
+                dst_rk.clone(),
+                "/$dst_owner/$dst_repo",
+                "Forked repository from $src_rk",
+                now_ms,
+            )?
+            created
+        }
+    }
+    match res {
+        .Ok(rec) => {
+            invalidate_repo_and_global(cache, dst_rk)
+            invalidate_repo_and_global(cache, src_rk)
+            .Ok(rec)
+        },
+        .Err(_) => .Err("failed to persist forked repository"),
+    }
+}
+
+priv fn perform_merge_pr(
+    cfg: ForgeConfig,
+    store: std.sync.Shared<std.sync.Mutex<forge.db.ForgeStore>>,
+    cache: std.sync.Shared<std.sync.Mutex<forge.cache.IsgCache>>,
+    owner: str,
+    repo_name: str,
+    pr_num: u64,
+    author_name: str,
+    commit_msg: str,
+    mode_raw: str,
+    now_ms: u64,
+) -> Result<MergeApiResp, str> needs { std.sys.Fs } {
+    let rk = forge.db.make_repo_key(owner, repo_name)
+    let pr_opt = store.with_mutex { mut st => forge.db.get_pr(st, rk, pr_num) }
+    let .Some(pr) = pr_opt else {
+        return .Err("pull request not found")
+    }
+    if pr.state == "merged" {
+        return .Err("pull request is already merged")
+    }
+    let git_dir = repo_git_dir(cfg.data_dir, owner, repo_name)
+    let r = git.odb.Repo.open(git_dir) catch {
+        std.sys.IoError { .. } => return .Err("repository not found"),
+    }
+    let mode = normalize_merge_mode(mode_raw)
+    let sig = git.core.Signature {
+        name: author_name.clone(),
+        email: "${author_name}@bloodgit.dev",
+        timestamp: (now_ms / 1000u64).to_i64(),
+        tz: "+0000",
+    }
+    let msg = if commit_msg.is_empty() {
+        "Merge pull request #$pr_num from ${pr.source_branch}\n\n${pr.title}\n"
+    } else {
+        commit_msg.clone()
+    }
+    let merge_res = r.merge_branches(pr.source_branch, pr.target_branch, sig, msg, mode) catch {
+        std.sys.IoError { .. } => return .Err("merge failed due to storage error"),
+        std.Malformed { .. } => return .Err("merge failed due to corrupt git object"),
+    }
+    match merge_res {
+        .Conflict(conflicts) => {
+            .Ok(MergeApiResp { status: "conflict", commit_oid: "", conflicts: conflicts })
+        },
+        .FastForward(oid) => {
+            let _ = store.with_mutex { mut st =>
+                try {
+                    let _ = forge.db.set_pr_state(mut st, rk, pr_num, "merged")?
+                    let _ = forge.db.record_activity(
+                        mut st,
+                        author_name,
+                        "merged pull request #$pr_num in",
+                        rk.clone(),
+                        "/$owner/$repo_name/pull/$pr_num",
+                        pr.title.clone(),
+                        now_ms,
+                    )?
+                }
+            }
+            invalidate_repo_and_global(cache, rk)
+            .Ok(MergeApiResp { status: "fast_forward", commit_oid: oid.to_hex(), conflicts: [] })
+        },
+        .Merged(oid) => {
+            let _ = store.with_mutex { mut st =>
+                try {
+                    let _ = forge.db.set_pr_state(mut st, rk, pr_num, "merged")?
+                    let _ = forge.db.record_activity(
+                        mut st,
+                        author_name,
+                        "merged pull request #$pr_num in",
+                        rk.clone(),
+                        "/$owner/$repo_name/pull/$pr_num",
+                        pr.title.clone(),
+                        now_ms,
+                    )?
+                }
+            }
+            invalidate_repo_and_global(cache, rk)
+            .Ok(MergeApiResp { status: "merged", commit_oid: oid.to_hex(), conflicts: [] })
+        },
+        .Squashed(oid) => {
+            let _ = store.with_mutex { mut st =>
+                try {
+                    let _ = forge.db.set_pr_state(mut st, rk, pr_num, "merged")?
+                    let _ = forge.db.record_activity(
+                        mut st,
+                        author_name,
+                        "squash-merged pull request #$pr_num in",
+                        rk.clone(),
+                        "/$owner/$repo_name/pull/$pr_num",
+                        pr.title.clone(),
+                        now_ms,
+                    )?
+                }
+            }
+            invalidate_repo_and_global(cache, rk)
+            .Ok(MergeApiResp { status: "squashed", commit_oid: oid.to_hex(), conflicts: [] })
+        },
+        .UpToDate(oid) => {
+            let _ = store.with_mutex { mut st =>
+                try {
+                    let _ = forge.db.set_pr_state(mut st, rk, pr_num, "merged")?
+                }
+            }
+            invalidate_repo_and_global(cache, rk)
+            .Ok(MergeApiResp { status: "up_to_date", commit_oid: oid.to_hex(), conflicts: [] })
+        },
+    }
+}
+
+// =====================================================================
+// POST HTML Form Handlers (PRG: 302 Found + O(1) ISG invalidation)
+// =====================================================================
+
+pub fn handle_github_post(
+    req: forge.http.Request,
+    segs: [str],
+    cfg: ForgeConfig,
+    store: std.sync.Shared<std.sync.Mutex<forge.db.ForgeStore>>,
+    cache: std.sync.Shared<std.sync.Mutex<forge.cache.IsgCache>>,
+    now_ms: u64,
+) -> forge.http.Response needs { std.sys.Fs } {
+    let params = parse_form_urlencoded(req.body.view_of())
+
+    // POST /orgs
+    if segs.len() == 1 && segs[0] == "orgs" {
+        let slug = slugify_ascii(form_str(params.view_of(), "slug", ""))
+        let display_name = form_str(params.view_of(), "display_name", slug.clone())
+        let description = form_raw(params.view_of(), "description")
+        let website = form_raw(params.view_of(), "website")
+        if !is_safe_segment(slug) {
+            return forge.http.Response.text(400u16, "invalid org slug")
+        }
+        let ok: Result<(), std.sys.IoError> = store.with_mutex { mut st =>
+            try {
+                let _ = forge.db.create_org(
+                    mut st,
+                    forge.db.OrgRecord {
+                        slug: slug.clone(),
+                        display_name: display_name.clone(),
+                        description: description.clone(),
+                        website: website.clone(),
+                        created_at_ms: now_ms,
+                    },
+                )?
+                let _ = forge.db.record_activity(
+                    mut st,
+                    "alice",
+                    "created organization",
+                    slug.clone(),
+                    "/orgs/$slug",
+                    display_name.clone(),
+                    now_ms,
+                )?
+            }
+        }
+        if ok is .Err(_) {
+            return forge.http.Response.text(500u16, "storage error")
+        }
+        invalidate_repo_and_global(cache, "")
+        return forge.http.Response.redirect("/orgs/$slug")
+    }
+
+    // POST /repos
+    if segs.len() == 1 && segs[0] == "repos" {
+        let owner = form_str(params.view_of(), "owner", "blood")
+        let name = strip_dot_git(form_str(params.view_of(), "name", ""))
+        let description = form_raw(params.view_of(), "description")
+        let branch = form_str(params.view_of(), "default_branch", "main")
+        let visibility = form_str(params.view_of(), "visibility", "public")
+        if !is_safe_segment(owner) || !is_safe_segment(name) || !is_safe_ref_path(branch) {
+            return forge.http.Response.text(400u16, "invalid repository name or branch")
+        }
+        if store_get_repo(store, owner, name) is .Some(_) {
+            return forge.http.Response.text(409u16, "Repository already exists. Choose a different name.")
+        }
+        if !init_repo_with_readme(cfg.data_dir, owner, name, description, branch, owner) {
+            return forge.http.Response.text(500u16, "failed to initialize repository")
+        }
+        let rk = forge.db.make_repo_key(owner, name)
+        let ok: Result<(), std.sys.IoError> = store.with_mutex { mut st =>
+            try {
+                let _ = forge.db.create_repo(mut st, owner, name, description, branch, now_ms)?
+                let _ = forge.db.update_repo_settings(
+                    mut st,
+                    forge.db.RepoSettings {
+                        repo_key: rk.clone(),
+                        visibility: visibility.clone(),
+                        topics: [],
+                        forked_from: .None,
+                        archived: false,
+                        license: "MIT",
+                        watchers: 1u64,
+                    },
+                )?
+                let _ = forge.db.record_activity(
+                    mut st,
+                    owner,
+                    "created repository",
+                    rk.clone(),
+                    "/$owner/$name",
+                    description.clone(),
+                    now_ms,
+                )?
+            }
+        }
+        if ok is .Err(_) {
+            return forge.http.Response.text(500u16, "storage error")
+        }
+        invalidate_repo_and_global(cache, rk)
+        return forge.http.Response.redirect("/$owner/$name")
+    }
+
+    // POST /orgs/:org/...
+    if segs.len() == 3 && segs[0] == "orgs" {
+        let org_slug = segs[1]
+        let action = segs[2]
+        if action == "members" {
+            let username = form_str(params.view_of(), "username", "")
+            let role = form_str(params.view_of(), "role", "member")
+            if !is_safe_segment(username) {
+                return forge.http.Response.text(400u16, "invalid username")
+            }
+            let _ = store.with_mutex { mut st =>
+                try {
+                    let _ = forge.db.add_org_member(mut st, org_slug, username, role)?
+                    let _ = forge.db.record_activity(
+                        mut st,
+                        "alice",
+                        "added $username to",
+                        org_slug.clone(),
+                        "/orgs/$org_slug?tab=people",
+                        "Role: $role",
+                        now_ms,
+                    )?
+                }
+            }
+            invalidate_repo_and_global(cache, "")
+            return forge.http.Response.redirect("/orgs/$org_slug?tab=people")
+        }
+        if action == "teams" {
+            let slug = slugify_ascii(form_str(params.view_of(), "slug", ""))
+            let name = form_str(params.view_of(), "name", slug.clone())
+            let perm = form_str(params.view_of(), "permission", "read")
+            if !is_safe_segment(slug) {
+                return forge.http.Response.text(400u16, "invalid team slug")
+            }
+            let _ = store.with_mutex { mut st =>
+                try {
+                    let _ = forge.db.create_team(
+                        mut st,
+                        forge.db.TeamRecord {
+                            org_slug: org_slug.clone(),
+                            slug: slug.clone(),
+                            name: name.clone(),
+                            permission: perm.clone(),
+                            members: [],
+                        },
+                    )?
+                    let _ = forge.db.record_activity(
+                        mut st,
+                        "alice",
+                        "created team $name in",
+                        org_slug.clone(),
+                        "/orgs/$org_slug?tab=teams",
+                        "Permission: $perm",
+                        now_ms,
+                    )?
+                }
+            }
+            invalidate_repo_and_global(cache, "")
+            return forge.http.Response.redirect("/orgs/$org_slug?tab=teams")
+        }
+        if action == "repos" {
+            let name = strip_dot_git(form_str(params.view_of(), "name", ""))
+            let desc = form_raw(params.view_of(), "description")
+            let visibility = form_str(params.view_of(), "visibility", "public")
+            if !is_safe_segment(org_slug) || !is_safe_segment(name) {
+                return forge.http.Response.text(400u16, "invalid repository name")
+            }
+            if !init_repo_with_readme(cfg.data_dir, org_slug, name, desc, "main", "alice") {
+                return forge.http.Response.text(500u16, "failed to initialize repository")
+            }
+            let rk = forge.db.make_repo_key(org_slug, name)
+            let _ = store.with_mutex { mut st =>
+                try {
+                    let _ = forge.db.create_repo(mut st, org_slug, name, desc, "main", now_ms)?
+                    let _ = forge.db.update_repo_settings(
+                        mut st,
+                        forge.db.RepoSettings {
+                            repo_key: rk.clone(),
+                            visibility: visibility.clone(),
+                            topics: [],
+                            forked_from: .None,
+                            archived: false,
+                            license: "MIT",
+                            watchers: 1u64,
+                        },
+                    )?
+                    let _ = forge.db.record_activity(
+                        mut st,
+                        "alice",
+                        "created repository",
+                        rk.clone(),
+                        "/$org_slug/$name",
+                        desc.clone(),
+                        now_ms,
+                    )?
+                }
+            }
+            invalidate_repo_and_global(cache, rk)
+            return forge.http.Response.redirect("/$org_slug/$name")
+        }
+    }
+
+    if segs.len() < 3 {
+        return not_found_html(req.path)
+    }
+
+    let owner = segs[0]
+    let repo_name = strip_dot_git(segs[1])
+    let action = segs[2]
+    let rk = forge.db.make_repo_key(owner, repo_name)
+    let base = "/$owner/$repo_name"
+
+    if segs.len() == 3 && action == "commit" {
+        let branch = form_str(params.view_of(), "branch", "")
+        let filename = form_str(params.view_of(), "filename", "")
+        let message = form_str(params.view_of(), "message", "")
+        let expected = form_raw(params.view_of(), "head")
+        if !is_safe_segment(filename) || filename.starts_with(".") || !is_safe_ref_path(branch) || message.is_empty() {
+            return forge.http.Response.text(400u16, "Enter a root file name, branch and commit message.")
+        }
+        let .Some((r, _)) = load_repo_and_record(cfg.data_dir, store, owner, repo_name) else {
+            return not_found_html(req.path)
+        }
+        let target = "refs/heads/$branch"
+        let .Some(parent) = r.resolve_ref(target) else {
+            return forge.http.Response.text(404u16, "Branch no longer exists.")
+        }
+        if parent.to_hex() != expected {
+            return forge.http.Response.text(409u16, "Branch changed. Refresh before committing.")
+        }
+        let oid: git.core.Oid = try {
+            let obj = r.read_object(parent)?
+            let previous = git.core.parse_commit(obj.payload.view_of())?
+            let entries = r.list_tree(previous.tree)?
+            for i in 0..entries.len() {
+                if entries[i].name == filename {
+                    return forge.http.Response.text(409u16, "That path already exists.")
+                }
+            }
+            let content = std.bytes.of_str(form_raw(params.view_of(), "content"))
+            let blob = r.write_object(.Blob, content.view_of())?
+            entries.push(git.core.TreeEntry { name: filename.clone(), mode: 33188u32, oid: blob })
+            let tree = r.write_object(.Tree, git.core.encode_tree(entries).view_of())?
+            let sig = git.core.Signature { name: "alice", email: "alice@bloodgit.dev", timestamp: (now_ms / 1000).to_i64(), tz: "+0000" }
+            let commit = git.core.Commit { tree: tree, parents: [parent], author: sig.clone(), committer: sig, message: "$message\n" }
+            let id = r.write_object(.Commit, git.core.encode_commit(commit).view_of())?
+            if r.resolve_ref(target) != .Some(parent) {
+                return forge.http.Response.text(409u16, "Branch changed. Refresh before committing.")
+            }
+            r.update_ref(target, id)?
+            id
+        } catch {
+            _ => return forge.http.Response.text(500u16, "Unable to save the commit."),
+        }
+        invalidate_repo_and_global(cache, rk)
+        return forge.http.Response.redirect("$base/commit/${oid.to_hex()}")
+    }
+
+    // POST /:owner/:repo/star
+    if segs.len() == 3 && action == "star" {
+        let _ = store.with_mutex { mut st =>
+            try { let _ = forge.db.star_repo(mut st, owner, repo_name)? }
+        }
+        invalidate_repo_and_global(cache, rk)
+        return forge.http.Response.redirect(base)
+    }
+
+    // POST /:owner/:repo/fork
+    if segs.len() == 3 && action == "fork" {
+        let target_owner = form_str(params.view_of(), "target_owner", "alice")
+        let target_name = strip_dot_git(form_str(params.view_of(), "target_name", repo_name.clone()))
+        match perform_fork_repo(cfg, store, cache, owner, repo_name, target_owner, target_name, now_ms) {
+            .Ok(_) => return forge.http.Response.redirect("/$target_owner/$target_name"),
+            .Err(msg) => return forge.http.Response.text(400u16, msg),
+        }
+    }
+
+    // POST /:owner/:repo/branches
+    if segs.len() == 3 && action == "branches" {
+        let br_name = form_str(params.view_of(), "name", "")
+        let from_ref = form_str(params.view_of(), "from", "main")
+        let git_dir = repo_git_dir(cfg.data_dir, owner, repo_name)
+        let ok: bool = try {
+            let r = git.odb.Repo.open(git_dir)?
+            let _ = r.create_branch(br_name, from_ref)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !ok {
+            return forge.http.Response.text(400u16, "failed to create branch")
+        }
+        let _ = store.with_mutex { mut st =>
+            try {
+                let _ = forge.db.record_activity(
+                    mut st,
+                    "alice",
+                    "created branch $br_name in",
+                    rk.clone(),
+                    "$base/branches",
+                    "from $from_ref",
+                    now_ms,
+                )?
+            }
+        }
+        invalidate_repo_and_global(cache, rk)
+        return forge.http.Response.redirect("$base/branches")
+    }
+
+    // POST /:owner/:repo/branches/:branch.../delete
+    if segs.len() >= 5 && action == "branches" && segs[segs.len() - 1] == "delete" {
+        let br_name = ""
+        for i in 3..(segs.len() - 1) {
+            if !br_name.is_empty() {
+                br_name.push("/")
+            }
+            br_name.push(segs[i])
+        }
+        let git_dir = repo_git_dir(cfg.data_dir, owner, repo_name)
+        let ok: bool = try {
+            let r = git.odb.Repo.open(git_dir)?
+            r.delete_ref("refs/heads/$br_name")?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !ok {
+            return forge.http.Response.text(400u16, "failed to delete branch")
+        }
+        invalidate_repo_and_global(cache, rk)
+        return forge.http.Response.redirect("$base/branches")
+    }
+
+    // POST /:owner/:repo/releases
+    if segs.len() == 3 && action == "releases" {
+        let tag_name = form_str(params.view_of(), "tag_name", "")
+        let title = form_str(params.view_of(), "title", tag_name.clone())
+        let body = form_raw(params.view_of(), "body")
+        let target = form_str(params.view_of(), "target", "HEAD")
+        let prerelease = form_str(params.view_of(), "prerelease", "0") == "1"
+        let author = form_str(params.view_of(), "author", "alice")
+        let git_dir = repo_git_dir(cfg.data_dir, owner, repo_name)
+        let tag_ok: bool = try {
+            let r = git.odb.Repo.open(git_dir)?
+            let _ = r.create_tag(tag_name, target)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !tag_ok {
+            return forge.http.Response.text(400u16, "failed to create tag")
+        }
+        let _ = store.with_mutex { mut st =>
+            try {
+                let _ = forge.db.create_release(mut st, rk, tag_name, title, body, author, prerelease, now_ms)?
+                let _ = forge.db.record_activity(
+                    mut st,
+                    author,
+                    "published release $tag_name in",
+                    rk.clone(),
+                    "$base/releases",
+                    title.clone(),
+                    now_ms,
+                )?
+            }
+        }
+        invalidate_repo_and_global(cache, rk)
+        return forge.http.Response.redirect("$base/releases")
+    }
+
+    // POST /:owner/:repo/issues
+    if segs.len() == 3 && action == "issues" {
+        let title = form_str(params.view_of(), "title", "Untitled issue")
+        let body = form_raw(params.view_of(), "body")
+        let author = form_str(params.view_of(), "author", "alice")
+        let iss_num: u64 = store.with_mutex { mut st =>
+            try {
+                let iss = forge.db.create_issue(mut st, rk, title, body, author, now_ms)?
+                let _ = forge.db.record_activity(
+                    mut st,
+                    author,
+                    "opened issue #${iss.number} in",
+                    rk.clone(),
+                    "$base/issues/${iss.number}",
+                    title.clone(),
+                    now_ms,
+                )?
+                iss.number
+            } catch {
+                std.sys.IoError { .. } => 0u64,
+            }
+        }
+        if iss_num == 0 {
+            return forge.http.Response.text(500u16, "storage error")
+        }
+        invalidate_repo_and_global(cache, rk)
+        return forge.http.Response.redirect("$base/issues/$iss_num")
+    }
+
+    // POST /:owner/:repo/issues/:num/:sub
+    if segs.len() == 5 && action == "issues" {
+        let .Some(num) = parse_u64_opt(segs[3]) else {
+            return not_found_html(req.path)
+        }
+        let sub = segs[4]
+        let author = form_str(params.view_of(), "author", "alice")
+        if sub == "comments" {
+            let body = form_raw(params.view_of(), "body")
+            let _ = store.with_mutex { mut st =>
+                try {
+                    let _ = forge.db.add_comment(mut st, rk, "issue", num, author, body, now_ms)?
+                    let _ = forge.db.record_activity(
+                        mut st,
+                        author,
+                        "commented on issue #$num in",
+                        rk.clone(),
+                        "$base/issues/$num",
+                        body.clone(),
+                        now_ms,
+                    )?
+                }
+            }
+            invalidate_repo_and_global(cache, rk)
+            return forge.http.Response.redirect("$base/issues/$num")
+        }
+        if sub == "state" {
+            let state = form_str(params.view_of(), "state", "closed")
+            let _ = store.with_mutex { mut st =>
+                try {
+                    let _ = forge.db.set_issue_state(mut st, rk, num, state)?
+                    let _ = forge.db.record_activity(
+                        mut st,
+                        author,
+                        "marked issue #$num as $state in",
+                        rk.clone(),
+                        "$base/issues/$num",
+                        "",
+                        now_ms,
+                    )?
+                }
+            }
+            invalidate_repo_and_global(cache, rk)
+            return forge.http.Response.redirect("$base/issues/$num")
+        }
+        if sub == "reactions" {
+            let emoji = form_str(params.view_of(), "emoji", "+1")
+            let _ = store.with_mutex { mut st =>
+                try { let _ = forge.db.toggle_reaction(mut st, rk, "issue", num, emoji, author)? }
+            }
+            invalidate_repo_and_global(cache, rk)
+            return forge.http.Response.redirect("$base/issues/$num")
+        }
+        if sub == "labels" {
+            let label = form_str(params.view_of(), "label", "")
+            if !label.is_empty() {
+                let _ = store.with_mutex { mut st =>
+                    try { let _ = forge.db.add_target_label(mut st, rk, "issue", num, label)? }
+                }
+                invalidate_repo_and_global(cache, rk)
+            }
+            return forge.http.Response.redirect("$base/issues/$num")
+        }
+    }
+
+    // POST /:owner/:repo/pulls
+    if segs.len() == 3 && action == "pulls" {
+        let title = form_str(params.view_of(), "title", "Untitled pull request")
+        let body = form_raw(params.view_of(), "body")
+        let author = form_str(params.view_of(), "author", "alice")
+        let src = form_str(params.view_of(), "source_branch", "patch")
+        let dst = form_str(params.view_of(), "target_branch", "main")
+        let .Some((repo, _)) = load_repo_and_record(cfg.data_dir, store, owner, repo_name) else {
+            return not_found_html(req.path)
+        }
+        if src == dst || !is_safe_ref_path(src) || !is_safe_ref_path(dst) ||
+            repo.resolve_ref("refs/heads/$src") is .None || repo.resolve_ref("refs/heads/$dst") is .None {
+            return forge.http.Response.text(400u16, "Choose two different existing branches.")
+        }
+        let pr_num: u64 = store.with_mutex { mut st =>
+            try {
+                let pr = forge.db.create_pr(mut st, rk, title, body, author, src, dst, now_ms)?
+                let _ = forge.db.record_activity(
+                    mut st,
+                    author,
+                    "opened pull request #${pr.number} in",
+                    rk.clone(),
+                    "$base/pull/${pr.number}",
+                    title.clone(),
+                    now_ms,
+                )?
+                pr.number
+            } catch {
+                std.sys.IoError { .. } => 0u64,
+            }
+        }
+        if pr_num == 0 {
+            return forge.http.Response.text(500u16, "storage error")
+        }
+        invalidate_repo_and_global(cache, rk)
+        return forge.http.Response.redirect("$base/pull/$pr_num")
+    }
+
+    // POST /:owner/:repo/pull/:num/:sub
+    if segs.len() == 5 && action == "pull" {
+        let .Some(num) = parse_u64_opt(segs[3]) else {
+            return not_found_html(req.path)
+        }
+        let sub = segs[4]
+        let author = form_str(params.view_of(), "author", "alice")
+        if sub == "reviews" {
+            let verdict = normalize_verdict(form_str(params.view_of(), "verdict", "commented"))
+            let body = form_raw(params.view_of(), "body")
+            let head_hex = try {
+                let r = git.odb.Repo.open(repo_git_dir(cfg.data_dir, owner, repo_name))?
+                match r.resolve_ref("HEAD") {
+                    .Some(o) => o.to_hex(),
+                    .None => "",
+                }
+            } catch {
+                std.sys.IoError { .. } => "",
+            }
+            let _ = store.with_mutex { mut st =>
+                try {
+                    let _ = forge.db.add_pr_review(mut st, rk, num, author, verdict, body, head_hex, now_ms)?
+                    let _ = forge.db.record_activity(
+                        mut st,
+                        author,
+                        "reviewed ($verdict) PR #$num in",
+                        rk.clone(),
+                        "$base/pull/$num",
+                        body.clone(),
+                        now_ms,
+                    )?
+                }
+            }
+            invalidate_repo_and_global(cache, rk)
+            return forge.http.Response.redirect("$base/pull/$num")
+        }
+        if sub == "comments" {
+            let body = form_raw(params.view_of(), "body")
+            let _ = store.with_mutex { mut st =>
+                try {
+                    let _ = forge.db.add_comment(mut st, rk, "pr", num, author, body, now_ms)?
+                    let _ = forge.db.record_activity(
+                        mut st,
+                        author,
+                        "commented on PR #$num in",
+                        rk.clone(),
+                        "$base/pull/$num",
+                        body.clone(),
+                        now_ms,
+                    )?
+                }
+            }
+            invalidate_repo_and_global(cache, rk)
+            return forge.http.Response.redirect("$base/pull/$num")
+        }
+        if sub == "inline-comments" {
+            let path = form_str(params.view_of(), "path", "")
+            let line = parse_u64_opt(form_str(params.view_of(), "line", "1")) ?? 1u64
+            let side = form_str(params.view_of(), "side", "right")
+            let body = form_raw(params.view_of(), "body")
+            if !path.is_empty() && !body.is_empty() {
+                let _ = store.with_mutex { mut st =>
+                    try {
+                        let _ = forge.db.add_inline_comment(mut st, rk, num, path, line, side, author, body, now_ms)?
+                        let _ = forge.db.record_activity(
+                            mut st,
+                            author,
+                            "commented on $path:$line in PR #$num of",
+                            rk.clone(),
+                            "$base/pull/$num?tab=files",
+                            body.clone(),
+                            now_ms,
+                        )?
+                    }
+                }
+                invalidate_repo_and_global(cache, rk)
+            }
+            return forge.http.Response.redirect("$base/pull/$num?tab=files")
+        }
+        if sub == "merge" {
+            let mode = form_str(params.view_of(), "mode", "merge")
+            let msg = form_raw(params.view_of(), "message")
+            match perform_merge_pr(cfg, store, cache, owner, repo_name, num, author, msg, mode, now_ms) {
+                .Ok(_) => return forge.http.Response.redirect("$base/pull/$num"),
+                .Err(err) => return forge.http.Response.text(409u16, err),
+            }
+        }
+        if sub == "state" {
+            let state = form_str(params.view_of(), "state", "closed")
+            let _ = store.with_mutex { mut st =>
+                try {
+                    let _ = forge.db.set_pr_state(mut st, rk, num, state)?
+                    let _ = forge.db.record_activity(
+                        mut st,
+                        author,
+                        "marked PR #$num as $state in",
+                        rk.clone(),
+                        "$base/pull/$num",
+                        "",
+                        now_ms,
+                    )?
+                }
+            }
+            invalidate_repo_and_global(cache, rk)
+            return forge.http.Response.redirect("$base/pull/$num")
+        }
+        if sub == "labels" {
+            let label = form_str(params.view_of(), "label", "")
+            if !label.is_empty() {
+                let _ = store.with_mutex { mut st =>
+                    try { let _ = forge.db.add_target_label(mut st, rk, "pr", num, label)? }
+                }
+                invalidate_repo_and_global(cache, rk)
+            }
+            return forge.http.Response.redirect("$base/pull/$num")
+        }
+        if sub == "reactions" {
+            let emoji = form_str(params.view_of(), "emoji", "+1")
+            let _ = store.with_mutex { mut st =>
+                try { let _ = forge.db.toggle_reaction(mut st, rk, "pr", num, emoji, author)? }
+            }
+            invalidate_repo_and_global(cache, rk)
+            return forge.http.Response.redirect("$base/pull/$num")
+        }
+    }
+
+    // POST /:owner/:repo/labels
+    if segs.len() == 3 && action == "labels" {
+        let name = form_str(params.view_of(), "name", "")
+        let color = form_str(params.view_of(), "color", "#dc1f3a")
+        let description = form_raw(params.view_of(), "description")
+        if !name.is_empty() {
+            let _ = store.with_mutex { mut st =>
+                try {
+                    let _ = forge.db.create_label(
+                        mut st,
+                        forge.db.LabelRecord {
+                            repo_key: rk.clone(),
+                            name: name.clone(),
+                            color: color.clone(),
+                            description: description.clone(),
+                        },
+                    )?
+                }
+            }
+            invalidate_repo_and_global(cache, rk)
+        }
+        return forge.http.Response.redirect("$base/labels")
+    }
+
+    // POST /:owner/:repo/milestones
+    if segs.len() == 3 && action == "milestones" {
+        let title = form_str(params.view_of(), "title", "")
+        let due_on = form_raw(params.view_of(), "due_on")
+        let description = form_raw(params.view_of(), "description")
+        if !title.is_empty() {
+            let _ = store.with_mutex { mut st =>
+                try {
+                    let _ = forge.db.create_milestone(mut st, rk, title, description, due_on)?
+                }
+            }
+            invalidate_repo_and_global(cache, rk)
+        }
+        return forge.http.Response.redirect("$base/milestones")
+    }
+
+    // POST /:owner/:repo/wiki
+    if segs.len() == 3 && action == "wiki" {
+        let raw_slug = form_str(params.view_of(), "slug", "Home")
+        let title = form_str(params.view_of(), "title", raw_slug.clone())
+        let body = form_raw(params.view_of(), "body")
+        let author = form_str(params.view_of(), "author", "alice")
+        if !is_safe_segment(raw_slug) {
+            return forge.http.Response.text(400u16, "invalid wiki slug")
+        }
+        let _ = store.with_mutex { mut st =>
+            try {
+                let _ = forge.db.upsert_wiki_page(mut st, rk, raw_slug, title, body, author, now_ms)?
+                let _ = forge.db.record_activity(
+                    mut st,
+                    author,
+                    "updated wiki page $raw_slug in",
+                    rk.clone(),
+                    "$base/wiki/$raw_slug",
+                    title.clone(),
+                    now_ms,
+                )?
+            }
+        }
+        invalidate_repo_and_global(cache, rk)
+        return forge.http.Response.redirect("$base/wiki/$raw_slug")
+    }
+
+    // POST /:owner/:repo/settings
+    if segs.len() == 3 && action == "settings" {
+        let desc = form_raw(params.view_of(), "description")
+        let def_br = form_str(params.view_of(), "default_branch", "main")
+        let visibility = form_str(params.view_of(), "visibility", "public")
+        let license = form_str(params.view_of(), "license", "MIT")
+        let topics_raw = form_raw(params.view_of(), "topics")
+        let archived_str = form_get(params.view_of(), "archived")
+        let _ = store.with_mutex { mut st =>
+            try {
+                let _ = forge.db.update_repo_info(mut st, owner, repo_name, desc, def_br)?
+                let cur = forge.db.get_repo_settings(st, rk)
+                let topics: Vec<str> = if !topics_raw.is_empty() {
+                    let parts = topics_raw.split(",")
+                    let out: Vec<str> = []
+                    for i in 0..parts.len() {
+                        let t = parts[i].trim()
+                        if !t.is_empty() { out.push(t.clone()) }
+                    }
+                    out
+                } else {
+                    match cur { .Some(c) => c.topics.clone(), .None => [] }
+                }
+                let archived = match archived_str {
+                    .Some(a) => a == "1" || a == "true" || a == "on",
+                    .None => match cur { .Some(c) => c.archived, .None => false },
+                }
+                let forked_from: Option<str> = match cur { .Some(c) => c.forked_from.clone(), .None => .None }
+                let watchers = match cur { .Some(c) => c.watchers, .None => 0u64 }
+                let _ = forge.db.update_repo_settings(
+                    mut st,
+                    forge.db.RepoSettings {
+                        repo_key: rk.clone(),
+                        visibility: visibility.clone(),
+                        topics: topics,
+                        forked_from: forked_from,
+                        archived: archived,
+                        license: license.clone(),
+                        watchers: watchers,
+                    },
+                )?
+            }
+        }
+        invalidate_repo_and_global(cache, rk)
+        return forge.http.Response.redirect("$base/settings")
+    }
+
+    // POST /:owner/:repo/settings/archive
+    if segs.len() == 4 && action == "settings" && segs[3] == "archive" {
+        let _ = store.with_mutex { mut st =>
+            try {
+                let cur = forge.db.get_repo_settings(st, rk)
+                let next = match cur {
+                    .Some(c) => forge.db.RepoSettings {
+                        repo_key: rk.clone(),
+                        visibility: c.visibility.clone(),
+                        topics: c.topics.clone(),
+                        forked_from: c.forked_from.clone(),
+                        archived: !c.archived,
+                        license: c.license.clone(),
+                        watchers: c.watchers,
+                    },
+                    .None => forge.db.RepoSettings {
+                        repo_key: rk.clone(),
+                        visibility: "public",
+                        topics: [],
+                        forked_from: .None,
+                        archived: true,
+                        license: "MIT",
+                        watchers: 0u64,
+                    },
+                }
+                let _ = forge.db.update_repo_settings(mut st, next)?
+            }
+        }
+        invalidate_repo_and_global(cache, rk)
+        return forge.http.Response.redirect("$base/settings")
+    }
+
+    not_found_html(req.path)
+}
+
+// =====================================================================
+// JSON REST API Handlers (/api/v1/...)
+// =====================================================================
+
+pub fn handle_github_api(
+    req: forge.http.Request,
+    segs: [str],
+    cfg: ForgeConfig,
+    store: std.sync.Shared<std.sync.Mutex<forge.db.ForgeStore>>,
+    cache: std.sync.Shared<std.sync.Mutex<forge.cache.IsgCache>>,
+    now_ms: u64,
+) -> Option<forge.http.Response> needs { std.sys.Fs } {
+    let section = segs[2]
+
+    // /api/v1/orgs
+    if section == "orgs" {
+        if segs.len() == 3 && req.method == .Get {
+            let orgs = store.with_mutex { mut st => forge.db.list_orgs(st) }
+            return .Some(forge.http.Response.json<Vec<forge.db.OrgRecord>>(200u16, orgs))
+        }
+        if segs.len() == 3 && req.method == .Post {
+            match forge.http.Request.json_body<CreateOrgReq>(req) {
+                .Err(msg) => return .Some(forge.http.Response.text(400u16, msg)),
+                .Ok(body) => {
+                    let slug = slugify_ascii(body.slug)
+                    if !is_safe_segment(slug) {
+                        return .Some(forge.http.Response.text(400u16, "invalid org slug"))
+                    }
+                    let org = forge.db.OrgRecord {
+                        slug: slug.clone(),
+                        display_name: if body.display_name.is_empty() { slug.clone() } else { body.display_name.clone() },
+                        description: body.description.clone(),
+                        website: body.website.clone(),
+                        created_at_ms: now_ms,
+                    }
+                    let res = store.with_mutex { mut st =>
+                        try { forge.db.create_org(mut st, org)? }
+                    }
+                    match res {
+                        .Ok(created) => {
+                            invalidate_repo_and_global(cache, "")
+                            return .Some(forge.http.Response.created_json<forge.db.OrgRecord>(created, "/orgs/$slug"))
+                        },
+                        .Err(_) => return .Some(forge.http.Response.text(500u16, "storage error")),
+                    }
+                },
+            }
+        }
+        if segs.len() == 4 && req.method == .Get {
+            let slug = segs[3]
+            let detail: Option<OrgDetailApiResp> = store.with_mutex { mut st =>
+                match forge.db.get_org(st, slug) {
+                    .Some(org) => .Some(OrgDetailApiResp {
+                        org: org,
+                        repos: forge.db.list_owner_repos(st, slug),
+                        members: forge.db.list_org_members(st, slug),
+                        teams: forge.db.list_org_teams(st, slug),
+                    }),
+                    .None => Option.None,
+                }
+            }
+            return match detail {
+                .Some(d) => .Some(forge.http.Response.json<OrgDetailApiResp>(200u16, d)),
+                .None => .Some(forge.http.Response.not_found()),
+            }
+        }
+        if segs.len() == 5 && segs[4] == "members" {
+            let slug = segs[3]
+            if req.method == .Get {
+                let members = store.with_mutex { mut st => forge.db.list_org_members(st, slug) }
+                return .Some(forge.http.Response.json<Vec<forge.db.OrgMember>>(200u16, members))
+            }
+            if req.method == .Post {
+                match forge.http.Request.json_body<AddMemberReq>(req) {
+                    .Err(msg) => return .Some(forge.http.Response.text(400u16, msg)),
+                    .Ok(body) => {
+                        let role = if body.role.is_empty() { "member" } else { body.role.clone() }
+                        let res = store.with_mutex { mut st =>
+                            try { forge.db.add_org_member(mut st, slug, body.username, role)? }
+                        }
+                        match res {
+                            .Ok(m) => {
+                                invalidate_repo_and_global(cache, "")
+                                return .Some(forge.http.Response.created_json<forge.db.OrgMember>(m, "/orgs/$slug?tab=people"))
+                            },
+                            .Err(_) => return .Some(forge.http.Response.text(500u16, "storage error")),
+                        }
+                    },
+                }
+            }
+        }
+        if segs.len() == 5 && segs[4] == "teams" {
+            let slug = segs[3]
+            if req.method == .Get {
+                let teams = store.with_mutex { mut st => forge.db.list_org_teams(st, slug) }
+                return .Some(forge.http.Response.json<Vec<forge.db.TeamRecord>>(200u16, teams))
+            }
+            if req.method == .Post {
+                match forge.http.Request.json_body<CreateTeamReq>(req) {
+                    .Err(msg) => return .Some(forge.http.Response.text(400u16, msg)),
+                    .Ok(body) => {
+                        let tslug = slugify_ascii(body.slug)
+                        let team = forge.db.TeamRecord {
+                            org_slug: slug.clone(),
+                            slug: tslug.clone(),
+                            name: if body.name.is_empty() { tslug.clone() } else { body.name.clone() },
+                            permission: if body.permission.is_empty() { "read" } else { body.permission.clone() },
+                            members: body.members.clone(),
+                        }
+                        let res = store.with_mutex { mut st =>
+                            try { forge.db.create_team(mut st, team)? }
+                        }
+                        match res {
+                            .Ok(t) => {
+                                invalidate_repo_and_global(cache, "")
+                                return .Some(forge.http.Response.created_json<forge.db.TeamRecord>(t, "/orgs/$slug?tab=teams"))
+                            },
+                            .Err(_) => return .Some(forge.http.Response.text(500u16, "storage error")),
+                        }
+                    },
+                }
+            }
+        }
+    }
+
+    // /api/v1/users/:username
+    if section == "users" && segs.len() == 4 && req.method == .Get {
+        let username = segs[3]
+        let detail: Option<UserDetailApiResp> = store.with_mutex { mut st =>
+            match forge.db.get_user(st, username) {
+                .Some(u) => .Some(UserDetailApiResp {
+                    user: u,
+                    repos: forge.db.list_owner_repos(st, username),
+                    orgs: forge.db.list_user_orgs(st, username),
+                }),
+                .None => Option.None,
+            }
+        }
+        return match detail {
+            .Some(d) => .Some(forge.http.Response.json<UserDetailApiResp>(200u16, d)),
+            .None => .Some(forge.http.Response.not_found()),
+        }
+    }
+
+    // /api/v1/search?q=...
+    if section == "search" && segs.len() == 3 && req.method == .Get {
+        let q = forge.http.url_decode(req.query_param("q") ?? "")
+        let (repos, issues, code_hits) = run_global_search(cfg, store, q)
+        return .Some(forge.http.Response.json<SearchApiResp>(
+            200u16,
+            SearchApiResp { query: q, repos: repos, issues: issues, code: code_hits },
+        ))
+    }
+
+    // /api/v1/activity
+    if section == "activity" && segs.len() == 3 && req.method == .Get {
+        let max_c = req.query_u64("limit") ?? 50u64
+        let acts = store.with_mutex { mut st => forge.db.list_activity(st, max_c) }
+        return .Some(forge.http.Response.json<Vec<forge.db.ActivityRecord>>(200u16, acts))
+    }
+
+    // /api/v1/repos/:owner/:repo/...
+    if section == "repos" && segs.len() >= 6 {
+        let owner = segs[3]
+        let repo_name = strip_dot_git(segs[4])
+        let action = segs[5]
+        let rk = forge.db.make_repo_key(owner, repo_name)
+
+        if segs.len() == 6 && action == "fork" && req.method == .Post {
+            let target_owner = "alice"
+            let target_name = repo_name.clone()
+            if !req.body.is_empty() {
+                if forge.http.Request.json_body<ForkRepoReq>(req) is .Ok(b) {
+                    if !b.target_owner.is_empty() { target_owner = b.target_owner.clone() }
+                    if !b.target_name.is_empty() { target_name = strip_dot_git(b.target_name) }
+                }
+            }
+            match perform_fork_repo(cfg, store, cache, owner, repo_name, target_owner, target_name, now_ms) {
+                .Ok(rec) => return .Some(forge.http.Response.created_json<forge.db.RepoRecord>(rec, "/$target_owner/$target_name")),
+                .Err(msg) => return .Some(forge.http.Response.text(400u16, msg)),
+            }
+        }
+
+        if segs.len() == 6 && action == "branches" {
+            let git_dir = repo_git_dir(cfg.data_dir, owner, repo_name)
+            if req.method == .Get {
+                let .Some((r, rec)) = load_repo_and_record(cfg.data_dir, store, owner, repo_name) else {
+                    return .Some(forge.http.Response.not_found())
+                }
+                let bviews = list_branch_views(r, rec.default_branch)
+                let out: Vec<BranchApiResp> = []
+                for i in 0..bviews.len() {
+                    let bv = bviews[i]
+                    out.push(BranchApiResp {
+                        name: bv.name.clone(),
+                        oid: bv.oid_short.clone(),
+                        subject: bv.subject.clone(),
+                        author: bv.author.clone(),
+                        is_default: bv.is_default,
+                    })
+                }
+                return .Some(forge.http.Response.json<Vec<BranchApiResp>>(200u16, out))
+            }
+            if req.method == .Post {
+                match forge.http.Request.json_body<CreateBranchReq>(req) {
+                    .Err(msg) => return .Some(forge.http.Response.text(400u16, msg)),
+                    .Ok(body) => {
+                        let from_ref = if body.from.is_empty() { "main" } else { body.from.clone() }
+                        let oid_res: Result<git.core.Oid, std.sys.IoError> = try {
+                            let r = git.odb.Repo.open(git_dir)?
+                            r.create_branch(body.name, from_ref)?
+                        }
+                        match oid_res {
+                            .Ok(oid) => {
+                                invalidate_repo_and_global(cache, rk)
+                                return .Some(forge.http.Response.created_json<BranchApiResp>(
+                                    BranchApiResp {
+                                        name: body.name.clone(),
+                                        oid: oid.to_hex(),
+                                        subject: "",
+                                        author: "",
+                                        is_default: false,
+                                    },
+                                    "/$owner/$repo_name/branches",
+                                ))
+                            },
+                            .Err(_) => return .Some(forge.http.Response.text(400u16, "failed to create branch")),
+                        }
+                    },
+                }
+            }
+        }
+
+        if segs.len() == 6 && action == "releases" {
+            if req.method == .Get {
+                let rels = store.with_mutex { mut st => forge.db.list_releases(st, rk) }
+                return .Some(forge.http.Response.json<Vec<forge.db.ReleaseRecord>>(200u16, rels))
+            }
+            if req.method == .Post {
+                match forge.http.Request.json_body<CreateReleaseReq>(req) {
+                    .Err(msg) => return .Some(forge.http.Response.text(400u16, msg)),
+                    .Ok(body) => {
+                        let author = if body.author.is_empty() { "alice" } else { body.author.clone() }
+                        let git_dir = repo_git_dir(cfg.data_dir, owner, repo_name)
+                        let tag_ok: bool = try {
+                            let r = git.odb.Repo.open(git_dir)?
+                            let _ = r.create_tag(body.tag_name, "HEAD")?
+                            true
+                        } catch {
+                            std.sys.IoError { .. } => false,
+                        }
+                        if !tag_ok {
+                            return .Some(forge.http.Response.text(400u16, "failed to create tag"))
+                        }
+                        let res = store.with_mutex { mut st =>
+                            try {
+                                forge.db.create_release(
+                                    mut st,
+                                    rk,
+                                    body.tag_name,
+                                    body.title,
+                                    body.body,
+                                    author,
+                                    body.prerelease,
+                                    now_ms,
+                                )?
+                            }
+                        }
+                        match res {
+                            .Ok(rel) => {
+                                invalidate_repo_and_global(cache, rk)
+                                return .Some(forge.http.Response.created_json<forge.db.ReleaseRecord>(
+                                    rel,
+                                    "/$owner/$repo_name/releases",
+                                ))
+                            },
+                            .Err(_) => return .Some(forge.http.Response.text(500u16, "storage error")),
+                        }
+                    },
+                }
+            }
+        }
+
+        if segs.len() == 6 && action == "labels" {
+            if req.method == .Get {
+                let labels = store.with_mutex { mut st => forge.db.list_labels(st, rk) }
+                return .Some(forge.http.Response.json<Vec<forge.db.LabelRecord>>(200u16, labels))
+            }
+            if req.method == .Post {
+                match forge.http.Request.json_body<CreateLabelReq>(req) {
+                    .Err(msg) => return .Some(forge.http.Response.text(400u16, msg)),
+                    .Ok(body) => {
+                        let color = if body.color.is_empty() { "#dc1f3a" } else { body.color.clone() }
+                        let res = store.with_mutex { mut st =>
+                            try {
+                                forge.db.create_label(
+                                    mut st,
+                                    forge.db.LabelRecord {
+                                        repo_key: rk.clone(),
+                                        name: body.name.clone(),
+                                        color: color,
+                                        description: body.description.clone(),
+                                    },
+                                )?
+                            }
+                        }
+                        match res {
+                            .Ok(lbl) => {
+                                invalidate_repo_and_global(cache, rk)
+                                return .Some(forge.http.Response.created_json<forge.db.LabelRecord>(lbl, "/$owner/$repo_name/labels"))
+                            },
+                            .Err(_) => return .Some(forge.http.Response.text(500u16, "storage error")),
+                        }
+                    },
+                }
+            }
+        }
+
+        if segs.len() == 6 && action == "milestones" {
+            if req.method == .Get {
+                let ms = store.with_mutex { mut st => forge.db.list_milestones(st, rk) }
+                return .Some(forge.http.Response.json<Vec<forge.db.MilestoneRecord>>(200u16, ms))
+            }
+            if req.method == .Post {
+                match forge.http.Request.json_body<CreateMilestoneReq>(req) {
+                    .Err(msg) => return .Some(forge.http.Response.text(400u16, msg)),
+                    .Ok(body) => {
+                        let res = store.with_mutex { mut st =>
+                            try { forge.db.create_milestone(mut st, rk, body.title, body.description, body.due_on)? }
+                        }
+                        match res {
+                            .Ok(m) => {
+                                invalidate_repo_and_global(cache, rk)
+                                return .Some(forge.http.Response.created_json<forge.db.MilestoneRecord>(m, "/$owner/$repo_name/milestones"))
+                            },
+                            .Err(_) => return .Some(forge.http.Response.text(500u16, "storage error")),
+                        }
+                    },
+                }
+            }
+        }
+
+        if segs.len() == 6 && action == "wiki" {
+            if req.method == .Get {
+                let pages = store.with_mutex { mut st => forge.db.list_wiki_pages(st, rk) }
+                return .Some(forge.http.Response.json<Vec<forge.db.WikiPageRecord>>(200u16, pages))
+            }
+            if req.method == .Post {
+                match forge.http.Request.json_body<UpsertWikiReq>(req) {
+                    .Err(msg) => return .Some(forge.http.Response.text(400u16, msg)),
+                    .Ok(body) => {
+                        let author = if body.author.is_empty() { "alice" } else { body.author.clone() }
+                        let res = store.with_mutex { mut st =>
+                            try { forge.db.upsert_wiki_page(mut st, rk, body.slug, body.title, body.body, author, now_ms)? }
+                        }
+                        match res {
+                            .Ok(pg) => {
+                                invalidate_repo_and_global(cache, rk)
+                                return .Some(forge.http.Response.created_json<forge.db.WikiPageRecord>(pg, "/$owner/$repo_name/wiki/${pg.slug}"))
+                            },
+                            .Err(_) => return .Some(forge.http.Response.text(500u16, "storage error")),
+                        }
+                    },
+                }
+            }
+        }
+
+        // /api/v1/repos/:owner/:repo/pulls/:num...
+        if action == "pulls" && segs.len() >= 7 {
+            let .Some(num) = parse_u64_opt(segs[6]) else {
+                return .Some(forge.http.Response.not_found())
+            }
+            if segs.len() == 7 && req.method == .Get {
+                let loaded: Option<(forge.db.PrRecord, Vec<forge.db.CommentRecord>, Vec<forge.db.ReviewRecord>, Vec<forge.db.InlineCommentRecord>, Option<forge.db.IssueMeta>, Vec<forge.db.ReactionRecord>)> = store.with_mutex { mut st =>
+                    match forge.db.get_pr(st, rk, num) {
+                        .Some(pr) => {
+                            let comments = forge.db.list_comments(st, rk, "pr", num)
+                            let reviews = forge.db.list_pr_reviews(st, rk, num)
+                            let inlines = forge.db.list_inline_comments(st, rk, num)
+                            let meta_opt = forge.db.get_target_meta(st, rk, "pr", num)
+                            let reactions = forge.db.list_reactions(st, rk, "pr", num)
+                            .Some((pr, comments, reviews, inlines, meta_opt, reactions))
+                        },
+                        .None => Option.None,
+                    }
+                }
+                let .Some((pr, comments, reviews, inlines, meta_opt, reactions)) = loaded else {
+                    return .Some(forge.http.Response.not_found())
+                }
+                let mergeable = true
+                let conflicts: Vec<str> = []
+                if pr.state == "open" {
+                    if load_repo_and_record(cfg.data_dir, store, owner, repo_name) is .Some((r, _)) {
+                        match r.check_mergeable(pr.source_branch, pr.target_branch) {
+                            .Ok(ok) => { mergeable = ok },
+                            .Err(cf) => {
+                                mergeable = false
+                                conflicts = cf
+                            },
+                        }
+                    }
+                }
+                let labels: Vec<str> = []
+                let assignees: Vec<str> = []
+                let ms_num: Option<u64> = .None
+                if meta_opt is .Some(m) {
+                    labels = m.labels.clone()
+                    assignees = m.assignees.clone()
+                    ms_num = m.milestone_number
+                }
+                return .Some(forge.http.Response.json<PrDetailApiResp>(
+                    200u16,
+                    PrDetailApiResp {
+                        pr: pr,
+                        mergeable: mergeable,
+                        conflict_files: conflicts,
+                        comments: comments,
+                        reviews: reviews,
+                        inline_comments: inlines,
+                        labels: labels,
+                        assignees: assignees,
+                        milestone_number: ms_num,
+                        reactions: reactions,
+                    },
+                ))
+            }
+            if segs.len() == 8 && segs[7] == "reviews" {
+                if req.method == .Get {
+                    let reviews = store.with_mutex { mut st => forge.db.list_pr_reviews(st, rk, num) }
+                    return .Some(forge.http.Response.json<Vec<forge.db.ReviewRecord>>(200u16, reviews))
+                }
+                if req.method == .Post {
+                    match forge.http.Request.json_body<CreateReviewReq>(req) {
+                        .Err(msg) => return .Some(forge.http.Response.text(400u16, msg)),
+                        .Ok(body) => {
+                            let author = if body.author.is_empty() { "alice" } else { body.author.clone() }
+                            let verdict = normalize_verdict(body.verdict)
+                            let head_hex = try {
+                                let r = git.odb.Repo.open(repo_git_dir(cfg.data_dir, owner, repo_name))?
+                                match r.resolve_ref("HEAD") { .Some(o) => o.to_hex(), .None => "" }
+                            } catch { std.sys.IoError { .. } => "" }
+                            let res = store.with_mutex { mut st =>
+                                try { forge.db.add_pr_review(mut st, rk, num, author, verdict, body.body, head_hex, now_ms)? }
+                            }
+                            match res {
+                                .Ok(rv) => {
+                                    invalidate_repo_and_global(cache, rk)
+                                    return .Some(forge.http.Response.created_json<forge.db.ReviewRecord>(rv, "/$owner/$repo_name/pull/$num"))
+                                },
+                                .Err(_) => return .Some(forge.http.Response.text(500u16, "storage error")),
+                            }
+                        },
+                    }
+                }
+            }
+            if segs.len() == 8 && segs[7] == "comments" && req.method == .Post {
+                match forge.http.Request.json_body<CreateCommentReq>(req) {
+                    .Err(msg) => return .Some(forge.http.Response.text(400u16, msg)),
+                    .Ok(body) => {
+                        let author = if body.author.is_empty() { "alice" } else { body.author.clone() }
+                        let res = store.with_mutex { mut st =>
+                            try { forge.db.add_comment(mut st, rk, "pr", num, author, body.body, now_ms)? }
+                        }
+                        match res {
+                            .Ok(c) => {
+                                invalidate_repo_and_global(cache, rk)
+                                return .Some(forge.http.Response.created_json<forge.db.CommentRecord>(c, "/$owner/$repo_name/pull/$num"))
+                            },
+                            .Err(_) => return .Some(forge.http.Response.text(500u16, "storage error")),
+                        }
+                    },
+                }
+            }
+            if segs.len() == 8 && segs[7] == "inline-comments" && req.method == .Post {
+                match forge.http.Request.json_body<CreateInlineCommentReq>(req) {
+                    .Err(msg) => return .Some(forge.http.Response.text(400u16, msg)),
+                    .Ok(body) => {
+                        let author = if body.author.is_empty() { "alice" } else { body.author.clone() }
+                        let side = if body.side.is_empty() { "right" } else { body.side.clone() }
+                        let res = store.with_mutex { mut st =>
+                            try {
+                                forge.db.add_inline_comment(
+                                    mut st,
+                                    rk,
+                                    num,
+                                    body.path,
+                                    body.line,
+                                    side,
+                                    author,
+                                    body.body,
+                                    now_ms,
+                                )?
+                            }
+                        }
+                        match res {
+                            .Ok(ic) => {
+                                invalidate_repo_and_global(cache, rk)
+                                return .Some(forge.http.Response.created_json<forge.db.InlineCommentRecord>(ic, "/$owner/$repo_name/pull/$num?tab=files"))
+                            },
+                            .Err(_) => return .Some(forge.http.Response.text(500u16, "storage error")),
+                        }
+                    },
+                }
+            }
+            if segs.len() == 8 && segs[7] == "merge" && req.method == .Post {
+                let author = "alice"
+                let message = ""
+                let mode = "merge"
+                if !req.body.is_empty() {
+                    if forge.http.Request.json_body<MergePrReq>(req) is .Ok(b) {
+                        if !b.author.is_empty() { author = b.author.clone() }
+                        message = b.message.clone()
+                        if !b.mode.is_empty() { mode = b.mode.clone() }
+                    }
+                }
+                match perform_merge_pr(cfg, store, cache, owner, repo_name, num, author, message, mode, now_ms) {
+                    .Ok(resp) => {
+                        let code = if resp.status == "conflict" { 409u16 } else { 200u16 }
+                        return .Some(forge.http.Response.json<MergeApiResp>(code, resp))
+                    },
+                    .Err(msg) => return .Some(forge.http.Response.text(400u16, msg)),
+                }
+            }
+        }
+    }
+
+    .None
+}

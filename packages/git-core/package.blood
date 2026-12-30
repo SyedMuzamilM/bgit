@@ -1,0 +1,6 @@
+/// Pure zero-capability Git core: SHA-1 Oid, loose zlib objects, trees, commits, Myers diff, Packfile v2.
+Package {
+    name: "git.core"
+    src: "src"
+    caps: []
+}

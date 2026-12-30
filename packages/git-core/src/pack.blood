@@ -1,0 +1,887 @@
+namespace git.core
+
+pub struct PackEntry {
+    pub kind: ObjectKind,
+    pub oid: Oid,
+    pub payload: Vec<u8>,
+}
+
+priv const MAX_PACK_OBJ_SIZE: u64 = 268_435_456
+priv const MAX_DELTA_DEPTH: u64 = 64
+priv const MAX_BUILD_DELTA_DEPTH: u64 = 16
+priv const DELTA_WINDOW_SIZE: u64 = 10
+priv const DELTA_MAX_OBJ_SIZE: u64 = 65_536
+priv const DELTA_MIN_MATCH: u64 = 8
+priv const DELTA_MAX_PROBES: u64 = 8
+priv const DELTA_MAX_COPY: u64 = 0x10000u64
+priv const DELTA_MAX_INSERT: u64 = 127u64
+
+priv fn read_u32_be(data: [u8], off: u64) -> u32 {
+    (data[off].to_u32() << 24)
+        | (data[off + 1].to_u32() << 16)
+        | (data[off + 2].to_u32() << 8)
+        | data[off + 3].to_u32()
+}
+
+priv fn push_pack_obj_header(pack_type: u8, size: u64, mut out: std.bytes.Bytes) {
+    let rem = size >> 4
+    let first: u8 = ((pack_type & 0x07u8) << 4) | (size & 0x0fu64).to_u8()
+    if rem > 0 {
+        out.push_byte(first | 0x80u8)
+        while rem > 0 {
+            let chunk: u8 = (rem & 0x7fu64).to_u8()
+            rem = rem >> 7
+            if rem > 0 {
+                out.push_byte(chunk | 0x80u8)
+            } else {
+                out.push_byte(chunk)
+            }
+        }
+    } else {
+        out.push_byte(first)
+    }
+}
+
+pub fn build_packfile(entries: [PackEntry]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('P')
+    out.push_byte('A')
+    out.push_byte('C')
+    out.push_byte('K')
+    out.push_u32_be(2u32)
+    out.push_u32_be(entries.len().to_u32())
+    for i in 0..entries.len() {
+        let e = entries[i]
+        push_pack_obj_header(e.kind.pack_type(), e.payload.len(), mut out)
+        let z = std.compress.deflate.deflate_zlib(e.payload.view_of())
+        out.push_bytes(z.view_of())
+    }
+    let checksum = std.crypto.sha1(out.view_of())
+    out.push_bytes(checksum)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn read_delta_varint(data: [u8], pos: u64) -> (u64, u64) fails { std.Malformed } {
+    let result: u64 = 0
+    let shift: u64 = 0
+    let p = pos
+    while p < data.len() {
+        let b = data[p]
+        p += 1
+        if shift >= 64 {
+            fail std.Malformed { at: p - 1 }
+        }
+        result = result | ((b & 0x7fu8).to_u64() << shift)
+        if (b & 0x80u8) == 0u8 {
+            return (result, p)
+        }
+        shift += 7
+    }
+    fail std.Malformed { at: p }
+}
+
+pub fn apply_git_delta(base: [u8], delta: [u8]) -> Vec<u8> fails { std.Malformed } {
+    let (src_size, pos) = read_delta_varint(delta, 0)?
+    if src_size != base.len() {
+        fail std.Malformed { at: 0 }
+    }
+    let (dst_size, next_pos) = read_delta_varint(delta, pos)?
+    pos = next_pos
+    if dst_size > MAX_PACK_OBJ_SIZE {
+        fail std.Malformed { at: pos }
+    }
+    let out = std.bytes.Bytes.with_capacity(dst_size)
+    let dlen = delta.len()
+    while pos < dlen {
+        let cmd = delta[pos]
+        pos += 1
+        if (cmd & 0x80u8) != 0u8 {
+            let off: u64 = 0
+            if (cmd & 0x01u8) != 0u8 {
+                if pos >= dlen { fail std.Malformed { at: pos } }
+                off = off | delta[pos].to_u64()
+                pos += 1
+            }
+            if (cmd & 0x02u8) != 0u8 {
+                if pos >= dlen { fail std.Malformed { at: pos } }
+                off = off | (delta[pos].to_u64() << 8)
+                pos += 1
+            }
+            if (cmd & 0x04u8) != 0u8 {
+                if pos >= dlen { fail std.Malformed { at: pos } }
+                off = off | (delta[pos].to_u64() << 16)
+                pos += 1
+            }
+            if (cmd & 0x08u8) != 0u8 {
+                if pos >= dlen { fail std.Malformed { at: pos } }
+                off = off | (delta[pos].to_u64() << 24)
+                pos += 1
+            }
+            let sz: u64 = 0
+            if (cmd & 0x10u8) != 0u8 {
+                if pos >= dlen { fail std.Malformed { at: pos } }
+                sz = sz | delta[pos].to_u64()
+                pos += 1
+            }
+            if (cmd & 0x20u8) != 0u8 {
+                if pos >= dlen { fail std.Malformed { at: pos } }
+                sz = sz | (delta[pos].to_u64() << 8)
+                pos += 1
+            }
+            if (cmd & 0x40u8) != 0u8 {
+                if pos >= dlen { fail std.Malformed { at: pos } }
+                sz = sz | (delta[pos].to_u64() << 16)
+                pos += 1
+            }
+            if sz == 0 {
+                sz = 0x10000u64
+            }
+            if off > base.len() || sz > base.len() - off {
+                fail std.Malformed { at: pos }
+            }
+            out.push_bytes(base[off..(off + sz)])
+        } else if cmd != 0u8 {
+            let sz = cmd.to_u64()
+            if sz > dlen - pos {
+                fail std.Malformed { at: pos }
+            }
+            out.push_bytes(delta[pos..(pos + sz)])
+            pos += sz
+        } else {
+            fail std.Malformed { at: pos - 1 }
+        }
+    }
+    if out.len() != dst_size {
+        fail std.Malformed { at: pos }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv struct PendingOfs {
+    entry_offset: u64,
+    base_offset: u64,
+    delta: Vec<u8>,
+}
+
+priv struct PendingRef {
+    entry_offset: u64,
+    base_oid: Oid,
+    delta: Vec<u8>,
+}
+
+priv fn inflate_pack_stream_scratch(
+    data: [u8],
+    expected_size: u64,
+    err_at: u64,
+    mut scratch: std.compress.deflate.InflateScratch,
+) -> (Vec<u8>, u64) fails { std.Malformed } {
+    if expected_size > MAX_PACK_OBJ_SIZE {
+        fail std.Malformed { at: err_at }
+    }
+    let out: Vec<u8> = Vec.with_capacity_u8(std.num.min<u64>(expected_size, 65_536))
+    let opts = std.compress.deflate.Options {
+        max_out: expected_size,
+        max_blocks: std.compress.deflate.DEFAULT_MAX_BLOCKS,
+        size_hint: std.num.min<u64>(expected_size, 65_536),
+    }
+    let res = std.compress.deflate.inflate_zlib_consumed_with_scratch_into(data, opts, mut scratch, mut out) catch { _ => fail std.Malformed { at: err_at } }
+    if res.written != expected_size {
+        fail std.Malformed { at: err_at }
+    }
+    (out, res.consumed)
+}
+
+priv fn inflate_pack_stream(data: [u8], expected_size: u64, err_at: u64) -> (Vec<u8>, u64) fails { std.Malformed } {
+    let scratch = std.compress.deflate.InflateScratch.new()
+    inflate_pack_stream_scratch(data, expected_size, err_at, mut scratch)?
+}
+
+pub fn parse_packfile(pack: [u8]) -> Vec<PackEntry> fails { std.Malformed } {
+    if pack.len() < 32 {
+        fail std.Malformed { at: pack.len() }
+    }
+    if pack[0] != 'P' || pack[1] != 'A' || pack[2] != 'C' || pack[3] != 'K' {
+        fail std.Malformed { at: 0 }
+    }
+    let version = read_u32_be(pack, 4)
+    if version != 2u32 {
+        fail std.Malformed { at: 4 }
+    }
+    let count = read_u32_be(pack, 8).to_u64()
+    let data_end = pack.len() - 20
+    let expected_sha = std.crypto.sha1(pack[0..data_end])
+    for i in 0..20 {
+        if expected_sha[i] != pack[data_end + i] {
+            fail std.Malformed { at: data_end + i }
+        }
+    }
+
+    let entries: Vec<PackEntry> = Vec.with_capacity(count)
+    let offset_to_idx: std.Map<u64, u64> = Map.new()
+    let oid_to_idx: std.Map<Oid, u64> = Map.new()
+    let pending_ofs: Vec<PendingOfs> = []
+    let pending_ref: Vec<PendingRef> = []
+    let scratch = std.compress.deflate.InflateScratch.new()
+
+    let pos: u64 = 12
+    for _ in 0..count {
+        if pos >= data_end {
+            fail std.Malformed { at: pos }
+        }
+        let entry_offset = pos
+        let b = pack[pos]
+        pos += 1
+        let obj_type: u8 = (b >> 4) & 0x07u8
+        let obj_size: u64 = (b & 0x0fu8).to_u64()
+        let shift: u64 = 4
+        while (b & 0x80u8) != 0u8 {
+            if pos >= data_end || shift >= 64 {
+                fail std.Malformed { at: pos }
+            }
+            b = pack[pos]
+            pos += 1
+            obj_size = obj_size | ((b & 0x7fu8).to_u64() << shift)
+            shift += 7
+        }
+
+        if obj_type >= 1u8 && obj_type <= 4u8 {
+            let .Some(kind) = ObjectKind.from_pack_type(obj_type) else {
+                fail std.Malformed { at: entry_offset }
+            }
+            let (payload, consumed) = inflate_pack_stream_scratch(pack[pos..data_end], obj_size, pos, mut scratch)?
+            pos += consumed
+            let oid = Oid.hash_object(kind, payload.view_of())
+            let idx = entries.len()
+            offset_to_idx.insert(entry_offset, idx)
+            oid_to_idx.insert(oid, idx)
+            entries.push(PackEntry { kind, oid, payload })
+        } else if obj_type == 6u8 {
+            // OFS_DELTA
+            if pos >= data_end {
+                fail std.Malformed { at: pos }
+            }
+            let ob = pack[pos]
+            pos += 1
+            let off: u64 = (ob & 0x7fu8).to_u64()
+            while (ob & 0x80u8) != 0u8 {
+                if pos >= data_end {
+                    fail std.Malformed { at: pos }
+                }
+                ob = pack[pos]
+                pos += 1
+                off = ((off + 1) << 7) | (ob & 0x7fu8).to_u64()
+            }
+            if off == 0 || off > entry_offset {
+                fail std.Malformed { at: entry_offset }
+            }
+            let base_offset = entry_offset - off
+            let (delta, consumed) = inflate_pack_stream_scratch(pack[pos..data_end], obj_size, pos, mut scratch)?
+            pos += consumed
+            if offset_to_idx.lookup(base_offset) is .Some(base_idx) {
+                let kind = entries[base_idx].kind
+                let payload = apply_git_delta(entries[base_idx].payload.view_of(), delta.view_of())?
+                let oid = Oid.hash_object(kind, payload.view_of())
+                let idx = entries.len()
+                offset_to_idx.insert(entry_offset, idx)
+                oid_to_idx.insert(oid, idx)
+                entries.push(PackEntry { kind, oid, payload })
+            } else {
+                pending_ofs.push(PendingOfs { entry_offset, base_offset, delta })
+            }
+        } else if obj_type == 7u8 {
+            // REF_DELTA
+            if data_end - pos < 20 {
+                fail std.Malformed { at: pos }
+            }
+            let base_bytes: [u8; 20] = [0u8; 20]
+            for i in 0..20 {
+                base_bytes[i] = pack[pos + i]
+            }
+            pos += 20
+            let base_oid = Oid { bytes: base_bytes }
+            let (delta, consumed) = inflate_pack_stream_scratch(pack[pos..data_end], obj_size, pos, mut scratch)?
+            pos += consumed
+            if oid_to_idx.lookup(base_oid) is .Some(base_idx) {
+                let kind = entries[base_idx].kind
+                let payload = apply_git_delta(entries[base_idx].payload.view_of(), delta.view_of())?
+                let oid = Oid.hash_object(kind, payload.view_of())
+                let idx = entries.len()
+                offset_to_idx.insert(entry_offset, idx)
+                oid_to_idx.insert(oid, idx)
+                entries.push(PackEntry { kind, oid, payload })
+            } else {
+                pending_ref.push(PendingRef { entry_offset, base_oid, delta })
+            }
+        } else {
+            fail std.Malformed { at: entry_offset }
+        }
+    }
+
+    if pos != data_end {
+        fail std.Malformed { at: pos }
+    }
+
+    // Resolve any deferred forward REF_DELTAs and chained OFS_DELTAs.
+    while pending_ref.len() > 0 || pending_ofs.len() > 0 {
+        let progressed = false
+        let cur_ofs = std.mem.take(mut pending_ofs)
+        let next_ofs: Vec<PendingOfs> = []
+        while cur_ofs.len() > 0 {
+            let p = cur_ofs.pop() catch { NotFound { .. } => break }
+            if offset_to_idx.lookup(p.base_offset) is .Some(base_idx) {
+                let kind = entries[base_idx].kind
+                let payload = apply_git_delta(entries[base_idx].payload.view_of(), p.delta.view_of())?
+                let oid = Oid.hash_object(kind, payload.view_of())
+                let idx = entries.len()
+                offset_to_idx.insert(p.entry_offset, idx)
+                oid_to_idx.insert(oid, idx)
+                entries.push(PackEntry { kind, oid, payload })
+                progressed = true
+            } else {
+                next_ofs.push(move p)
+            }
+        }
+        pending_ofs = move next_ofs
+
+        let cur_ref = std.mem.take(mut pending_ref)
+        let next_ref: Vec<PendingRef> = []
+        while cur_ref.len() > 0 {
+            let p = cur_ref.pop() catch { NotFound { .. } => break }
+            if oid_to_idx.lookup(p.base_oid) is .Some(base_idx) {
+                let kind = entries[base_idx].kind
+                let payload = apply_git_delta(entries[base_idx].payload.view_of(), p.delta.view_of())?
+                let oid = Oid.hash_object(kind, payload.view_of())
+                let idx = entries.len()
+                offset_to_idx.insert(p.entry_offset, idx)
+                oid_to_idx.insert(oid, idx)
+                entries.push(PackEntry { kind, oid, payload })
+                progressed = true
+            } else {
+                next_ref.push(move p)
+            }
+        }
+        pending_ref = move next_ref
+
+        if !progressed {
+            fail std.Malformed { at: data_end }
+        }
+    }
+
+    entries
+}
+
+priv fn read_pack_object_at_depth(
+    pack: [u8],
+    idx: [u8],
+    offset: u64,
+    depth: u64,
+    mut scratch: std.compress.deflate.InflateScratch,
+) -> LooseObject fails { std.Malformed } {
+    if depth > MAX_DELTA_DEPTH {
+        fail std.Malformed { at: offset }
+    }
+    if pack.len() < 32 {
+        fail std.Malformed { at: pack.len() }
+    }
+    if pack[0] != 'P' || pack[1] != 'A' || pack[2] != 'C' || pack[3] != 'K' {
+        fail std.Malformed { at: 0 }
+    }
+    if read_u32_be(pack, 4) != 2u32 {
+        fail std.Malformed { at: 4 }
+    }
+    let data_end = pack.len() - 20
+    if offset < 12 || offset >= data_end {
+        fail std.Malformed { at: offset }
+    }
+
+    let pos = offset
+    let b = pack[pos]
+    pos += 1
+    let obj_type: u8 = (b >> 4) & 0x07u8
+    let obj_size: u64 = (b & 0x0fu8).to_u64()
+    let shift: u64 = 4
+    while (b & 0x80u8) != 0u8 {
+        if pos >= data_end || shift >= 64 {
+            fail std.Malformed { at: pos }
+        }
+        b = pack[pos]
+        pos += 1
+        obj_size = obj_size | ((b & 0x7fu8).to_u64() << shift)
+        shift += 7
+    }
+
+    if obj_type >= 1u8 && obj_type <= 4u8 {
+        let .Some(kind) = ObjectKind.from_pack_type(obj_type) else {
+            fail std.Malformed { at: offset }
+        }
+        let (payload, _) = inflate_pack_stream_scratch(pack[pos..data_end], obj_size, pos, mut scratch)?
+        LooseObject { kind, payload }
+    } else if obj_type == 6u8 {
+        // OFS_DELTA: seek directly to base object at offset - rel_off
+        if pos >= data_end {
+            fail std.Malformed { at: pos }
+        }
+        let ob = pack[pos]
+        pos += 1
+        let rel_off: u64 = (ob & 0x7fu8).to_u64()
+        while (ob & 0x80u8) != 0u8 {
+            if pos >= data_end || rel_off >= (std.u64.MAX >> 7) {
+                fail std.Malformed { at: pos }
+            }
+            ob = pack[pos]
+            pos += 1
+            rel_off = ((rel_off + 1) << 7) | (ob & 0x7fu8).to_u64()
+        }
+        if rel_off == 0 || rel_off > offset {
+            fail std.Malformed { at: offset }
+        }
+        let base_offset = offset - rel_off
+        if base_offset < 12 {
+            fail std.Malformed { at: offset }
+        }
+        let (delta, _) = inflate_pack_stream_scratch(pack[pos..data_end], obj_size, pos, mut scratch)?
+        let base_obj = read_pack_object_at_depth(pack, idx, base_offset, depth + 1, mut scratch)?
+        let payload = apply_git_delta(base_obj.payload.view_of(), delta.view_of())?
+        LooseObject { kind: base_obj.kind, payload }
+    } else if obj_type == 7u8 && idx.len() > 0 {
+        // REF_DELTA: O(log N) base lookup directly in the pack's .idx!
+        if data_end - pos < 20 {
+            fail std.Malformed { at: pos }
+        }
+        let base_bytes: [u8; 20] = [0u8; 20]
+        for i in 0..20 {
+            base_bytes[i] = pack[pos + i]
+        }
+        pos += 20
+        let base_oid = Oid { bytes: base_bytes }
+        let .Some(base_offset) = lookup_pack_idx_v2(idx, base_oid) else {
+            fail std.Malformed { at: offset }
+        }
+        let (delta, _) = inflate_pack_stream_scratch(pack[pos..data_end], obj_size, pos, mut scratch)?
+        let base_obj = read_pack_object_at_depth(pack, idx, base_offset, depth + 1, mut scratch)?
+        let payload = apply_git_delta(base_obj.payload.view_of(), delta.view_of())?
+        LooseObject { kind: base_obj.kind, payload }
+    } else {
+        fail std.Malformed { at: offset }
+    }
+}
+
+/// Seeks directly to `offset` inside a Packfile v2 and inflates only that single object
+/// (recursively resolving `OFS_DELTA` chains by direct offset seek).
+pub fn read_pack_object_at(pack: [u8], offset: u64) -> LooseObject fails { std.Malformed } {
+    let scratch = std.compress.deflate.InflateScratch.new()
+    read_pack_object_at_depth(pack, [], offset, 0, mut scratch)?
+}
+
+/// Seeks directly to `offset` inside an indexed Packfile v2 and inflates only that single object
+/// (resolving both `OFS_DELTA` and `REF_DELTA` chains in O(log N) without scanning the pack).
+pub fn read_pack_object_at_with_idx(pack: [u8], idx: [u8], offset: u64) -> LooseObject fails { std.Malformed } {
+    let scratch = std.compress.deflate.InflateScratch.new()
+    read_pack_object_at_depth(pack, idx, offset, 0, mut scratch)?
+}
+
+/// Reads `(ObjectKind, uncompressed_size)` at `offset` in a Packfile v2 without inflating blobs!
+pub fn read_pack_object_header_at_with_idx(pack: [u8], idx: [u8], offset: u64) -> (ObjectKind, u64) fails { std.Malformed } {
+    if pack.len() < 32 {
+        fail std.Malformed { at: pack.len() }
+    }
+    let data_end = pack.len() - 20
+    let cur_off = offset
+    let target_size: u64 = 0
+    let have_size = false
+    for _ in 0..=MAX_DELTA_DEPTH {
+        if cur_off < 12 || cur_off >= data_end {
+            fail std.Malformed { at: cur_off }
+        }
+        let pos = cur_off
+        let b = pack[pos]
+        pos += 1
+        let obj_type: u8 = (b >> 4) & 0x07u8
+        let obj_size: u64 = (b & 0x0fu8).to_u64()
+        let shift: u64 = 4
+        while (b & 0x80u8) != 0u8 {
+            if pos >= data_end || shift >= 64 {
+                fail std.Malformed { at: pos }
+            }
+            b = pack[pos]
+            pos += 1
+            obj_size = obj_size | ((b & 0x7fu8).to_u64() << shift)
+            shift += 7
+        }
+        if obj_type >= 1u8 && obj_type <= 4u8 {
+            let .Some(kind) = ObjectKind.from_pack_type(obj_type) else {
+                fail std.Malformed { at: cur_off }
+            }
+            return (kind, if have_size { target_size } else { obj_size })
+        } else if obj_type == 6u8 {
+            if pos >= data_end { fail std.Malformed { at: pos } }
+            let ob = pack[pos]
+            pos += 1
+            let rel_off: u64 = (ob & 0x7fu8).to_u64()
+            while (ob & 0x80u8) != 0u8 {
+                if pos >= data_end || rel_off >= (std.u64.MAX >> 7) {
+                    fail std.Malformed { at: pos }
+                }
+                ob = pack[pos]
+                pos += 1
+                rel_off = ((rel_off + 1) << 7) | (ob & 0x7fu8).to_u64()
+            }
+            if rel_off == 0 || rel_off > cur_off { fail std.Malformed { at: cur_off } }
+            if !have_size {
+                let hdr: Vec<u8> = Vec.with_capacity(32)
+                let opts = std.compress.deflate.Options { max_out: 32, max_blocks: std.compress.deflate.DEFAULT_MAX_BLOCKS, size_hint: 32 }
+                let _ = std.compress.deflate.inflate_zlib_prefix_into(pack[pos..data_end], opts, mut hdr) catch { _ => fail std.Malformed { at: pos } }
+                let (_, p1) = read_delta_varint(hdr.view_of(), 0)?
+                let (dst_sz, _) = read_delta_varint(hdr.view_of(), p1)?
+                target_size = dst_sz
+                have_size = true
+            }
+            cur_off = cur_off - rel_off
+        } else if obj_type == 7u8 && idx.len() > 0 {
+            if data_end - pos < 20 { fail std.Malformed { at: pos } }
+            let base_bytes: [u8; 20] = [0u8; 20]
+            for i in 0..20 { base_bytes[i] = pack[pos + i] }
+            pos += 20
+            if !have_size {
+                let hdr: Vec<u8> = Vec.with_capacity(32)
+                let opts = std.compress.deflate.Options { max_out: 32, max_blocks: std.compress.deflate.DEFAULT_MAX_BLOCKS, size_hint: 32 }
+                let _ = std.compress.deflate.inflate_zlib_prefix_into(pack[pos..data_end], opts, mut hdr) catch { _ => fail std.Malformed { at: pos } }
+                let (_, p1) = read_delta_varint(hdr.view_of(), 0)?
+                let (dst_sz, _) = read_delta_varint(hdr.view_of(), p1)?
+                target_size = dst_sz
+                have_size = true
+            }
+            let .Some(base_off) = lookup_pack_idx_v2(idx, Oid { bytes: base_bytes }) else {
+                fail std.Malformed { at: cur_off }
+            }
+            cur_off = base_off
+        } else {
+            fail std.Malformed { at: cur_off }
+        }
+    }
+    fail std.Malformed { at: offset }
+}
+
+priv fn push_delta_varint(val: u64, mut out: std.bytes.Bytes) {
+    let v = val
+    while v >= 0x80u64 {
+        out.push_byte(((v & 0x7fu64) | 0x80u64).to_u8())
+        v = v >> 7
+    }
+    out.push_byte(v.to_u8())
+}
+
+priv fn push_delta_insert(target: [u8], start: u64, end: u64, mut out: std.bytes.Bytes) {
+    let pos = start
+    while pos < end {
+        let chunk = std.num.min<u64>(end - pos, DELTA_MAX_INSERT)
+        out.push_byte(chunk.to_u8())
+        out.push_bytes(target[pos..(pos + chunk)])
+        pos += chunk
+    }
+}
+
+priv fn push_delta_copy(off: u64, len: u64, mut out: std.bytes.Bytes) {
+    let cur_off = off
+    let rem = len
+    while rem > 0 {
+        let chunk = std.num.min<u64>(rem, DELTA_MAX_COPY)
+        let cmd: u8 = 0x80u8
+        let buf: [u8; 7] = [0u8; 7]
+        let n: u64 = 0
+        if (cur_off & 0xffu64) != 0 {
+            cmd = cmd | 0x01u8
+            buf[n] = (cur_off & 0xffu64).to_u8()
+            n += 1
+        }
+        if (cur_off & 0xff00u64) != 0 {
+            cmd = cmd | 0x02u8
+            buf[n] = ((cur_off >> 8) & 0xffu64).to_u8()
+            n += 1
+        }
+        if (cur_off & 0xff0000u64) != 0 {
+            cmd = cmd | 0x04u8
+            buf[n] = ((cur_off >> 16) & 0xffu64).to_u8()
+            n += 1
+        }
+        if (cur_off & 0xff000000u64) != 0 {
+            cmd = cmd | 0x08u8
+            buf[n] = ((cur_off >> 24) & 0xffu64).to_u8()
+            n += 1
+        }
+        if chunk != DELTA_MAX_COPY {
+            if (chunk & 0xffu64) != 0 {
+                cmd = cmd | 0x10u8
+                buf[n] = (chunk & 0xffu64).to_u8()
+                n += 1
+            }
+            if (chunk & 0xff00u64) != 0 {
+                cmd = cmd | 0x20u8
+                buf[n] = ((chunk >> 8) & 0xffu64).to_u8()
+                n += 1
+            }
+            if (chunk & 0xff0000u64) != 0 {
+                cmd = cmd | 0x40u8
+                buf[n] = ((chunk >> 16) & 0xffu64).to_u8()
+                n += 1
+            }
+        }
+        out.push_byte(cmd)
+        out.push_bytes(buf[0..n])
+        cur_off += chunk
+        rem -= chunk
+    }
+}
+
+priv fn push_ofs_delta_offset(rel_off: u64, mut out: std.bytes.Bytes) {
+    let buf: [u8; 10] = [0u8; 10]
+    let n: u64 = 0
+    let v = rel_off
+    buf[n] = (v & 0x7fu64).to_u8()
+    n += 1
+    v = v >> 7
+    while v > 0 {
+        v -= 1
+        buf[n] = (0x80u64 | (v & 0x7fu64)).to_u8()
+        n += 1
+        v = v >> 7
+    }
+    let i = n
+    while i > 0 {
+        i -= 1
+        out.push_byte(buf[i])
+    }
+}
+
+@overflow(wrap)
+priv fn hash4(data: [u8], pos: u64) -> u32 {
+    let v = data[pos].to_u32()
+        | (data[pos + 1].to_u32() << 8)
+        | (data[pos + 2].to_u32() << 16)
+        | (data[pos + 3].to_u32() << 24)
+    v * 2654435761u32
+}
+
+priv fn next_pow2_clamped(n: u64, lo: u64, hi: u64) -> u64 {
+    let sz = lo
+    while sz < n && sz < hi {
+        sz = sz << 1
+    }
+    sz
+}
+
+/// Encodes a Git binary delta transforming `base` into `target` using a 4-byte hash table.
+pub fn encode_git_delta(base: [u8], target: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(std.num.min<u64>(target.len() + 16, 4096))
+    push_delta_varint(base.len(), mut out)
+    push_delta_varint(target.len(), mut out)
+
+    if target.len() == 0 {
+        return std.bytes.Bytes.into_vec(move out)
+    }
+    if base.len() < DELTA_MIN_MATCH || target.len() < DELTA_MIN_MATCH {
+        push_delta_insert(target, 0, target.len(), mut out)
+        return std.bytes.Bytes.into_vec(move out)
+    }
+
+    // Build hash table with bounded chains over `base`.
+    let n_idx = std.num.min<u64>(base.len() - 3, 262_144)
+    let table_size = next_pow2_clamped(n_idx, 256, 65_536)
+    let mask = (table_size - 1).to_u32()
+    let head: Vec<u64> = Vec.with_capacity(table_size)
+    for _ in 0..table_size {
+        head.push(0u64)
+    }
+    let prev: Vec<u64> = Vec.with_capacity(n_idx)
+    for i in 0..n_idx {
+        let h = hash4(base, i)
+        let slot = ((h ^ (h >> 16)) & mask).to_u64()
+        prev.push(head[slot])
+        head[slot] = i + 1
+    }
+
+    let lit_start: u64 = 0
+    let tpos: u64 = 0
+    let tlen = target.len()
+    let blen = base.len()
+
+    while tpos + 4 <= tlen {
+        let h = hash4(target, tpos)
+        let slot = ((h ^ (h >> 16)) & mask).to_u64()
+        let cand_plus = head[slot]
+        let best_off: u64 = 0
+        let best_len: u64 = 0
+        let probes: u64 = 0
+
+        while cand_plus != 0u64 && probes < DELTA_MAX_PROBES {
+            let off = cand_plus - 1
+            if off <= 0xffff_ffffu64 && off + DELTA_MIN_MATCH <= blen && tpos + DELTA_MIN_MATCH <= tlen {
+                let max_m = std.num.min<u64>(blen - off, tlen - tpos)
+                let m: u64 = 0
+                while m < max_m && base[off + m] == target[tpos + m] {
+                    m += 1
+                }
+                if m >= DELTA_MIN_MATCH && m > best_len {
+                    best_off = off
+                    best_len = m
+                    if best_len >= 256 || best_len == max_m {
+                        break
+                    }
+                }
+            }
+            cand_plus = prev[off]
+            probes += 1
+        }
+
+        if best_len >= DELTA_MIN_MATCH {
+            if lit_start < tpos {
+                push_delta_insert(target, lit_start, tpos, mut out)
+            }
+            push_delta_copy(best_off, best_len, mut out)
+            tpos += best_len
+            lit_start = tpos
+        } else {
+            tpos += 1
+        }
+    }
+
+    if lit_start < tlen {
+        push_delta_insert(target, lit_start, tlen, mut out)
+    }
+
+    std.bytes.Bytes.into_vec(move out)
+}
+
+@derive(Copy)
+priv struct DeltaCandidate {
+    entry_idx: u64,
+    offset: u64,
+    depth: u64,
+}
+
+priv fn find_best_delta(
+    entries: [PackEntry],
+    target_idx: u64,
+    candidates: [DeltaCandidate],
+) -> Option<(u64, u64, Vec<u8>)> {
+    let target = entries[target_idx].payload.view_of()
+    let tlen = target.len()
+    if tlen < 16 || tlen >= DELTA_MAX_OBJ_SIZE {
+        return .None
+    }
+    let cand_len = candidates.len()
+    let start = if cand_len > DELTA_WINDOW_SIZE { cand_len - DELTA_WINDOW_SIZE } else { 0u64 }
+    let threshold = (tlen * 3) / 4
+
+    let best_found = false
+    let best_off: u64 = 0
+    let best_depth: u64 = 0
+    let best_delta: Vec<u8> = []
+
+    let i = cand_len
+    while i > start {
+        i -= 1
+        let c = candidates[i]
+        if c.depth >= MAX_BUILD_DELTA_DEPTH {
+            continue
+        }
+        let base = entries[c.entry_idx].payload.view_of()
+        let blen = base.len()
+        if blen == 0 || blen >= DELTA_MAX_OBJ_SIZE {
+            continue
+        }
+        // Skip wildly mismatched sizes.
+        if blen * 4 < tlen || tlen * 4 < blen {
+            continue
+        }
+        let delta = encode_git_delta(base, target)
+        let dlen = delta.len()
+        if dlen <= threshold && (!best_found || dlen < best_delta.len()) {
+            best_found = true
+            best_off = c.offset
+            best_depth = c.depth + 1
+            best_delta = move delta
+        }
+    }
+
+    if best_found {
+        .Some((best_off, best_depth, best_delta))
+    } else {
+        .None
+    }
+}
+
+/// Builds a delta-compressed Packfile v2 (using `OFS_DELTA` for blobs/trees)
+/// together with its matching Packfile Index v2 (`.idx`).
+pub fn build_packfile_delta(entries: [PackEntry]) -> (Vec<u8>, Vec<u8>) {
+    let n = entries.len()
+    let ordered: Vec<u64> = Vec.with_capacity(n)
+    for target_type in 1u8..=4u8 {
+        for i in 0..n {
+            if entries[i].kind.pack_type() == target_type {
+                ordered.push(i)
+            }
+        }
+    }
+
+    let out = std.bytes.Bytes.new()
+    out.push_byte('P')
+    out.push_byte('A')
+    out.push_byte('C')
+    out.push_byte('K')
+    out.push_u32_be(2u32)
+    out.push_u32_be(n.to_u32())
+
+    let idx_entries: Vec<PackIdxEntry> = Vec.with_capacity(n)
+    let recent_blob: Vec<DeltaCandidate> = []
+    let recent_tree: Vec<DeltaCandidate> = []
+
+    for oi in 0..ordered.len() {
+        let idx = ordered[oi]
+        let kind = entries[idx].kind
+        let oid = entries[idx].oid
+        let payload = entries[idx].payload.view_of()
+        let entry_offset = out.len()
+        let depth: u64 = 0
+
+        let delta_opt: Option<(u64, u64, Vec<u8>)> = match kind {
+            .Blob => find_best_delta(entries, idx, recent_blob.view_of()),
+            .Tree => find_best_delta(entries, idx, recent_tree.view_of()),
+            .Commit => .None,
+            .Tag => .None,
+        }
+
+        if delta_opt is .Some((base_offset, new_depth, delta_bytes)) {
+            let rel_off = entry_offset - base_offset
+            push_pack_obj_header(6u8, delta_bytes.len(), mut out)
+            push_ofs_delta_offset(rel_off, mut out)
+            let z = std.compress.deflate.deflate_zlib(delta_bytes.view_of())
+            out.push_bytes(z.view_of())
+            depth = new_depth
+        } else {
+            push_pack_obj_header(kind.pack_type(), payload.len(), mut out)
+            let z = std.compress.deflate.deflate_zlib(payload)
+            out.push_bytes(z.view_of())
+        }
+
+        let entry_end = out.len()
+        let crc = crc32_ieee(out.view_of()[entry_offset..entry_end])
+        idx_entries.push(PackIdxEntry { oid, offset: entry_offset, crc32: crc })
+
+        if payload.len() >= 16 && payload.len() < DELTA_MAX_OBJ_SIZE {
+            let cand = DeltaCandidate { entry_idx: idx, offset: entry_offset, depth }
+            match kind {
+                .Blob => recent_blob.push(cand),
+                .Tree => recent_tree.push(cand),
+                .Commit => {},
+                .Tag => {},
+            }
+        }
+    }
+
+    let checksum = std.crypto.sha1(out.view_of())
+    out.push_bytes(checksum)
+    let pack_checksum = Oid { bytes: checksum }
+    let idx_bytes = build_pack_idx_v2(idx_entries.view_of(), pack_checksum)
+    (std.bytes.Bytes.into_vec(move out), idx_bytes)
+}

@@ -1,0 +1,74 @@
+namespace forge.bench
+
+test "parse_one_response handles 200 OK, incomplete, pipelined, and invalid frames" {
+    let r1: [u8] = b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nX-Cache: HIT-ISG\r\nContent-Length: 5\r\n\r\nhello"
+    match parse_one_response(r1) {
+        .Complete { consumed, head_end, status, content_length, has_cl } => {
+            assert status == 200u16
+            assert has_cl
+            assert content_length == 5u64
+            assert consumed == r1.len()
+            assert head_end == r1.len() - 5u64
+            assert extract_header_value(r1[0..head_end], "x-cache:") == .Some("HIT-ISG")
+        },
+        _ => assert false,
+    }
+
+    // Truncated body returns Incomplete
+    let partial: [u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nhello"
+    match parse_one_response(partial) {
+        .Incomplete => (),
+        _ => assert false,
+    }
+
+    // Two pipelined responses in one buffer
+    let pipe: [u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nokHTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nyep"
+    match parse_one_response(pipe) {
+        .Complete { consumed, head_end: _, status, content_length, has_cl } => {
+            assert status == 200u16 && has_cl && content_length == 2u64
+            let rest = pipe[consumed..pipe.len()]
+            match parse_one_response(rest) {
+                .Complete { consumed: c2, head_end: _, status: s2, content_length: cl2, has_cl: h2 } => {
+                    assert s2 == 200u16 && h2 && cl2 == 3u64
+                    assert c2 == rest.len()
+                },
+                _ => assert false,
+            }
+        },
+        _ => assert false,
+    }
+
+    // Invalid status line
+    let bad: [u8] = b"NOTHTTP 200 OK\r\nContent-Length: 0\r\n\r\n"
+    match parse_one_response(bad) {
+        .Invalid => (),
+        _ => assert false,
+    }
+
+    // Non-200 status parsed accurately
+    let nf: [u8] = b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n"
+    match parse_one_response(nf) {
+        .Complete { consumed: _, head_end: _, status, content_length, has_cl } => {
+            assert status == 404u16 && has_cl && content_length == 0u64
+        },
+        _ => assert false,
+    }
+}
+
+test "percentiles and formatting helpers" {
+    let samples: Vec<u64> = []
+    for i in 1..=100u64 {
+        samples.push((101u64 - i) * 1_000u64)
+    }
+    let st = compute_percentiles(mut samples)
+    assert st.count == 100u64
+    assert st.p50_us == 51u64
+    assert st.p95_us == 96u64
+    assert st.p99_us == 100u64
+
+    assert fmt_fixed_x10(1234u64) == "123.4"
+    assert fmt_fixed_x100(504u64) == "5.04"
+    assert fmt_ratio_x100(4250u64) == "42.50x"
+    assert pad_left("9", 3u64) == "  9"
+    assert pad_right("ab", 4u64) == "ab  "
+}

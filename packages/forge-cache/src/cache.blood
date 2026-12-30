@@ -1,0 +1,272 @@
+namespace forge.cache
+
+@derive(std.Json, Eq, Show, Copy)
+pub struct CacheStats {
+    pub hits: u64,
+    pub misses: u64,
+    pub immutable_hits: u64,
+    pub isg_hits: u64,
+    pub stale_hits: u64,
+    pub invalidations: u64,
+    pub entries: u64,
+    pub bytes_cached: u64,
+}
+
+@derive(Eq, Show, Copy)
+pub enum CacheTier {
+    Immutable,
+    Isg,
+}
+
+pub enum LookupResult {
+    Fresh(Vec<u8>),
+    Stale(Vec<u8>),
+    Miss,
+}
+
+priv struct CacheEntry {
+    tier: CacheTier,
+    wire: Vec<u8>,
+    created_ms: u64,
+    revalidate_ms: u64,
+    last_access: u64,
+}
+
+pub struct IsgCache {
+    priv entries: std.SecureMap<str, CacheEntry>,
+    priv gens: std.SecureMap<str, u64>,
+    priv max_entries: u64,
+    priv max_bytes: u64,
+    priv bytes_cached: u64,
+    priv access_clock: u64,
+    priv hits: u64,
+    priv misses: u64,
+    priv immutable_hits: u64,
+    priv isg_hits: u64,
+    priv stale_hits: u64,
+    priv invalidations: u64,
+}
+
+priv fn sip_key_from_words(k0: u64, k1: u64) -> std.crypto.SipKey {
+    let b: [u8; 16] = [
+        (k0 & 255).to_u8(),
+        ((k0 >> 8) & 255).to_u8(),
+        ((k0 >> 16) & 255).to_u8(),
+        ((k0 >> 24) & 255).to_u8(),
+        ((k0 >> 32) & 255).to_u8(),
+        ((k0 >> 40) & 255).to_u8(),
+        ((k0 >> 48) & 255).to_u8(),
+        ((k0 >> 56) & 255).to_u8(),
+        (k1 & 255).to_u8(),
+        ((k1 >> 8) & 255).to_u8(),
+        ((k1 >> 16) & 255).to_u8(),
+        ((k1 >> 24) & 255).to_u8(),
+        ((k1 >> 32) & 255).to_u8(),
+        ((k1 >> 40) & 255).to_u8(),
+        ((k1 >> 48) & 255).to_u8(),
+        ((k1 >> 56) & 255).to_u8(),
+    ]
+    std.crypto.SipKey.from_bytes(b)
+}
+
+priv fn is_entry_stale(tier: CacheTier, created_ms: u64, revalidate_ms: u64, now_ms: u64) -> bool {
+    if tier != .Isg || revalidate_ms == 0 {
+        return false
+    }
+    let elapsed = if now_ms >= created_ms {
+        now_ms - created_ms
+    } else {
+        0
+    }
+    elapsed >= revalidate_ms
+}
+
+priv fn clone_bytes(xs: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(xs.len())
+    for i in 0..xs.len() {
+        out.push(xs[i])
+    }
+    out
+}
+
+priv fn pick_eviction_key(c: IsgCache, now_ms: u64) -> Option<str> {
+    let keys = c.entries.keys_view()
+    let vals = c.entries.values_view()
+    let n = keys.len()
+    if n == 0 {
+        return .None
+    }
+
+    let found_stale: bool = false
+    let best_stale_idx: u64 = 0
+    let best_stale_access: u64 = std.u64.MAX
+
+    let best_any_idx: u64 = 0
+    let best_any_access: u64 = vals[0].last_access
+
+    for i in 0..n {
+        let e = vals[i]
+        if e.last_access < best_any_access {
+            best_any_access = e.last_access
+            best_any_idx = i
+        }
+        if is_entry_stale(e.tier, e.created_ms, e.revalidate_ms, now_ms) {
+            if !found_stale || e.last_access < best_stale_access {
+                found_stale = true
+                best_stale_access = e.last_access
+                best_stale_idx = i
+            }
+        }
+    }
+
+    if found_stale {
+        .Some(keys[best_stale_idx].clone())
+    } else {
+        .Some(keys[best_any_idx].clone())
+    }
+}
+
+priv fn evict_for(mut c: IsgCache, incoming_bytes: u64, now_ms: u64) {
+    while c.entries.len() > 0 && (c.entries.len() >= c.max_entries || c.bytes_cached + incoming_bytes > c.max_bytes) {
+        let .Some(victim) = pick_eviction_key(c, now_ms) else {
+            return
+        }
+        if c.entries.remove(victim) is .Some(removed) {
+            let rlen = removed.wire.len()
+            if c.bytes_cached >= rlen {
+                c.bytes_cached -= rlen
+            } else {
+                c.bytes_cached = 0
+            }
+        } else {
+            return
+        }
+    }
+}
+
+pub fn IsgCache.new(max_entries: u64, max_bytes: u64, sip_k0: u64, sip_k1: u64) -> IsgCache {
+    let key = sip_key_from_words(sip_k0, sip_k1)
+    let gen_key = sip_key_from_words(sip_k0 ^ 0x9e3779b97f4a7c15, sip_k1 ^ 0xbf58476d1ce4e5b9)
+    IsgCache {
+        entries: std.SecureMap.with_key(key),
+        gens: std.SecureMap.with_key(gen_key),
+        max_entries: max_entries,
+        max_bytes: max_bytes,
+        bytes_cached: 0,
+        access_clock: 0,
+        hits: 0,
+        misses: 0,
+        immutable_hits: 0,
+        isg_hits: 0,
+        stale_hits: 0,
+        invalidations: 0,
+    }
+}
+
+pub fn IsgCache.repo_gen(c: IsgCache, repo_key: str) -> u64 {
+    c.gens.get_cloned_str(repo_key) ?? 0
+}
+
+pub fn IsgCache.invalidate_repo(mut c: IsgCache, repo_key: str) -> u64 {
+    let cur = c.gens.get_cloned_str(repo_key) ?? 0
+    let next = cur + 1
+    c.gens.insert(repo_key.clone(), next)
+    c.invalidations += 1
+    next
+}
+
+pub fn IsgCache.isg_key(c: IsgCache, repo_key: str, route: str) -> str {
+    let gen = IsgCache.repo_gen(c, repo_key)
+    "isg:$repo_key:$gen:$route"
+}
+
+pub fn IsgCache.imm_key(kind: str, oid_hex: str, route: str) -> str {
+    "imm:$kind:$oid_hex:$route"
+}
+
+pub fn IsgCache.get(mut c: IsgCache, key: str, now_ms: u64) -> LookupResult {
+    let .Some(idx) = c.entries.index_of_str_opt(key) else {
+        c.misses += 1
+        return .Miss
+    }
+
+    c.access_clock += 1
+    let stamp = c.access_clock
+    c.entries.with_value_mut(idx) { mut e =>
+        e.last_access = stamp
+    }
+
+    let vals = c.entries.values_view()
+    let entry = vals[idx]
+    let wire = clone_bytes(entry.wire.view_of())
+    let tier = entry.tier
+    let created_ms = entry.created_ms
+    let revalidate_ms = entry.revalidate_ms
+
+    c.hits += 1
+    match tier {
+        .Immutable => {
+            c.immutable_hits += 1
+            .Fresh(wire)
+        }
+        .Isg => {
+            c.isg_hits += 1
+            if is_entry_stale(tier, created_ms, revalidate_ms, now_ms) {
+                c.stale_hits += 1
+                .Stale(wire)
+            } else {
+                .Fresh(wire)
+            }
+        }
+    }
+}
+
+pub fn IsgCache.put(mut c: IsgCache, key: str, tier: CacheTier, wire: Vec<u8>, revalidate_ms: u64, now_ms: u64) {
+    let incoming_bytes = wire.len()
+    if c.max_entries == 0 || incoming_bytes > c.max_bytes {
+        return
+    }
+
+    if c.entries.remove(key) is .Some(prev) {
+        let plen = prev.wire.len()
+        if c.bytes_cached >= plen {
+            c.bytes_cached -= plen
+        } else {
+            c.bytes_cached = 0
+        }
+    }
+
+    evict_for(mut c, incoming_bytes, now_ms)
+    if c.entries.len() >= c.max_entries || c.bytes_cached + incoming_bytes > c.max_bytes {
+        return
+    }
+
+    c.access_clock += 1
+    let entry = CacheEntry {
+        tier: tier,
+        wire: clone_bytes(wire.view_of()),
+        created_ms: now_ms,
+        revalidate_ms: revalidate_ms,
+        last_access: c.access_clock,
+    }
+    c.entries.insert(key.clone(), move entry)
+    c.bytes_cached += incoming_bytes
+}
+
+pub fn IsgCache.stats(c: IsgCache) -> CacheStats {
+    CacheStats {
+        hits: c.hits,
+        misses: c.misses,
+        immutable_hits: c.immutable_hits,
+        isg_hits: c.isg_hits,
+        stale_hits: c.stale_hits,
+        invalidations: c.invalidations,
+        entries: c.entries.len(),
+        bytes_cached: c.bytes_cached,
+    }
+}
+
+pub fn IsgCache.clear(mut c: IsgCache) {
+    c.entries.clear()
+    c.bytes_cached = 0
+}

@@ -1,0 +1,266 @@
+namespace forge.ssr
+
+priv fn sample_stats() -> forge.cache.CacheStats {
+    forge.cache.CacheStats {
+        hits: 95,
+        misses: 5,
+        immutable_hits: 40,
+        isg_hits: 55,
+        stale_hits: 2,
+        invalidations: 3,
+        entries: 12,
+        bytes_cached: 65536,
+    }
+}
+
+priv fn sample_meta(tier: str) -> RenderMeta {
+    RenderMeta {
+        cache_tier: tier.clone(),
+        repo_gen: 7,
+        render_us: 42,
+        cache_stats: sample_stats(),
+    }
+}
+
+priv fn sample_repo() -> RepoCard {
+    RepoCard {
+        owner: "bloodlang",
+        name: "bloodgit",
+        description: "Pure-Blood Git engine & ISG/SSR forge",
+        default_branch: "main",
+        stars: 128,
+        open_issues: 3,
+        open_prs: 2,
+        head_short_oid: "abc1234",
+        commit_count: 42,
+    }
+}
+
+test "simd escaping handles long spans and all five html entities" {
+    let b = HtmlBuf.new()
+    let raw = "0123456789abcdef0123456789abcdef<script attr=\"x\" data='y'>&ok</script>0123456789abcdef"
+    b.push_text(raw)
+    let out = b.finish().into_str()
+    assert(!out.contains("<script"))
+    assert(out.contains("&lt;script attr=&quot;x&quot; data=&#39;y&#39;&gt;&amp;ok&lt;/script&gt;"))
+    assert(out.starts_with("0123456789abcdef0123456789abcdef"))
+    assert(out.ends_with("0123456789abcdef"))
+}
+
+test "push_attr strips dangerous attributes and sanitizes dangerous urls" {
+    let b = HtmlBuf.new()
+    b.open("a")
+    b.push_attr("onclick", "alert(1)")
+    b.push_attr("ONMOUSEOVER", "evil()")
+    b.push_attr("srcdoc", "<script>x</script>")
+    b.push_attr("bad name", "nope")
+    b.push_attr("href", "  JaVa\tScRiPt:alert(1)")
+    b.push_attr("src", "data:text/html,<script>1</script>")
+    b.push_attr("action", "vbscript:msgbox(1)")
+    b.push_attr("title", "safe \"value\"")
+    b.push_raw(">link</a>")
+    let out = b.finish().into_str()
+    assert(!out.contains("onclick"))
+    assert(!out.contains("ONMOUSEOVER"))
+    assert(!out.contains("srcdoc"))
+    assert(!out.contains("bad name"))
+    assert(!out.contains("JaVa"))
+    assert(!out.contains("data:text/html"))
+    assert(!out.contains("vbscript:"))
+    assert(out.contains("href=\"#\""))
+    assert(out.contains("src=\"#\""))
+    assert(out.contains("action=\"#\""))
+    assert(out.contains("title=\"safe &quot;value&quot;\""))
+}
+
+test "highlight_code covers all languages and escapes html" {
+    let blood_html = highlight_code("@inline(always)\npub fn hi() -> str {\n  // <script>\n  let x = 42u64\n  \"<b>\"\n}", "main.blood").into_str()
+    assert(blood_html.contains("<span class=\"ann\">@inline</span>"))
+    assert(blood_html.contains("<span class=\"kw\">pub</span>"))
+    assert(blood_html.contains("<span class=\"kw\">fn</span>"))
+    assert(blood_html.contains("<span class=\"cmt\">// &lt;script&gt;</span>"))
+    assert(blood_html.contains("<span class=\"num\">42u64</span>"))
+    assert(blood_html.contains("<span class=\"str\">&quot;&lt;b&gt;&quot;</span>"))
+
+    let rs_html = highlight_code("#[derive(Debug)]\npub fn run() { /* x */ let n = 7; }", "lib.rs").into_str()
+    assert(rs_html.contains("<span class=\"ann\">#[derive(Debug)]</span>"))
+    assert(rs_html.contains("<span class=\"kw\">pub</span>"))
+    assert(rs_html.contains("<span class=\"cmt\">/* x */</span>"))
+    assert(rs_html.contains("<span class=\"num\">7</span>"))
+
+    let c_html = highlight_code("#include <stdio.h>\nint main() { return 0; }", "main.c").into_str()
+    assert(c_html.contains("<span class=\"ann\">#include</span>"))
+    assert(c_html.contains("&lt;stdio.h&gt;"))
+    assert(c_html.contains("<span class=\"kw\">int</span>"))
+    assert(c_html.contains("<span class=\"kw\">return</span>"))
+
+    let go_html = highlight_code("package main\nfunc main() { s := `hi` }", "app.go").into_str()
+    assert(go_html.contains("<span class=\"kw\">package</span>"))
+    assert(go_html.contains("<span class=\"kw\">func</span>"))
+    assert(go_html.contains("<span class=\"str\">`hi`</span>"))
+
+    let js_html = highlight_code("const msg = '<a>'; // note", "index.ts").into_str()
+    assert(js_html.contains("<span class=\"kw\">const</span>"))
+    assert(js_html.contains("<span class=\"str\">&#39;&lt;a&gt;&#39;</span>"))
+    assert(js_html.contains("<span class=\"cmt\">// note</span>"))
+
+    let py_html = highlight_code("@cache\ndef foo(): # comment\n  return True", "mod.py").into_str()
+    assert(py_html.contains("<span class=\"ann\">@cache</span>"))
+    assert(py_html.contains("<span class=\"kw\">def</span>"))
+    assert(py_html.contains("<span class=\"kw\">True</span>"))
+    assert(py_html.contains("<span class=\"cmt\"># comment</span>"))
+
+    let json_html = highlight_code("{\"name\": \"blood\", \"ok\": true, \"n\": 3}", "pkg.json").into_str()
+    assert(json_html.contains("<span class=\"ann\">&quot;name&quot;</span>"))
+    assert(json_html.contains("<span class=\"str\">&quot;blood&quot;</span>"))
+    assert(json_html.contains("<span class=\"kw\">true</span>"))
+    assert(json_html.contains("<span class=\"num\">3</span>"))
+
+    let sh_html = highlight_code("export FOO=$$BAR # hi\necho \"ok\"", "build.sh").into_str()
+    assert(sh_html.contains("<span class=\"kw\">export</span>"))
+    assert(sh_html.contains("<span class=\"ann\">$$BAR</span>"))
+    assert(sh_html.contains("<span class=\"cmt\"># hi</span>"))
+}
+
+test "render_markdown renders blocks, highlighted fences, tables, and rejects xss" {
+    let md = "# Title\n\nHello **bold** and *italic* with `<code>` and [bad](javascript:alert(1)).\n\n<script>alert(1)</script>\n\n> quoted\n\n- [x] done\n- [ ] todo\n\n| A | B |\n|---|---|\n| 1 | 2 |\n\n```blood\npub fn f() -> u64 { 1u64 }\n```"
+    let html = render_markdown(md).into_str()
+    assert(html.contains("<h1 id=\"title\">Title</h1>"))
+    assert(html.contains("<strong>bold</strong>"))
+    assert(html.contains("<em>italic</em>"))
+    assert(html.contains("<code>&lt;code&gt;</code>"))
+    assert(html.contains("<a href=\"#\">bad</a>"))
+    assert(!html.contains("<script>"))
+    assert(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"))
+    assert(html.contains("<blockquote>"))
+    assert(html.contains("task-box checked"))
+    assert(html.contains("<table>"))
+    assert(html.contains("<td>1</td>"))
+    assert(html.contains("<span class=\"kw\">pub</span>"))
+    assert(html.contains("<span class=\"num\">1u64</span>"))
+}
+
+test "render_explore includes repo card, telemetry, and quickstart" {
+    let repos: Vec<RepoCard> = [sample_repo()]
+    let html = render_explore(repos.view_of(), sample_meta("ISG HIT")).into_str()
+    assert(html.contains("BloodGit"))
+    assert(html.contains("bloodlang"))
+    assert(html.contains("bloodgit"))
+    assert(html.contains("95%"))
+    assert(html.contains("ISG HIT"))
+    assert(html.contains("gen #7"))
+    assert(html.contains("42 µs"))
+    assert(html.contains("git clone"))
+    assert(html.contains("git push"))
+}
+
+test "render_repo_tree sorts dirs first and renders readme" {
+    let rows: Vec<TreeRow> = [
+        TreeRow { name: "README.md", path: "README.md", is_dir: false, mode_str: "100644", short_oid: "1111111" },
+        TreeRow { name: "src", path: "src", is_dir: true, mode_str: "40000", short_oid: "2222222" },
+    ]
+    let html = render_repo_tree(
+        sample_repo(),
+        "main",
+        "pkg",
+        "abc1234567890",
+        rows.view_of(),
+        .Some("# Hello Forge\n\nFast **SSR**!"),
+        "http://127.0.0.1:8080/bloodlang/bloodgit.git",
+        sample_meta("ISG MISS"),
+    ).into_str()
+    let .Some(src_pos) = (try { .Some(html.find("/tree/main/src")?) } catch { NotFound { .. } => .None }) else {
+        assert(false)
+        return
+    }
+    let .Some(readme_pos) = (try { .Some(html.find("/blob/main/README.md")?) } catch { NotFound { .. } => .None }) else {
+        assert(false)
+        return
+    }
+    assert(src_pos < readme_pos)
+    assert(html.contains("git clone http://127.0.0.1:8080/bloodlang/bloodgit.git"))
+    assert(html.contains("Hello Forge"))
+    assert(html.contains("<strong>SSR</strong>"))
+    assert(html.contains("ISG MISS"))
+}
+
+test "render_blob shows line numbers, highlighting, oid, size, and raw link" {
+    let html = render_blob(
+        sample_repo(),
+        "main",
+        "src/main.blood",
+        "deadbeef123456",
+        "pub fn main() -> u8 {\n    0u8\n}",
+        32,
+        sample_meta("IMM HIT"),
+    ).into_str()
+    assert(html.contains("line-num"))
+    assert(html.contains("<span class=\"kw\">pub</span>"))
+    assert(html.contains("deadbee"))
+    assert(html.contains("32 B"))
+    assert(html.contains("/bloodlang/bloodgit/raw/main/src/main.blood"))
+    assert(html.contains("IMM HIT"))
+}
+
+test "render_commits and render_commit_diff render timeline and colored diff" {
+    let commit = CommitRow {
+        oid_hex: "0123456789abcdef0123456789abcdef01234567",
+        short_oid: "0123456",
+        subject: "feat: add <simd> escaping",
+        author_name: "Alice",
+        timestamp: 1700000000i64,
+    }
+    let commits: Vec<CommitRow> = [commit]
+    let commits_html = render_commits(sample_repo(), "main", commits.view_of(), sample_meta("ISG HIT")).into_str()
+    assert(commits_html.contains("feat: add &lt;simd&gt; escaping"))
+    assert(commits_html.contains("/bloodlang/bloodgit/commit/0123456789abcdef0123456789abcdef01234567"))
+    assert(commits_html.contains("2023-11-14 22:13"))
+
+    let diff = git.core.diff_lines("let a = 1\nold line\n", "let a = 1\nnew <line>\n")
+    let fv = DiffFileView { path: "src/html.blood", status: "modified", diff: diff }
+    let files: Vec<DiffFileView> = [fv]
+    let diff_html = render_commit_diff(sample_repo(), commits[0], files.view_of(), sample_meta("IMM HIT")).into_str()
+    assert(diff_html.contains("diff-add"))
+    assert(diff_html.contains("diff-del"))
+    assert(diff_html.contains("+1"))
+    assert(diff_html.contains("-1"))
+    assert(diff_html.contains("new &lt;line&gt;"))
+}
+
+test "render_issues and render_prs render status pills and escape user input" {
+    let issues: Vec<IssueView> = [
+        IssueView {
+            number: 1,
+            title: "XSS check <img src=x onerror=alert(1)>",
+            body: "Ensure body & title are escaped",
+            author: "bob",
+            state: "open",
+        },
+    ]
+    let iss_html = render_issues(sample_repo(), issues.view_of(), sample_meta("ISG HIT")).into_str()
+    assert(iss_html.contains("pill open"))
+    assert(!iss_html.contains("<img src=x"))
+    assert(iss_html.contains("&lt;img src=x onerror=alert(1)&gt;"))
+
+    let prs: Vec<PrView> = [
+        PrView {
+            number: 4,
+            title: "Fast SSR",
+            body: "Zero unsafe!",
+            author: "carol",
+            source_branch: "feat/ssr",
+            target_branch: "main",
+            state: "merged",
+        },
+    ]
+    let pr_html = render_prs(sample_repo(), prs.view_of(), sample_meta("ISG HIT")).into_str()
+    assert(pr_html.contains("pill merged"))
+    assert(pr_html.contains("feat/ssr -&gt; main"))
+}
+
+test "render_not_found escapes xss path" {
+    let html = render_not_found("/<script>alert('xss')</script>").into_str()
+    assert(html.contains("404"))
+    assert(!html.contains("<script>alert"))
+    assert(html.contains("&lt;script&gt;alert(&#39;xss&#39;)&lt;/script&gt;"))
+}

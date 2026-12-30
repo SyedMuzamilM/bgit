@@ -1,0 +1,149 @@
+namespace git.wire
+
+pub enum PktItem {
+    Data(Vec<u8>),
+    Flush,
+    Delim,
+}
+
+priv fn nibble_to_hex(n: u8) -> u8 {
+    let v = n & 0x0fu8
+    if v < 10u8 { '0' + v } else { 'a' + (v - 10u8) }
+}
+
+priv fn hex_nibble(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' {
+        .Some(b - '0')
+    } else if b >= 'a' && b <= 'f' {
+        .Some(b - 'a' + 10u8)
+    } else if b >= 'A' && b <= 'F' {
+        .Some(b - 'A' + 10u8)
+    } else {
+        .None
+    }
+}
+
+priv fn write_pkt_header(total_len: u64, mut out: std.bytes.Bytes) {
+    assert(total_len <= 65520)
+    let v = total_len.to_u16()
+    out.push_byte(nibble_to_hex(((v >> 12) & 0x0fu16).to_u8()))
+    out.push_byte(nibble_to_hex(((v >> 8) & 0x0fu16).to_u8()))
+    out.push_byte(nibble_to_hex(((v >> 4) & 0x0fu16).to_u8()))
+    out.push_byte(nibble_to_hex((v & 0x0fu16).to_u8()))
+}
+
+priv fn parse_pkt_header(input: [u8], pos: u64) -> u64 fails { std.Malformed } {
+    if pos + 4 > input.len() {
+        fail std.Malformed { at: pos }
+    }
+    let val: u64 = 0
+    for i in 0..4 {
+        let .Some(nib) = hex_nibble(input[pos + i]) else {
+            fail std.Malformed { at: pos + i }
+        }
+        val = (val << 4) | nib.to_u64()
+    }
+    val
+}
+
+priv fn is_pack_magic(input: [u8], pos: u64) -> bool {
+    pos + 4 <= input.len()
+        && input[pos] == 'P'
+        && input[pos + 1] == 'A'
+        && input[pos + 2] == 'C'
+        && input[pos + 3] == 'K'
+}
+
+priv fn copy_slice(src: [u8], start: u64, end: u64) -> Vec<u8> {
+    let n = end - start
+    let out: Vec<u8> = Vec.with_capacity(n)
+    for i in start..end {
+        out.push(src[i])
+    }
+    out
+}
+
+priv fn write_sideband_channel1(data: [u8], max_chunk: u64, mut out: std.bytes.Bytes) {
+    let offset: u64 = 0
+    while offset < data.len() {
+        let rem = data.len() - offset
+        let chunk_len = if rem > max_chunk { max_chunk } else { rem }
+        write_pkt_header(chunk_len + 5, mut out)
+        out.push_byte(1u8)
+        out.push_bytes(data[offset..(offset + chunk_len)])
+        offset += chunk_len
+    }
+}
+
+pub fn pkt_flush(mut out: std.bytes.Bytes) {
+    out.push_str("0000")
+}
+
+pub fn pkt_delim(mut out: std.bytes.Bytes) {
+    out.push_str("0001")
+}
+
+pub fn pkt_line(data: [u8], mut out: std.bytes.Bytes) {
+    assert(data.len() <= 65516)
+    write_pkt_header(data.len() + 4, mut out)
+    if data.len() > 0 {
+        out.push_bytes(data)
+    }
+}
+
+pub fn pkt_str(s: str, mut out: std.bytes.Bytes) {
+    assert(s.len() <= 65516)
+    write_pkt_header(s.len() + 4, mut out)
+    if s.len() > 0 {
+        out.push_str(s)
+    }
+}
+
+pub fn parse_pkt_lines(input: [u8]) -> (Vec<PktItem>, u64) fails { std.Malformed } {
+    let items: Vec<PktItem> = []
+    let pos: u64 = 0
+    while pos < input.len() {
+        if is_pack_magic(input, pos) {
+            break
+        }
+        let pkt_len = parse_pkt_header(input, pos)?
+        if pkt_len == 0 {
+            items.push(.Flush)
+            pos += 4
+        } else if pkt_len == 1 {
+            items.push(.Delim)
+            pos += 4
+        } else if pkt_len < 4 || pkt_len > 65520 {
+            fail std.Malformed { at: pos }
+        } else {
+            if pos + pkt_len > input.len() {
+                fail std.Malformed { at: pos }
+            }
+            let payload = copy_slice(input, pos + 4, pos + pkt_len)
+            items.push(.Data(payload))
+            pos += pkt_len
+        }
+    }
+    (items, pos)
+}
+
+pub fn parse_pkt_until_flush(input: [u8], start: u64) -> (Vec<Vec<u8>>, u64) fails { std.Malformed } {
+    let lines: Vec<Vec<u8>> = []
+    let pos: u64 = start
+    while pos < input.len() {
+        let pkt_len = parse_pkt_header(input, pos)?
+        if pkt_len == 0 {
+            return (lines, pos + 4)
+        } else if pkt_len < 4 || pkt_len > 65520 {
+            fail std.Malformed { at: pos }
+        } else {
+            if pos + pkt_len > input.len() {
+                fail std.Malformed { at: pos }
+            }
+            let payload = copy_slice(input, pos + 4, pos + pkt_len)
+            lines.push(payload)
+            pos += pkt_len
+        }
+    }
+    fail std.Malformed { at: pos }
+}

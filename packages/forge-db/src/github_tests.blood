@@ -1,0 +1,442 @@
+namespace forge.db
+
+test "github users orgs members teams and owner repos" {
+    try {
+        provide { std.sys.MemFs } {
+            let s = ForgeStore.memory(101, 102)
+            assert get_user(s, "alice") == .None
+            assert list_users(s).len() == 0
+
+            let u1 = upsert_user(
+                mut s,
+                UserRecord {
+                    username: "alice",
+                    display_name: "Alice Dev",
+                    bio: "Compiler engineer",
+                    email: "alice@blood.dev",
+                    location: "SF",
+                    website: "https://alice.dev",
+                    created_at_ms: 100,
+                },
+            )?
+            let u2 = upsert_user(
+                mut s,
+                UserRecord {
+                    username: "bob",
+                    display_name: "Bob Ops",
+                    bio: "Infra",
+                    email: "bob@blood.dev",
+                    location: "NYC",
+                    website: "https://bob.dev",
+                    created_at_ms: 101,
+                },
+            )?
+            assert get_user(s, "alice") == .Some(u1)
+            assert list_users(s).len() == 2
+
+            // Upsert updates existing user without duplicating list_users.
+            let u1_updated = upsert_user(
+                mut s,
+                UserRecord {
+                    username: "alice",
+                    display_name: "Alice Principal",
+                    bio: "Blood forge lead",
+                    email: "alice@blood.dev",
+                    location: "Remote",
+                    website: "https://alice.dev",
+                    created_at_ms: 100,
+                },
+            )?
+            assert list_users(s).len() == 2
+            assert get_user(s, "alice") == .Some(u1_updated)
+            assert u2.username == "bob"
+
+            let org = create_org(
+                mut s,
+                OrgRecord {
+                    slug: "blood-org",
+                    display_name: "Blood Org",
+                    description: "Pure-Blood forge org",
+                    website: "https://blood.dev",
+                    created_at_ms: 200,
+                },
+            )?
+            assert get_org(s, "blood-org") == .Some(org)
+            assert list_orgs(s).len() == 1
+
+            let _ = add_org_member(mut s, "blood-org", "alice", "member")?
+            let _ = add_org_member(mut s, "blood-org", "alice", "owner")?
+            let _ = add_org_member(mut s, "blood-org", "bob", "maintainer")?
+            let members = list_org_members(s, "blood-org")
+            assert members.len() == 2
+            assert members[0].role == "owner"
+            assert members[1].username == "bob" && members[1].role == "maintainer"
+
+            let alice_orgs = list_user_orgs(s, "alice")
+            assert alice_orgs.len() == 1 && alice_orgs[0].slug == "blood-org"
+            assert list_user_orgs(s, "charlie").len() == 0
+
+            let team = create_team(
+                mut s,
+                TeamRecord {
+                    org_slug: "blood-org",
+                    slug: "core",
+                    name: "Core Team",
+                    permission: "admin",
+                    members: ["alice", "bob"],
+                },
+            )?
+            assert team.slug == "core"
+            let teams = list_org_teams(s, "blood-org")
+            assert teams.len() == 1 && teams[0].members.len() == 2
+            assert teams[0].permission == "admin"
+
+            let _ = create_repo(mut s, "blood-org", "forge", "Main forge", "main", 300)?
+            let _ = create_repo(mut s, "blood-org", "git", "Core git", "main", 301)?
+            let _ = create_repo(mut s, "alice", "notes", "Personal", "main", 302)?
+            let org_repos = list_owner_repos(s, "blood-org")
+            assert org_repos.len() == 2
+            assert org_repos[0].name == "forge" && org_repos[1].name == "git"
+            assert list_owner_repos(s, "alice").len() == 1
+        }
+    } catch {
+        std.sys.IoError { .. } => assert false
+    }
+}
+
+test "github repo settings update info labels milestones and meta" {
+    try {
+        provide { std.sys.MemFs } {
+            let s = ForgeStore.memory(103, 104)
+            let rk = "org/app"
+            assert update_repo_info(mut s, "org", "app", "x", "main")? == .None
+            let _ = create_repo(mut s, "org", "app", "Old desc", "master", 10)?
+            assert get_repo_settings(s, rk) == .None
+
+            let .Some(updated_repo) = update_repo_info(mut s, "org", "app", "New desc", "main")? else {
+                assert false
+                return
+            }
+            assert updated_repo.description == "New desc" && updated_repo.default_branch == "main"
+
+            let settings = update_repo_settings(
+                mut s,
+                RepoSettings {
+                    repo_key: rk.clone(),
+                    visibility: "public",
+                    topics: ["blood", "git", "forge"],
+                    forked_from: .Some("upstream/app"),
+                    archived: true,
+                    license: "MIT",
+                    watchers: 42,
+                },
+            )?
+            assert get_repo_settings(s, rk) == .Some(settings.clone())
+            assert settings.archived && settings.watchers == 42
+            assert settings.forked_from == .Some("upstream/app")
+            assert settings.topics.len() == 3
+
+            // Labels CRUD
+            let _ = create_label(
+                mut s,
+                LabelRecord { repo_key: rk.clone(), name: "bug", color: "#dc1f3a", description: "Something broken" },
+            )?
+            let _ = create_label(
+                mut s,
+                LabelRecord { repo_key: rk.clone(), name: "feature", color: "#34d399", description: "Enhancement" },
+            )?
+            let _ = create_label(
+                mut s,
+                LabelRecord { repo_key: rk.clone(), name: "bug", color: "#ff0000", description: "Updated bug" },
+            )?
+            let labels = list_labels(s, rk)
+            assert labels.len() == 2 && labels[0].color == "#ff0000"
+            assert delete_label(mut s, rk, "feature")?
+            assert !delete_label(mut s, rk, "nonexistent")?
+            assert list_labels(s, rk).len() == 1
+
+            // Milestones CRUD
+            let m1 = create_milestone(mut s, rk, "v0.1", "Initial", "2026-06-01")?
+            let m2 = create_milestone(mut s, rk, "v0.2", "Next", "2026-09-01")?
+            assert m1.number == 1 && m1.state == "open"
+            assert m2.number == 2
+            let .Some(closed_m1) = set_milestone_state(mut s, rk, 1, "closed")? else {
+                assert false
+                return
+            }
+            assert closed_m1.state == "closed"
+            assert set_milestone_state(mut s, rk, 99, "closed")? == .None
+            assert list_milestones(s, rk).len() == 2
+
+            // Issue & PR metadata
+            let i1 = create_issue(mut s, rk, "Crash", "Stack trace", "alice", 20)?
+            let p1 = create_pr(mut s, rk, "Fix crash", "Patch", "bob", "fix", "main", 21)?
+            assert get_issue(s, rk, 1) == .Some(i1)
+            assert get_issue(s, rk, 99) == .None
+            assert get_pr(s, rk, 1) == .Some(p1)
+            assert get_pr(s, rk, 99) == .None
+
+            assert get_target_meta(s, rk, "issue", 1) == .None
+            let _ = add_target_label(mut s, rk, "issue", 1, "bug")?
+            let _ = add_target_label(mut s, rk, "issue", 1, "bug")?
+            let _ = add_target_assignee(mut s, rk, "issue", 1, "alice")?
+            let _ = add_target_assignee(mut s, rk, "issue", 1, "bob")?
+            let _ = set_target_milestone(mut s, rk, "issue", 1, .Some(1))?
+            let .Some(imeta) = get_target_meta(s, rk, "issue", 1) else {
+                assert false
+                return
+            }
+            assert imeta.labels.len() == 1 && imeta.labels[0] == "bug"
+            assert imeta.assignees.len() == 2
+            assert imeta.milestone_number == .Some(1)
+            assert !imeta.draft
+
+            let _ = add_target_label(mut s, rk, "pr", 1, "bug")?
+            let .Some(pmeta) = get_target_meta(s, rk, "pr", 1) else {
+                assert false
+                return
+            }
+            assert pmeta.target_kind == "pr" && pmeta.labels.len() == 1
+        }
+    } catch {
+        std.sys.IoError { .. } => assert false
+    }
+}
+
+test "github reviews inline comments releases reactions wiki and activity" {
+    try {
+        provide { std.sys.MemFs } {
+            let s = ForgeStore.memory(105, 106)
+            let rk = "org/core"
+            let _ = create_repo(mut s, "org", "core", "Core", "main", 1)?
+            let _ = create_pr(mut s, rk, "Add reviews", "Body", "alice", "rev", "main", 2)?
+
+            let r1 = add_pr_review(mut s, rk, 1, "bob", "changes_requested", "Fix edge case", "abc123", 10)?
+            let r2 = add_pr_review(mut s, rk, 1, "bob", "approved", "LGTM now", "def456", 20)?
+            assert r1.id == 1 && r2.id == 2
+            let reviews = list_pr_reviews(s, rk, 1)
+            assert reviews.len() == 2
+            assert reviews[0].verdict == "changes_requested"
+            assert reviews[1].verdict == "approved" && reviews[1].commit_oid == "def456"
+
+            let ic1 = add_inline_comment(mut s, rk, 1, "src/main.blood", 42, "new", "carol", "Avoid clone here", 15)?
+            let ic2 = add_inline_comment(mut s, rk, 1, "src/main.blood", 12, "old", "alice", "Good catch", 16)?
+            assert ic1.id == 1 && ic2.id == 2
+            let inline = list_inline_comments(s, rk, 1)
+            assert inline.len() == 2 && inline[0].line == 42 && inline[0].side == "new"
+            assert inline[1].side == "old"
+
+            let rel1 = create_release(mut s, rk, "v0.1.0-rc1", "RC1", "Notes", "alice", true, 30)?
+            let rel2 = create_release(mut s, rk, "v0.1.0", "First stable", "GA", "alice", false, 40)?
+            assert rel1.id == 1 && rel1.prerelease
+            assert rel2.id == 2 && !rel2.prerelease
+            assert list_releases(s, rk).len() == 2
+
+            // Reaction toggle adds then removes
+            assert toggle_reaction(mut s, rk, "pr", 1, "🚀", "alice")?
+            assert toggle_reaction(mut s, rk, "pr", 1, "👍", "bob")?
+            assert list_reactions(s, rk, "pr", 1).len() == 2
+            assert !toggle_reaction(mut s, rk, "pr", 1, "🚀", "alice")?
+            let rx = list_reactions(s, rk, "pr", 1)
+            assert rx.len() == 1 && rx[0].author == "bob"
+
+            // Wiki upsert & list
+            assert get_wiki_page(s, rk, "home") == .None
+            let w1 = upsert_wiki_page(mut s, rk, "home", "Home", "Welcome", "alice", 50)?
+            let _ = upsert_wiki_page(mut s, rk, "guide", "Guide", "Steps", "bob", 51)?
+            let w1_v2 = upsert_wiki_page(mut s, rk, "home", "Home", "Updated welcome", "alice", 60)?
+            assert w1.body == "Welcome"
+            assert get_wiki_page(s, rk, "home") == .Some(w1_v2)
+            assert list_wiki_pages(s, rk).len() == 2
+
+            // Activity feed returns newest first capped by max_count
+            let _ = record_activity(mut s, "alice", "created_repo", rk, "/org/core", "Created core", 100)?
+            let _ = record_activity(mut s, "bob", "opened_pr", rk, "/org/core/pulls/1", "Opened PR #1", 200)?
+            let _ = record_activity(mut s, "carol", "approved_pr", rk, "/org/core/pulls/1", "Approved PR #1", 300)?
+            assert list_activity(s, 0).len() == 0
+            let recent = list_activity(s, 2)
+            assert recent.len() == 2
+            assert recent[0].id == 3 && recent[0].actor == "carol"
+            assert recent[1].id == 2 && recent[1].actor == "bob"
+            assert list_activity(s, 10).len() == 3
+        }
+    } catch {
+        std.sys.IoError { .. } => assert false
+    }
+}
+
+test "github wal replay and compaction preserve all records" {
+    try {
+        provide { std.sys.MemFs } {
+            let dir = "/data/github-wal"
+            let wal_path = std.path.join(dir, WAL_FILENAME)
+            let s1 = ForgeStore.open(dir, 501, 502)?
+            let rk = "blood-org/forge"
+
+            let _ = upsert_user(
+                mut s1,
+                UserRecord {
+                    username: "syed",
+                    display_name: "Syed",
+                    bio: "Creator",
+                    email: "syed@blood.dev",
+                    location: "Earth",
+                    website: "https://blood.dev",
+                    created_at_ms: 1,
+                },
+            )?
+            let _ = create_org(
+                mut s1,
+                OrgRecord {
+                    slug: "blood-org",
+                    display_name: "Blood",
+                    description: "Forge org",
+                    website: "https://blood.dev",
+                    created_at_ms: 2,
+                },
+            )?
+            let _ = add_org_member(mut s1, "blood-org", "syed", "member")?
+            let _ = add_org_member(mut s1, "blood-org", "syed", "owner")?
+            let _ = create_team(
+                mut s1,
+                TeamRecord {
+                    org_slug: "blood-org",
+                    slug: "maintainers",
+                    name: "Maintainers",
+                    permission: "write",
+                    members: ["syed"],
+                },
+            )?
+            let _ = create_repo(mut s1, "blood-org", "forge", "Old", "master", 3)?
+            let _ = update_repo_info(mut s1, "blood-org", "forge", "GitHub in Blood", "main")?
+            let _ = update_repo_settings(
+                mut s1,
+                RepoSettings {
+                    repo_key: rk.clone(),
+                    visibility: "public",
+                    topics: ["pure-blood", "wal"],
+                    forked_from: .Some("orig/forge"),
+                    archived: false,
+                    license: "Apache-2.0",
+                    watchers: 17,
+                },
+            )?
+            let _ = create_label(
+                mut s1,
+                LabelRecord { repo_key: rk.clone(), name: "good-first-issue", color: "#38bdf8", description: "Starter" },
+            )?
+            let _ = create_label(
+                mut s1,
+                LabelRecord { repo_key: rk.clone(), name: "temp", color: "#ffe6a3", description: "Remove me" },
+            )?
+            let _ = delete_label(mut s1, rk, "temp")?
+            let _ = create_milestone(mut s1, rk, "1.0", "Launch", "2026-12-31")?
+            let _ = set_milestone_state(mut s1, rk, 1, "closed")?
+            let _ = create_issue(mut s1, rk, "Issue 1", "Body", "syed", 10)?
+            let _ = create_pr(mut s1, rk, "PR 1", "Body", "syed", "feat", "main", 11)?
+            let _ = add_target_label(mut s1, rk, "issue", 1, "good-first-issue")?
+            let _ = add_target_assignee(mut s1, rk, "issue", 1, "syed")?
+            let _ = set_target_milestone(mut s1, rk, "issue", 1, .Some(1))?
+            let _ = add_pr_review(mut s1, rk, 1, "syed", "approved", "Clean", "deadbeef", 12)?
+            let _ = add_inline_comment(mut s1, rk, 1, "src/lib.blood", 7, "new", "syed", "Nice", 13)?
+            let _ = create_release(mut s1, rk, "v1.0.0", "Release 1", "Notes", "syed", false, 14)?
+            let _ = toggle_reaction(mut s1, rk, "issue", 1, "🎉", "syed")?
+            let _ = toggle_reaction(mut s1, rk, "issue", 1, "👎", "syed")?
+            let _ = toggle_reaction(mut s1, rk, "issue", 1, "👎", "syed")?
+            let _ = upsert_wiki_page(mut s1, rk, "architecture", "Architecture", "v1", "syed", 15)?
+            let _ = upsert_wiki_page(mut s1, rk, "architecture", "Architecture", "v2", "syed", 16)?
+            let _ = record_activity(mut s1, "syed", "released", rk, "/blood-org/forge/releases/v1.0.0", "v1.0.0", 17)?
+
+            // Replay before compaction
+            let s2 = ForgeStore.open(dir, 601, 602)?
+            let .Some(repo2) = get_repo(s2, "blood-org", "forge") else {
+                assert false
+                return
+            }
+            assert repo2.description == "GitHub in Blood" && repo2.default_branch == "main"
+            assert list_users(s2).len() == 1
+            assert list_orgs(s2).len() == 1
+            assert list_org_members(s2, "blood-org")[0].role == "owner"
+            assert list_org_teams(s2, "blood-org").len() == 1
+            let .Some(rs2) = get_repo_settings(s2, rk) else {
+                assert false
+                return
+            }
+            assert rs2.forked_from == .Some("orig/forge") && rs2.watchers == 17
+            assert list_labels(s2, rk).len() == 1
+            assert list_milestones(s2, rk)[0].state == "closed"
+            let .Some(m2) = get_target_meta(s2, rk, "issue", 1) else {
+                assert false
+                return
+            }
+            assert m2.labels.len() == 1 && m2.assignees.len() == 1 && m2.milestone_number == .Some(1)
+            assert list_pr_reviews(s2, rk, 1).len() == 1
+            assert list_inline_comments(s2, rk, 1).len() == 1
+            assert list_releases(s2, rk).len() == 1
+            assert list_reactions(s2, rk, "issue", 1).len() == 1
+            assert list_reactions(s2, rk, "issue", 1)[0].emoji == "🎉"
+            let .Some(w2) = get_wiki_page(s2, rk, "architecture") else {
+                assert false
+                return
+            }
+            assert w2.body == "v2"
+            assert list_activity(s2, 5).len() == 1
+
+            // Compact WAL and verify byte reduction + exact state preservation
+            let before_len = std.sys.Fs.read(wal_path)?.len()
+            let written = compact_wal(mut s2)?
+            let after_len = std.sys.Fs.read(wal_path)?.len()
+            assert written == 17
+            assert after_len < before_len
+
+            let s3 = ForgeStore.open(dir, 701, 702)?
+            let .Some(repo3) = get_repo(s3, "blood-org", "forge") else {
+                assert false
+                return
+            }
+            assert repo3.description == "GitHub in Blood" && repo3.default_branch == "main"
+            assert repo3.open_issues == 1 && repo3.open_prs == 1
+            assert list_users(s3).len() == 1
+            assert list_orgs(s3).len() == 1
+            assert list_org_members(s3, "blood-org").len() == 1
+            assert list_org_members(s3, "blood-org")[0].role == "owner"
+            assert list_org_teams(s3, "blood-org").len() == 1
+            let .Some(rs3) = get_repo_settings(s3, rk) else {
+                assert false
+                return
+            }
+            assert rs3.license == "Apache-2.0" && rs3.topics.len() == 2
+            assert list_labels(s3, rk).len() == 1 && list_labels(s3, rk)[0].name == "good-first-issue"
+            assert list_milestones(s3, rk).len() == 1 && list_milestones(s3, rk)[0].state == "closed"
+            let .Some(m3) = get_target_meta(s3, rk, "issue", 1) else {
+                assert false
+                return
+            }
+            assert m3.milestone_number == .Some(1) && m3.labels[0] == "good-first-issue"
+            assert list_pr_reviews(s3, rk, 1).len() == 1 && list_pr_reviews(s3, rk, 1)[0].verdict == "approved"
+            assert list_inline_comments(s3, rk, 1).len() == 1
+            assert list_releases(s3, rk).len() == 1
+            assert list_reactions(s3, rk, "issue", 1).len() == 1
+            let .Some(w3) = get_wiki_page(s3, rk, "architecture") else {
+                assert false
+                return
+            }
+            assert w3.body == "v2"
+            assert list_activity(s3, 5).len() == 1
+
+            // Verify monotonic counters survive compaction
+            let ms2 = create_milestone(mut s3, rk, "2.0", "Next", "2027-01-01")?
+            let rev2 = add_pr_review(mut s3, rk, 1, "syed", "commented", "Follow up", "cafe", 20)?
+            let ic2 = add_inline_comment(mut s3, rk, 1, "src/lib.blood", 8, "new", "syed", "Also", 21)?
+            let rel2 = create_release(mut s3, rk, "v2.0.0", "Release 2", "Notes", "syed", false, 22)?
+            let act2 = record_activity(mut s3, "syed", "commented", rk, "/x", "More", 23)?
+            assert ms2.number == 2
+            assert rev2.id == 2
+            assert ic2.id == 2
+            assert rel2.id == 2
+            assert act2.id == 2
+        }
+    } catch {
+        std.sys.IoError { .. } => assert false
+    }
+}

@@ -1,0 +1,1074 @@
+namespace forge.bench
+
+priv const BENCH_DATA_DIR: str = "/tmp/bloodgit-bench-data"
+priv const SERVER_SHARDS: u64 = 4u64
+priv const CACHE_MAX_ENTRIES: u64 = 4096u64
+priv const CACHE_MAX_BYTES: u64 = 67_108_864u64
+priv const COLD_DURATION_MS: u64 = 1200u64
+priv const WARM_DURATION_MS: u64 = 1500u64
+priv const MAX_LAT_SAMPLES: u64 = 65_536u64
+priv const DRAIN_TIMEOUT_NS: u64 = 3_000_000_000u64
+priv const CLIENT_READ_BUDGET: u64 = 65_536u64
+priv const POLL_WAIT_NS: u64 = 10_000_000u64
+
+pub enum RespParse {
+    Incomplete,
+    Complete { consumed: u64, head_end: u64, status: u16, content_length: u64, has_cl: bool },
+    Invalid,
+}
+
+@derive(Copy)
+pub struct LatencyStats {
+    pub p50_us: u64,
+    pub p95_us: u64,
+    pub p99_us: u64,
+    pub count: u64,
+}
+
+pub struct BenchWorkload {
+    pub name: str,
+    pub path: str,
+    pub conns: u64,
+    pub pipe: u64,
+    pub duration_ms: u64,
+    pub expect_cache: str,
+}
+
+pub struct BenchResult {
+    pub name: str,
+    pub conns: u64,
+    pub pipe: u64,
+    pub ok_count: u64,
+    pub err_count: u64,
+    pub total_bytes: u64,
+    pub resp_bytes: u64,
+    pub elapsed_ns: u64,
+    pub rps_x10: u64,
+    pub mbs_x100: u64,
+    pub p50_us: u64,
+    pub p95_us: u64,
+    pub p99_us: u64,
+}
+
+priv struct ClientConn {
+    raw_fd: i32,
+    active: bool,
+    want_write: bool,
+    in_flight: u64,
+    tx_pos: u64,
+    batch_start_ns: u64,
+    rx: std.bytes.Bytes,
+    rx_pos: u64,
+}
+
+priv fn ClientConn.new(raw_fd: i32) -> ClientConn {
+    ClientConn {
+        raw_fd: raw_fd,
+        active: true,
+        want_write: false,
+        in_flight: 0u64,
+        tx_pos: 0u64,
+        batch_start_ns: 0u64,
+        rx: std.bytes.Bytes.with_capacity(65_536u64),
+        rx_pos: 0u64,
+    }
+}
+
+priv fn write_out(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out(std.bytes.of_str(s).view_of()) ?? ()
+}
+
+priv fn find_head_sep(buf: [u8]) -> u64 {
+    let n = buf.len()
+    if n < 4u64 { return n }
+    let cr_v: simd<u8, 32> = std.simd.u8x32.splat('\r')
+    let at: u64 = 0u64
+    while at + 32u64 <= n {
+        let v: simd<u8, 32> = std.simd.u8x32.load(buf, at)
+        let m: u32 = (v == cr_v).bitmask()
+        while m != 0u32 {
+            let bit: u32 = m.trailing_zeros()
+            let pos: u64 = at + bit.to_u64()
+            if pos + 3u64 < n && buf[pos + 1u64] == '\n' && buf[pos + 2u64] == '\r' && buf[pos + 3u64] == '\n' {
+                return pos
+            }
+            m = m & (m - 1u32)
+        }
+        at += 32u64
+    }
+    let last = n - 4u64
+    while at <= last {
+        if buf[at] == '\r' && buf[at + 1u64] == '\n' && buf[at + 2u64] == '\r' && buf[at + 3u64] == '\n' {
+            return at
+        }
+        at += 1u64
+    }
+    n
+}
+
+priv fn parse_u64_ascii(bs: [u8]) -> Option<u64> {
+    let start: u64 = 0u64
+    let end: u64 = bs.len()
+    while start < end && (bs[start] == ' ' || bs[start] == '\t') {
+        start += 1u64
+    }
+    while end > start && (bs[end - 1u64] == ' ' || bs[end - 1u64] == '\t' || bs[end - 1u64] == '\r') {
+        end -= 1u64
+    }
+    if start == end { return .None }
+    let acc: u64 = 0u64
+    for i in start..end {
+        let b = bs[i]
+        if b < '0' || b > '9' { return .None }
+        let d = (b - '0').to_u64()
+        if acc > (std.u64.MAX - d) / 10u64 { return .None }
+        acc = acc * 10u64 + d
+    }
+    .Some(acc)
+}
+
+pub fn parse_one_response(buf: [u8]) -> RespParse {
+    let n = buf.len()
+    if n < 12u64 { return .Incomplete }
+    let sep = find_head_sep(buf)
+    if sep >= n {
+        if n > 131_072u64 { return .Invalid }
+        return .Incomplete
+    }
+    // Status line must start with "HTTP/1.x DDD"
+    if sep < 12u64 { return .Invalid }
+    if buf[0] != 'H' || buf[1] != 'T' || buf[2] != 'T' || buf[3] != 'P' ||
+        buf[4] != '/' || buf[5] != '1' || buf[6] != '.' ||
+        (buf[7] != '0' && buf[7] != '1') || buf[8] != ' ' {
+        return .Invalid
+    }
+    let d0 = buf[9]
+    let d1 = buf[10]
+    let d2 = buf[11]
+    if d0 < '0' || d0 > '9' || d1 < '0' || d1 > '9' || d2 < '0' || d2 > '9' {
+        return .Invalid
+    }
+    let status: u16 = ((d0 - '0').to_u16() * 100u16) + ((d1 - '0').to_u16() * 10u16) + (d2 - '0').to_u16()
+
+    // Scan headers for Content-Length (zero-alloc)
+    let has_cl = false
+    let cl: u64 = 0u64
+    let pos: u64 = 0u64
+    while pos < sep && buf[pos] != '\n' {
+        pos += 1u64
+    }
+    if pos < sep { pos += 1u64 }
+    while pos < sep {
+        let line_start = pos
+        while pos < sep && buf[pos] != '\n' {
+            pos += 1u64
+        }
+        let line_end = pos
+        if line_end > line_start && buf[line_end - 1u64] == '\r' {
+            line_end -= 1u64
+        }
+        let line_len = line_end - line_start
+        if line_len >= 15u64 && std.bytes.eq_ignore_ascii_case(buf, line_start, line_start + 15u64, "content-length:") {
+            let val_slice = buf[(line_start + 15u64)..line_end]
+            match parse_u64_ascii(val_slice) {
+                .Some(v) => {
+                    cl = v
+                    has_cl = true
+                },
+                .None => return .Invalid,
+            }
+        }
+        if pos < sep { pos += 1u64 }
+    }
+
+    let head_end = sep + 4u64
+    if !has_cl {
+        return .Complete {
+            consumed: head_end,
+            head_end: head_end,
+            status: status,
+            content_length: 0u64,
+            has_cl: false,
+        }
+    }
+    let total = head_end + cl
+    if n < total {
+        return .Incomplete
+    }
+    .Complete {
+        consumed: total,
+        head_end: head_end,
+        status: status,
+        content_length: cl,
+        has_cl: true,
+    }
+}
+
+pub fn extract_header_value(head: [u8], name_lower_colon: str) -> Option<str> {
+    let nlen = name_lower_colon.len()
+    let hlen = head.len()
+    let pos: u64 = 0u64
+    while pos < hlen && head[pos] != '\n' {
+        pos += 1u64
+    }
+    if pos < hlen { pos += 1u64 }
+    while pos < hlen {
+        let line_start = pos
+        while pos < hlen && head[pos] != '\n' {
+            pos += 1u64
+        }
+        let line_end = pos
+        if line_end > line_start && head[line_end - 1u64] == '\r' {
+            line_end -= 1u64
+        }
+        if line_end - line_start >= nlen && std.bytes.eq_ignore_ascii_case(head, line_start, line_start + nlen, name_lower_colon) {
+            let vs = line_start + nlen
+            while vs < line_end && (head[vs] == ' ' || head[vs] == '\t') {
+                vs += 1u64
+            }
+            let txt = std.text.from_utf8_slice(head[vs..line_end]) catch { _ => "" }
+            return .Some(txt)
+        }
+        if pos < hlen { pos += 1u64 }
+    }
+    .None
+}
+
+pub fn compute_percentiles(mut samples_ns: Vec<u64>) -> LatencyStats {
+    let n = samples_ns.len()
+    if n == 0u64 {
+        return LatencyStats { p50_us: 0u64, p95_us: 0u64, p99_us: 0u64, count: 0u64 }
+    }
+    std.sort.sort_by_key(mut samples_ns) { x => x }
+    let i50 = (n * 50u64) / 100u64
+    let i95 = (n * 95u64) / 100u64
+    let i99 = (n * 99u64) / 100u64
+    let idx50 = if i50 >= n { n - 1u64 } else { i50 }
+    let idx95 = if i95 >= n { n - 1u64 } else { i95 }
+    let idx99 = if i99 >= n { n - 1u64 } else { i99 }
+    LatencyStats {
+        p50_us: samples_ns[idx50] / 1_000u64,
+        p95_us: samples_ns[idx95] / 1_000u64,
+        p99_us: samples_ns[idx99] / 1_000u64,
+        count: n,
+    }
+}
+
+priv fn push_lat_sample(mut samples: Vec<u64>, mut total_seen: u64, mut stride: u64, val_ns: u64) {
+    total_seen += 1u64
+    if samples.len() < MAX_LAT_SAMPLES {
+        if stride == 1u64 || (total_seen % stride) == 0u64 {
+            samples.push(val_ns)
+        }
+    } else {
+        // Compact by keeping every 2nd sample and doubling stride so memory stays bounded.
+        let write_idx: u64 = 0u64
+        let read_idx: u64 = 0u64
+        while read_idx < samples.len() {
+            samples[write_idx] = samples[read_idx]
+            write_idx += 1u64
+            read_idx += 2u64
+        }
+        while samples.len() > write_idx {
+            let _ = samples.pop() ?? 0u64
+        }
+        stride = stride * 2u64
+        if (total_seen % stride) == 0u64 {
+            samples.push(val_ns)
+        }
+    }
+}
+
+pub fn pad_right(s: str, width: u64) -> str {
+    let n = s.len()
+    if n >= width { return s.clone() }
+    let out = s.clone()
+    for _ in n..width {
+        out.push(" ")
+    }
+    out
+}
+
+pub fn pad_left(s: str, width: u64) -> str {
+    let n = s.len()
+    if n >= width { return s.clone() }
+    let out = ""
+    for _ in n..width {
+        out.push(" ")
+    }
+    out.push(s)
+    out
+}
+
+pub fn fmt_fixed_x10(val_x10: u64) -> str {
+    let whole = val_x10 / 10u64
+    let frac = val_x10 % 10u64
+    "$whole.$frac"
+}
+
+pub fn fmt_fixed_x100(val_x100: u64) -> str {
+    let whole = val_x100 / 100u64
+    let frac = val_x100 % 100u64
+    if frac < 10u64 {
+        "$whole.0$frac"
+    } else {
+        "$whole.$frac"
+    }
+}
+
+pub fn fmt_ratio_x100(val_x100: u64) -> str {
+    "${fmt_fixed_x100(val_x100)}x"
+}
+
+priv fn calc_rate_x10(count: u64, elapsed_ns: u64) -> u64 {
+    if elapsed_ns == 0u64 { return 0u64 }
+    let elapsed_ms = elapsed_ns / 1_000_000u64
+    if elapsed_ms == 0u64 { return 0u64 }
+    // (count * 10000) / elapsed_ms avoids u64 overflow for count up to ~1.8e15
+    if count <= std.u64.MAX / 10_000u64 {
+        (count * 10_000u64) / elapsed_ms
+    } else {
+        (count / elapsed_ms) * 10_000u64
+    }
+}
+
+priv fn calc_mbs_x100(total_bytes: u64, elapsed_ns: u64) -> u64 {
+    if elapsed_ns == 0u64 { return 0u64 }
+    let elapsed_ms = elapsed_ns / 1_000_000u64
+    if elapsed_ms == 0u64 { return 0u64 }
+    // Decimal MB/s * 100 = (total_bytes / 10) / elapsed_ms? Check:
+    // bytes / (elapsed_ms / 1000) / 1_000_000 * 100 = (bytes * 100_000) / (elapsed_ms * 1_000_000) = bytes / (elapsed_ms * 10)
+    // Using 1_048_576 (MiB/s) or 1_000_000 (MB/s): decimal MB/s is exact with zero overflow!
+    total_bytes / (elapsed_ms * 10u64)
+}
+
+priv fn calc_speedup_x100(fast_rps_x10: u64, slow_rps_x10: u64) -> u64 {
+    if slow_rps_x10 == 0u64 { return 0u64 }
+    if fast_rps_x10 <= std.u64.MAX / 100u64 {
+        (fast_rps_x10 * 100u64) / slow_rps_x10
+    } else {
+        (fast_rps_x10 / slow_rps_x10) * 100u64
+    }
+}
+
+priv fn build_pipeline_req(path: str, pipe: u64) -> Vec<u8> {
+    let single = "GET $path HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\n"
+    let b = std.bytes.Bytes.with_capacity(single.len() * pipe)
+    for _ in 0..pipe {
+        b.push_str(single)
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn is_would_block(e: std.sys.IoError) -> bool {
+    e.kind == .WouldBlock
+}
+
+priv fn warmup_single(
+    addr: std.sys.SocketAddr,
+    path: str,
+    expect_cache: str,
+) -> (u64, bool) needs { std.sys.Net } {
+    let req_bytes = build_pipeline_req(path, 1u64)
+    let fd_res: Result<std.os.Fd, std.sys.IoError> = try {
+        .Ok(std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 5i64, nsec: 0i64 }))?)
+    } catch {
+        e => .Err(e),
+    }
+    let .Ok(fd) = fd_res else {
+        return (0u64, false)
+    }
+    defer { std.sys.Net.close(move fd) ?? () }
+
+    let passes: u64 = if expect_cache.is_empty() { 1u64 } else { 2u64 }
+    let buf = std.bytes.Bytes.with_capacity(65_536u64)
+    let last_resp_bytes: u64 = 0u64
+
+    for p in 0..passes {
+        let send_ok: bool = try {
+            std.sys.Net.send(fd, req_bytes.view_of())?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !send_ok { return (0u64, false) }
+
+        buf.clear()
+        let done = false
+        for _step in 0..1000u64 {
+            let rn: Result<u64, std.sys.IoError> = try {
+                .Ok(std.sys.Net.recv_upto(fd, mut buf, 65_536u64)?)
+            } catch {
+                e => .Err(e),
+            }
+            match rn {
+                .Ok(0u64) => break,
+                .Ok(_) => {
+                    match parse_one_response(buf.view_of()) {
+                        .Complete { consumed, head_end, status, content_length: _, has_cl } => {
+                            if status != 200u16 || !has_cl {
+                                return (0u64, false)
+                            }
+                            last_resp_bytes = consumed
+                            if p + 1u64 == passes && !expect_cache.is_empty() {
+                                let head_view = buf.view_range(0u64, head_end)
+                                match extract_header_value(head_view, "x-cache:") {
+                                    .Some(val) => {
+                                        if val != expect_cache {
+                                            return (0u64, false)
+                                        }
+                                    },
+                                    .None => return (0u64, false),
+                                }
+                            }
+                            done = true
+                            break
+                        },
+                        .Incomplete => continue,
+                        .Invalid => return (0u64, false),
+                    }
+                },
+                .Err(_) => return (0u64, false),
+            }
+        }
+        if !done { return (0u64, false) }
+    }
+    (last_resp_bytes, true)
+}
+
+priv fn update_client_interest(
+    mut c: ClientConn,
+    slot: u64,
+    mut poller: std.sys.Poller,
+) -> bool needs { std.sys.Poll } {
+    let need_write = c.tx_pos > 0u64 && c.in_flight > 0u64
+    if need_write && !c.want_write {
+        let rw = std.sys.Interest.of(.Readable).with(.Writable)
+        let ok: bool = try {
+            std.sys.Poll.modify(mut poller, c.raw_fd, std.sys.Token { raw: slot }, rw)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !ok { return false }
+        c.want_write = true
+    } else if !need_write && c.want_write {
+        let ro = std.sys.Interest.of(.Readable)
+        let ok: bool = try {
+            std.sys.Poll.modify(mut poller, c.raw_fd, std.sys.Token { raw: slot }, ro)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !ok { return false }
+        c.want_write = false
+    }
+    true
+}
+
+priv fn try_send_batch(
+    mut c: ClientConn,
+    req_batch: [u8],
+    pipe: u64,
+    now_ns: u64,
+) -> bool needs { std.sys.Net } {
+    let total = req_batch.len()
+    if c.in_flight == 0u64 {
+        c.batch_start_ns = now_ns
+        c.tx_pos = 0u64
+        c.in_flight = pipe
+    }
+    let fd = std.os.from_raw(c.raw_fd)
+    let ok = true
+    while c.tx_pos < total {
+        let rem = req_batch[c.tx_pos..total]
+        let empty: [u8] = []
+        let res: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Net.send_vectored2(fd, rem, empty)?)
+        } catch {
+            e => .Err(e),
+        }
+        match res {
+            .Ok(n) => {
+                if n == 0u64 { break }
+                c.tx_pos += n
+            },
+            .Err(e) => {
+                if is_would_block(e) {
+                    break
+                }
+                ok = false
+                break
+            },
+        }
+    }
+    let _back = std.os.into_raw(move fd)
+    if c.tx_pos >= total {
+        c.tx_pos = 0u64
+    }
+    ok
+}
+
+priv fn close_all_clients(mut conns: Vec<ClientConn>, mut poller: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } {
+    for i in 0..conns.len() {
+        if conns[i].active {
+            let raw = conns[i].raw_fd
+            conns[i].active = false
+            conns[i].raw_fd = -1i32
+            if raw >= 0i32 {
+                std.sys.Poll.deregister(mut poller, raw) ?? ()
+                std.sys.Net.close(std.os.from_raw(raw)) ?? ()
+            }
+        }
+    }
+}
+
+priv fn run_workload(addr: std.sys.SocketAddr, w: BenchWorkload) -> BenchResult needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Stdio,
+} fails { std.sys.IoError } {
+    let (resp_bytes, warm_ok) = warmup_single(addr, w.path, w.expect_cache)
+    if !warm_ok {
+        write_out("  [FAIL] warmup failed for ${w.name} (${w.path})\n")
+        return BenchResult {
+            name: w.name.clone(),
+            conns: w.conns,
+            pipe: w.pipe,
+            ok_count: 0u64,
+            err_count: 1u64,
+            total_bytes: 0u64,
+            resp_bytes: 0u64,
+            elapsed_ns: 1u64,
+            rps_x10: 0u64,
+            mbs_x100: 0u64,
+            p50_us: 0u64,
+            p95_us: 0u64,
+            p99_us: 0u64,
+        }
+    }
+
+    let req_batch = build_pipeline_req(w.path, w.pipe)
+    let poller = std.sys.Poll.open()?
+    defer { std.sys.Poll.close(mut poller) ?? () }
+
+    let conns: Vec<ClientConn> = Vec.with_capacity(w.conns)
+    let timeout = std.os.Timespec { sec: 5i64, nsec: 0i64 }
+    let connect_errs: u64 = 0u64
+    for i in 0..w.conns {
+        let fd_res: Result<std.os.Fd, std.sys.IoError> = try {
+            .Ok(std.sys.Net.connect(addr, .Some(timeout))?)
+        } catch {
+            e => .Err(e),
+        }
+        match fd_res {
+            .Ok(fd) => {
+                let nb_ok: bool = try {
+                    std.sys.Net.set_nonblocking(fd, true)?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false,
+                }
+                if !nb_ok {
+                    std.sys.Net.close(move fd) ?? ()
+                    connect_errs += 1u64
+                    let dead = ClientConn.new(-1i32)
+                    dead.active = false
+                    conns.push(move dead)
+                    continue
+                }
+                let raw = std.os.into_raw(move fd)
+                let tok = std.sys.Token { raw: i }
+                let reg_ok: bool = try {
+                    std.sys.Poll.register(mut poller, raw, tok, std.sys.Interest.of(.Readable))?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false,
+                }
+                if !reg_ok {
+                    std.sys.Net.close(std.os.from_raw(raw)) ?? ()
+                    connect_errs += 1u64
+                    let dead = ClientConn.new(-1i32)
+                    dead.active = false
+                    conns.push(move dead)
+                } else {
+                    conns.push(ClientConn.new(raw))
+                }
+            },
+            .Err(_) => {
+                connect_errs += 1u64
+                let dead = ClientConn.new(-1i32)
+                dead.active = false
+                conns.push(move dead)
+            },
+        }
+    }
+
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(std.sys.POLL_BATCH)
+    let lat_samples: Vec<u64> = Vec.with_capacity(4096u64)
+    let total_lat_seen: u64 = 0u64
+    let lat_stride: u64 = 1u64
+
+    let ok_count: u64 = 0u64
+    let err_count: u64 = connect_errs
+    let total_bytes: u64 = 0u64
+
+    let start_ns = std.sys.Clock.now()
+    let deadline_ns = start_ns + w.duration_ms * 1_000_000u64
+    let drain_deadline_ns = deadline_ns + DRAIN_TIMEOUT_NS
+
+    // Kick off initial pipeline batch on every connection simultaneously.
+    for i in 0..conns.len() {
+        if conns[i].active {
+            if !try_send_batch(mut conns[i], req_batch.view_of(), w.pipe, start_ns) {
+                err_count += 1u64
+                conns[i].active = false
+            } else {
+                let _ = update_client_interest(mut conns[i], i, mut poller)
+            }
+        }
+    }
+
+    while true {
+        let now_ns = std.sys.Clock.now()
+        let active_in_flight: u64 = 0u64
+        for i in 0..conns.len() {
+            if conns[i].active && conns[i].in_flight > 0u64 {
+                active_in_flight += 1u64
+            }
+        }
+        if now_ns >= deadline_ns && active_in_flight == 0u64 {
+            break
+        }
+        if now_ns >= drain_deadline_ns {
+            err_count += active_in_flight
+            break
+        }
+
+        let ev_count: u64 = try {
+            std.sys.Poll.wait(mut poller, mut events, .Some(POLL_WAIT_NS))?
+        } catch {
+            std.sys.IoError { .. } => 0u64,
+        }
+        let loop_ns = std.sys.Clock.now()
+
+        for e_idx in 0..ev_count {
+            let ev = events[e_idx]
+            let slot = ev.token.raw
+            if slot >= conns.len() || !conns[slot].active {
+                continue
+            }
+            let c_dead = false
+
+            if ev.writable && conns[slot].tx_pos > 0u64 && conns[slot].in_flight > 0u64 {
+                if !try_send_batch(mut conns[slot], req_batch.view_of(), w.pipe, loop_ns) {
+                    err_count += 1u64
+                    c_dead = true
+                }
+            }
+
+            if !c_dead && ev.readable {
+                let fd = std.os.from_raw(conns[slot].raw_fd)
+                while true {
+                    let rn: Result<u64, std.sys.IoError> = try {
+                        .Ok(std.sys.Net.recv_upto(fd, mut conns[slot].rx, CLIENT_READ_BUDGET)?)
+                    } catch {
+                        e => .Err(e),
+                    }
+                    match rn {
+                        .Ok(0u64) => {
+                            if conns[slot].in_flight > 0u64 {
+                                err_count += conns[slot].in_flight
+                            }
+                            c_dead = true
+                            break
+                        },
+                        .Ok(n) => {
+                            if n < CLIENT_READ_BUDGET {
+                                break
+                            }
+                        },
+                        .Err(e) => {
+                            if is_would_block(e) {
+                                break
+                            }
+                            err_count += 1u64
+                            c_dead = true
+                            break
+                        },
+                    }
+                }
+                let _back = std.os.into_raw(move fd)
+
+                // Parse and verify every completed HTTP/1.1 response in buffer.
+                while !c_dead && conns[slot].rx_pos < conns[slot].rx.len() {
+                    let total_rx = conns[slot].rx.len()
+                    let view = conns[slot].rx.view_range(conns[slot].rx_pos, total_rx)
+                    match parse_one_response(view) {
+                        .Incomplete => break,
+                        .Invalid => {
+                            err_count += 1u64
+                            c_dead = true
+                            break
+                        },
+                        .Complete { consumed, head_end: _, status, content_length: _, has_cl } => {
+                            conns[slot].rx_pos += consumed
+                            total_bytes += consumed
+                            if status == 200u16 && has_cl {
+                                ok_count += 1u64
+                            } else {
+                                err_count += 1u64
+                            }
+                            if conns[slot].in_flight > 0u64 {
+                                conns[slot].in_flight -= 1u64
+                            }
+                            let lat_ns = if loop_ns > conns[slot].batch_start_ns {
+                                loop_ns - conns[slot].batch_start_ns
+                            } else {
+                                0u64
+                            }
+                            push_lat_sample(mut lat_samples, mut total_lat_seen, mut lat_stride, lat_ns)
+                        },
+                    }
+                }
+
+                if conns[slot].rx_pos >= conns[slot].rx.len() {
+                    conns[slot].rx.clear()
+                    conns[slot].rx_pos = 0u64
+                } else if conns[slot].rx_pos >= 65_536u64 {
+                    conns[slot].rx.consume(conns[slot].rx_pos)
+                    conns[slot].rx_pos = 0u64
+                }
+            }
+
+            if !c_dead && conns[slot].in_flight == 0u64 && loop_ns < deadline_ns {
+                if !try_send_batch(mut conns[slot], req_batch.view_of(), w.pipe, loop_ns) {
+                    err_count += 1u64
+                    c_dead = true
+                }
+            }
+
+            if !c_dead && ev.error && !ev.readable && !ev.writable {
+                err_count += 1u64
+                c_dead = true
+            }
+
+            if c_dead {
+                let raw = conns[slot].raw_fd
+                conns[slot].active = false
+                conns[slot].raw_fd = -1i32
+                if raw >= 0i32 {
+                    std.sys.Poll.deregister(mut poller, raw) ?? ()
+                    std.sys.Net.close(std.os.from_raw(raw)) ?? ()
+                }
+            } else {
+                let ok_i = update_client_interest(mut conns[slot], slot, mut poller)
+                if !ok_i {
+                    let raw = conns[slot].raw_fd
+                    conns[slot].active = false
+                    conns[slot].raw_fd = -1i32
+                    if raw >= 0i32 {
+                        std.sys.Poll.deregister(mut poller, raw) ?? ()
+                        std.sys.Net.close(std.os.from_raw(raw)) ?? ()
+                    }
+                }
+            }
+        }
+    }
+
+    let end_ns = std.sys.Clock.now()
+    close_all_clients(mut conns, mut poller)
+
+    let elapsed_ns = if end_ns > start_ns { end_ns - start_ns } else { 1u64 }
+    let lstats = compute_percentiles(mut lat_samples)
+    BenchResult {
+        name: w.name.clone(),
+        conns: w.conns,
+        pipe: w.pipe,
+        ok_count: ok_count,
+        err_count: err_count,
+        total_bytes: total_bytes,
+        resp_bytes: resp_bytes,
+        elapsed_ns: elapsed_ns,
+        rps_x10: calc_rate_x10(ok_count, elapsed_ns),
+        mbs_x100: calc_mbs_x100(total_bytes, elapsed_ns),
+        p50_us: lstats.p50_us,
+        p95_us: lstats.p95_us,
+        p99_us: lstats.p99_us,
+    }
+}
+
+priv fn print_row(r: BenchResult) needs { std.sys.Stdio } {
+    let col_name = pad_right(r.name, 34u64)
+    let col_c = pad_left("${r.conns}", 5u64)
+    let col_p = pad_left("${r.pipe}", 4u64)
+    let col_rps = pad_left(fmt_fixed_x10(r.rps_x10), 11u64)
+    let col_mbs = pad_left(fmt_fixed_x100(r.mbs_x100), 9u64)
+    let col_p50 = pad_left("${r.p50_us}", 8u64)
+    let col_p95 = pad_left("${r.p95_us}", 8u64)
+    let col_p99 = pad_left("${r.p99_us}", 8u64)
+    let col_ok = pad_left("${r.ok_count}", 9u64)
+    let col_err = pad_left("${r.err_count}", 5u64)
+    write_out("$col_name $col_c $col_p $col_rps $col_mbs $col_p50 $col_p95 $col_p99 $col_ok $col_err\n")
+}
+
+priv fn run_all_benchmarks(port: u16, commit_oid_hex: str) -> Vec<BenchResult> needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Stdio,
+} fails { std.sys.IoError } {
+    let addr = std.sys.SocketAddr.localhost(port)
+    let workloads: Vec<BenchWorkload> = []
+    workloads.push(BenchWorkload {
+        name: "1. Cold SSR Repo Tree+README",
+        path: "/blood/hello?nocache=1",
+        conns: 8u64,
+        pipe: 1u64,
+        duration_ms: COLD_DURATION_MS,
+        expect_cache: "",
+    })
+    workloads.push(BenchWorkload {
+        name: "2. Warm ISG Repo Tree+README",
+        path: "/blood/hello",
+        conns: 16u64,
+        pipe: 1u64,
+        duration_ms: WARM_DURATION_MS,
+        expect_cache: "HIT-ISG",
+    })
+    workloads.push(BenchWorkload {
+        name: "3. Warm ISG Repo Tree Pipe=16",
+        path: "/blood/hello",
+        conns: 16u64,
+        pipe: 16u64,
+        duration_ms: WARM_DURATION_MS,
+        expect_cache: "HIT-ISG",
+    })
+    workloads.push(BenchWorkload {
+        name: "4. Cold SSR Highlighted Blob",
+        path: "/blood/hello/blob/main/src/main.blood?nocache=1",
+        conns: 8u64,
+        pipe: 1u64,
+        duration_ms: COLD_DURATION_MS,
+        expect_cache: "",
+    })
+    workloads.push(BenchWorkload {
+        name: "5. Warm ISG Highlighted Blob",
+        path: "/blood/hello/blob/main/src/main.blood",
+        conns: 16u64,
+        pipe: 16u64,
+        duration_ms: WARM_DURATION_MS,
+        expect_cache: "HIT-ISG",
+    })
+    workloads.push(BenchWorkload {
+        name: "6. Cold SSR Commit Diff (Myers)",
+        path: "/blood/hello/commit/$commit_oid_hex?nocache=1",
+        conns: 8u64,
+        pipe: 1u64,
+        duration_ms: COLD_DURATION_MS,
+        expect_cache: "",
+    })
+    workloads.push(BenchWorkload {
+        name: "7. Warm Immutable Commit Diff",
+        path: "/blood/hello/commit/$commit_oid_hex",
+        conns: 16u64,
+        pipe: 16u64,
+        duration_ms: WARM_DURATION_MS,
+        expect_cache: "HIT-IMMUTABLE",
+    })
+    workloads.push(BenchWorkload {
+        name: "8. Static Zero-Copy /api/health",
+        path: "/api/health",
+        conns: 16u64,
+        pipe: 16u64,
+        duration_ms: WARM_DURATION_MS,
+        expect_cache: "BYPASS",
+    })
+
+    let results: Vec<BenchResult> = Vec.with_capacity(workloads.len())
+    for i in 0..workloads.len() {
+        let w = workloads[i]
+        write_out("Running ${w.name} (${w.conns}c, pipe=${w.pipe}, ${w.duration_ms}ms)...\n")
+        let res = run_workload(addr, w)?
+        results.push(res)
+    }
+    results
+}
+
+priv fn bind_loopback_shards(shards: u64) -> (u16, Vec<i32>) needs { std.sys.Net } fails { std.sys.IoError } {
+    let opts = std.sys.ListenOptions {
+        reuse_addr: true,
+        reuse_port: true,
+        backlog: 4096i32,
+    }
+    let first_fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), opts)?
+    let port: u16 = try {
+        std.sys.Net.local_port(first_fd)?
+    } catch {
+        e => {
+            std.sys.Net.close(move first_fd) ?? ()
+            fail e
+        },
+    }
+    let fds: Vec<i32> = Vec.with_capacity(shards)
+    fds.push(std.os.into_raw(move first_fd))
+
+    let shard_addr = std.sys.SocketAddr.localhost(port)
+    for _i in 1..shards {
+        let fd = try {
+            std.sys.Net.listen(shard_addr, opts)?
+        } catch {
+            e => {
+                for j in 0..fds.len() {
+                    std.sys.Net.close(std.os.from_raw(fds[j])) ?? ()
+                }
+                fail e
+            },
+        }
+        fds.push(std.os.into_raw(move fd))
+    }
+    (port, fds)
+}
+
+pub fn main() -> u8 {
+    let ok: bool = try {
+        provide { std.sys.Host, std.tasks.PoolTasks } {
+            let start_ns = std.sys.Clock.now()
+            let now_ms = start_ns / 1_000_000u64
+
+            // Clean temp data directory
+            std.sys.Fs.remove_tree(BENCH_DATA_DIR) ?? ()
+            std.sys.Fs.make_dir_all(BENCH_DATA_DIR)?
+
+            let raw_store = forge.db.ForgeStore.memory(0x736f6d6570736575u64, 0x646f72616e646f6du64)
+            let store = std.sync.Shared.new_mutex(move raw_store)
+            defer std.sync.Shared.release_mutex(move store)
+
+            let cache = forge.cache_new(
+                CACHE_MAX_ENTRIES,
+                CACHE_MAX_BYTES,
+                0x6c7967656e657261u64,
+                0x7465646279746573u64,
+            )
+            defer std.sync.Shared.release_mutex(move cache)
+
+            let head_oid = forge.seed_demo_repo_shared(BENCH_DATA_DIR, store, now_ms)?
+            let commit_oid_hex = head_oid.to_hex()
+
+            let (port, raw_listeners) = bind_loopback_shards(SERVER_SHARDS)?
+            let base_url = "http://127.0.0.1:$port"
+            let cfg_shared = std.sync.Shared.new<forge.ForgeConfig>(
+                forge.ForgeConfig.new(BENCH_DATA_DIR, base_url, start_ns)
+            )
+            defer std.sync.Shared.release<forge.ForgeConfig>(move cfg_shared)
+
+            let metrics = forge.http.LiveMetrics.new_shared(start_ns)
+            defer forge.http.LiveMetrics.release_shared(move metrics)
+
+            let stop_flag = std.sync.Shared.new_atomic<u64>(0u64)
+            defer std.sync.Shared.release_atomic<u64>(move stop_flag)
+
+            let srv_cfg = forge.http.ServerConfig {
+                port: port,
+                shards: SERVER_SHARDS,
+                backlog: 4096i32,
+                max_conns_per_shard: 4096u64,
+                read_buf_size: 16_384u64,
+                max_body_bytes: forge.http.DEFAULT_MAX_BODY_BYTES,
+            }
+
+            write_out("============================================================================================================\n")
+            write_out("BloodGit Forge Benchmark Suite (pure Blood, zero unsafe)\n")
+            write_out("  Server : $base_url ($SERVER_SHARDS SO_REUSEPORT shards)\n")
+            write_out("  Repo   : blood/hello (HEAD $commit_oid_hex)\n")
+            write_out("  Data   : $BENCH_DATA_DIR\n")
+            write_out("============================================================================================================\n")
+
+            let bench_err: Option<std.sys.IoError> = .None
+            let results: Vec<BenchResult> = []
+            provide {
+                forge.http.Metrics.Live(metrics),
+                forge.ForgeApp(cfg_shared, store, cache),
+            } {
+                scope {
+                    let shard_tasks: Vec<std.tasks.Task<(), std.sys.IoError>> = Vec.new_linear<std.tasks.Task<(), std.sys.IoError>>()
+                    for i in 0..raw_listeners.len() {
+                        let lraw = raw_listeners[i]
+                        let t: std.tasks.Task<(), std.sys.IoError> = fork {
+                            let s_stop = stop_flag.share()
+                            defer std.sync.Shared.release_atomic<u64>(move s_stop)
+                            let lfd = std.os.from_raw(lraw)
+                            forge.http.serve_loop_on(move lfd, s_stop, srv_cfg)?
+                        }
+                        shard_tasks.push_linear(move t)
+                    }
+
+                    std.sys.Clock.sleep(std.time.millis(25i64))
+                    let run_res: Result<Vec<BenchResult>, std.sys.IoError> = try {
+                        .Ok(run_all_benchmarks(port, commit_oid_hex)?)
+                    } catch {
+                        e => .Err(e),
+                    }
+                    match run_res {
+                        .Ok(r) => { results = r },
+                        .Err(e) => { bench_err = .Some(e) },
+                    }
+
+                    // Allow shards to finish accounting final socket closes.
+                    std.sys.Clock.sleep(std.time.millis(30i64))
+                    std.sync.Shared.with(stop_flag) { a => a.store(1u64, .Release) }
+                    for t in move shard_tasks {
+                        let _ = std.tasks.Task.join(move t)
+                    }
+                }
+            }
+            if bench_err is .Some(e) {
+                std.sys.Fs.remove_tree(BENCH_DATA_DIR) ?? ()
+                fail e
+            }
+
+            let cstats = forge.cache_stats(cache)
+            let end_ns = std.sys.Clock.now()
+            let uptime_ms = if end_ns > start_ns { (end_ns - start_ns) / 1_000_000u64 } else { 0u64 }
+            let hstats = forge.http.LiveMetrics.snapshot_shared(metrics, uptime_ms)
+
+            write_out("\n------------------------------------------------------------------------------------------------------------\n")
+            write_out("${pad_right("Workload", 34u64)} ${pad_left("Conns", 5u64)} ${pad_left("Pipe", 4u64)} ${pad_left("Req/s", 11u64)} ${pad_left("MB/s", 9u64)} ${pad_left("p50 us", 8u64)} ${pad_left("p95 us", 8u64)} ${pad_left("p99 us", 8u64)} ${pad_left("200 OK", 9u64)} ${pad_left("Err", 5u64)}\n")
+            write_out("------------------------------------------------------------------------------------------------------------\n")
+            for i in 0..results.len() {
+                print_row(results[i])
+            }
+            write_out("------------------------------------------------------------------------------------------------------------\n")
+            write_out("Note: MB/s = decimal MB/s (1,000,000 B/s). Latency = RTT for pipe=1, response completion from batch send for pipe>1.\n")
+
+            write_out("\nResponse wire sizes (from verified warmup):\n")
+            for i in 0..results.len() {
+                write_out("  ${pad_right(results[i].name, 34u64)} ${results[i].resp_bytes} bytes\n")
+            }
+
+            if results.len() == 8u64 {
+                let s_isg1 = calc_speedup_x100(results[1].rps_x10, results[0].rps_x10)
+                let s_isg16 = calc_speedup_x100(results[2].rps_x10, results[0].rps_x10)
+                let s_blob = calc_speedup_x100(results[4].rps_x10, results[3].rps_x10)
+                let s_diff = calc_speedup_x100(results[6].rps_x10, results[5].rps_x10)
+                write_out("\nSpeedup Ratios:\n")
+                write_out("  Warm ISG (pipe=1) vs Cold SSR [Repo Tree]    : ${fmt_ratio_x100(s_isg1)}\n")
+                write_out("  Warm ISG (pipe=16) vs Cold SSR [Repo Tree]   : ${fmt_ratio_x100(s_isg16)}\n")
+                write_out("  Warm ISG (pipe=16) vs Cold SSR [Blob]        : ${fmt_ratio_x100(s_blob)}\n")
+                write_out("  Warm Immutable (pipe=16) vs Cold SSR [Diff]  : ${fmt_ratio_x100(s_diff)}\n")
+            }
+
+            write_out("\nLive CacheStats:\n")
+            write_out("  hits=${cstats.hits} misses=${cstats.misses} isg_hits=${cstats.isg_hits} immutable_hits=${cstats.immutable_hits} stale_hits=${cstats.stale_hits} entries=${cstats.entries} bytes_cached=${cstats.bytes_cached}\n")
+            write_out("\nLive Server StatsSnapshot:\n")
+            write_out("  total_requests=${hstats.total_requests} fast_path_hits=${hstats.fast_path_hits} pipelined_batches=${hstats.pipelined_batches} bytes_recv=${hstats.bytes_recv} bytes_sent=${hstats.bytes_sent} active_conns=${hstats.active_conns} uptime_ms=${hstats.uptime_ms}\n")
+
+            std.sys.Fs.remove_tree(BENCH_DATA_DIR) ?? ()
+            true
+        }
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if ok { 0u8 } else { 1u8 }
+}

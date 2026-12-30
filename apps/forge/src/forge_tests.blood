@@ -1,0 +1,756 @@
+namespace forge
+
+priv fn resp_body_str(r: forge.http.Response) -> str {
+    if r.prebuilt_wire is .Some(wire) {
+        let s = std.text.from_utf8_slice(wire.view_of()) catch { _ => "" }
+        let sep = s.find("\r\n\r\n") catch { NotFound { .. } => return s }
+        return s[(sep + 4)..s.len()].clone()
+    }
+    std.text.from_utf8_slice(r.body.view_of()) catch { _ => "" }
+}
+
+priv fn resp_has_header(r: forge.http.Response, name: str, value: str) -> bool {
+    if r.prebuilt_wire is .Some(wire) {
+        let s = std.text.from_utf8_slice(wire.view_of()) catch { _ => return false }
+        let sep = s.find("\r\n\r\n") catch { NotFound { .. } => s.len() }
+        let head = s[0..sep]
+        return head.contains("$name: $value")
+    }
+    for i in 0..r.extra_headers.len() {
+        let h = r.extra_headers[i]
+        if h.name == name && h.value == value {
+            return true
+        }
+    }
+    false
+}
+
+priv fn resp_status(r: forge.http.Response) -> u16 {
+    if r.prebuilt_wire is .Some(wire) {
+        let s = std.text.from_utf8_slice(wire.view_of()) catch { _ => return 0u16 }
+        if s.starts_with("HTTP/1.1 200") { return 200u16 }
+        if s.starts_with("HTTP/1.1 404") { return 404u16 }
+        return 0u16
+    }
+    r.status
+}
+
+priv fn build_upload_pack_body(want: git.core.Oid) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    git.wire.pkt_str("want ${want.to_hex()}\n", mut out)
+    git.wire.pkt_flush(mut out)
+    git.wire.pkt_str("done\n", mut out)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn build_receive_pack_body(
+    old_oid: git.core.Oid,
+    new_oid: git.core.Oid,
+    refname: str,
+    pack: [u8],
+) -> Vec<u8> {
+    let cmd = std.bytes.Bytes.new()
+    cmd.push_str(old_oid.to_hex())
+    cmd.push_byte(' ')
+    cmd.push_str(new_oid.to_hex())
+    cmd.push_byte(' ')
+    cmd.push_str(refname)
+    cmd.push_byte(0u8)
+    cmd.push_str("report-status")
+    cmd.push_byte('\n')
+
+    let out = std.bytes.Bytes.new()
+    git.wire.pkt_line(cmd.view_of(), mut out)
+    git.wire.pkt_flush(mut out)
+    out.push_bytes(pack)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn make_test_commit(data_dir: str, parent: git.core.Oid, readme: str) -> (git.core.Oid, Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let tmp_dir = std.path.join(data_dir, "tmp_client.git")
+    let r = git.odb.Repo.init_bare(tmp_dir)?
+    let files: Vec<(str, Vec<u8>)> = []
+    files.push(("README.md", std.bytes.of_str(readme)))
+    let tree_oid = r.write_tree_from_files(files.view_of())?
+    let parents: Vec<git.core.Oid> = []
+    parents.push(parent)
+    let sig = git.core.Signature {
+        name: "Push Tester",
+        email: "push@bloodgit.dev",
+        timestamp: 1766470000i64,
+        tz: "+0000",
+    }
+    let commit = git.core.Commit {
+        tree: tree_oid,
+        parents: parents,
+        author: sig.clone(),
+        committer: sig,
+        message: "Push update via Smart HTTP\n",
+    }
+    let c_bytes = git.core.encode_commit(commit)
+    let c_oid = r.write_object(.Commit, c_bytes.view_of())?
+    let wants: Vec<git.core.Oid> = []
+    wants.push(c_oid)
+    let haves: Vec<git.core.Oid> = []
+    haves.push(parent)
+    let entries = r.collect_reachable(wants.view_of(), haves.view_of())?
+    let pack = git.core.build_packfile(entries.view_of())
+    (c_oid, pack)
+}
+
+test "seed_demo_repo is idempotent and populates metadata" {
+    try {
+        provide { std.sys.MemFs(), std.sys.Clock.Fixed } {
+            let store = forge.db.SharedForgeStore.new(forge.db.ForgeStore.memory(1u64, 2u64))
+            defer forge.db.SharedForgeStore.release(move store)
+            let oid1 = seed_demo_repo("/data", store, 1000u64)?
+            let oid2 = seed_demo_repo("/data", store, 2000u64)?
+            assert oid1 == oid2
+            let .Some(rec) = store.get_repo("blood", "hello") else {
+                assert false
+                return
+            }
+            assert rec.stars == 42u64
+            assert rec.open_issues == 2u64
+            assert rec.open_prs == 1u64
+            let r = git.odb.Repo.open("/data/repos/blood/hello.git")?
+            let diff = r.diff_commit(oid1) catch { _ => [] }
+            assert diff.len() == 3u64
+        }
+    } catch {
+        std.sys.IoError { .. } => assert false,
+    }
+}
+
+test "SSR pages, ISG cache hits, immutable commit cache, and nocache bypass" {
+    try {
+        provide { std.sys.MemFs(), std.sys.Clock.Fixed, forge.http.Metrics.None } {
+            let store = std.sync.Shared.new_mutex(forge.db.ForgeStore.memory(3u64, 4u64))
+            defer std.sync.Shared.release_mutex(move store)
+            let cache = cache_new(128u64, 16_777_216u64, 5u64, 6u64)
+            defer std.sync.Shared.release_mutex(move cache)
+            let head_oid = seed_demo_repo_shared("/forge", store, 1000u64)?
+            let cfg = std.sync.Shared.new<ForgeConfig>(ForgeConfig.new("/forge", "http://127.0.0.1:8080", 0u64))
+            defer std.sync.Shared.release<ForgeConfig>(move cfg)
+
+            provide { ForgeApp(cfg, store, cache) } {
+                // Static immutable assets
+                let css = forge.http.test_get("/style.css")
+                assert resp_status(css) == 200u16
+                assert resp_has_header(css, "X-Cache", "HIT-IMMUTABLE")
+
+                let health = forge.http.test_get("/api/health")
+                assert resp_status(health) == 200u16
+                assert resp_body_str(health).contains("\"ok\"")
+
+                // Explore: 1st MISS -> 2nd HIT-ISG
+                let home1 = forge.http.test_get("/")
+                assert resp_status(home1) == 200u16
+                assert resp_has_header(home1, "X-Cache", "MISS")
+                assert resp_body_str(home1).contains("blood")
+
+                let home2 = forge.http.test_get("/")
+                assert resp_status(home2) == 200u16
+                assert resp_has_header(home2, "X-Cache", "HIT-ISG")
+
+                // ?nocache=1 bypasses ISG
+                let home_nc = forge.http.test_get("/?nocache=1")
+                assert resp_status(home_nc) == 200u16
+                assert resp_has_header(home_nc, "X-Cache", "MISS")
+
+                // Repo tree, subtree, blob, raw, commits, issues, pulls
+                let tree1 = forge.http.test_get("/blood/hello")
+                assert resp_status(tree1) == 200u16
+                assert resp_has_header(tree1, "X-Cache", "MISS")
+                assert resp_body_str(tree1).contains("README.md")
+                let tree2 = forge.http.test_get("/blood/hello")
+                assert resp_has_header(tree2, "X-Cache", "HIT-ISG")
+
+                let sub = forge.http.test_get("/blood/hello/tree/main/src")
+                assert resp_status(sub) == 200u16
+                assert resp_body_str(sub).contains("engine.blood")
+
+                let blob = forge.http.test_get("/blood/hello/blob/main/src/main.blood")
+                assert resp_status(blob) == 200u16
+                assert resp_body_str(blob).contains("greet")
+
+                let raw = forge.http.test_get("/blood/hello/raw/main/src/main.blood")
+                assert resp_status(raw) == 200u16
+                assert resp_body_str(raw).contains("namespace hello")
+
+                let commits = forge.http.test_get("/blood/hello/commits/main")
+                assert resp_status(commits) == 200u16
+                assert resp_body_str(commits).contains("Engine module")
+
+                // Commit diff: 1st MISS -> 2nd HIT-IMMUTABLE
+                let diff_path = "/blood/hello/commit/${head_oid.to_hex()}"
+                let diff1 = forge.http.test_get(diff_path)
+                assert resp_status(diff1) == 200u16
+                assert resp_has_header(diff1, "X-Cache", "MISS")
+                assert resp_body_str(diff1).contains("src/engine.blood")
+
+                let diff2 = forge.http.test_get(diff_path)
+                assert resp_status(diff2) == 200u16
+                assert resp_has_header(diff2, "X-Cache", "HIT-IMMUTABLE")
+
+                let issues = forge.http.test_get("/blood/hello/issues")
+                assert resp_status(issues) == 200u16
+                assert resp_body_str(issues).contains("pipelining benchmark")
+
+                let pulls = forge.http.test_get("/blood/hello/pulls")
+                assert resp_status(pulls) == 200u16
+                assert resp_body_str(pulls).contains("Add Packfile v2")
+
+                // Stats endpoint
+                let stats = forge.http.test_get("/api/v1/stats")
+                assert resp_status(stats) == 200u16
+                assert resp_body_str(stats).contains("\"immutable_hits\":1")
+                assert resp_body_str(stats).contains("\"isg_hits\":2")
+
+                // Path traversal rejected
+                let bad = forge.http.test_get("/blood/../etc/passwd")
+                assert resp_status(bad) == 404u16
+            }
+        }
+    } catch {
+        std.sys.IoError { .. } => assert false,
+    }
+}
+
+test "REST API creates repos, stars, issues, pulls and invalidates ISG" {
+    try {
+        provide { std.sys.MemFs(), std.sys.Clock.Fixed, forge.http.Metrics.None } {
+            let store = std.sync.Shared.new_mutex(forge.db.ForgeStore.memory(7u64, 8u64))
+            defer std.sync.Shared.release_mutex(move store)
+            let cache = cache_new(128u64, 16_777_216u64, 9u64, 10u64)
+            defer std.sync.Shared.release_mutex(move cache)
+            let _ = seed_demo_repo_shared("/forge", store, 1000u64)?
+            let cfg = std.sync.Shared.new<ForgeConfig>(ForgeConfig.new("/forge", "http://127.0.0.1:8080", 0u64))
+            defer std.sync.Shared.release<ForgeConfig>(move cfg)
+
+            provide { ForgeApp(cfg, store, cache) } {
+                let r1 = forge.http.test_post_json(
+                    "/api/v1/repos",
+                    "{\"owner\":\"demo\",\"name\":\"spark\",\"description\":\"Fast lib\",\"default_branch\":\"main\"}",
+                )
+                assert r1.status == 201u16
+
+                let repos = forge.http.test_get("/api/v1/repos")
+                assert repos.status == 200u16
+                assert resp_body_str(repos).contains("spark")
+
+                let star = forge.http.test_post_json("/api/v1/repos/demo/spark/star", "{}")
+                assert star.status == 200u16
+                assert resp_body_str(star).contains("\"stars\":1")
+
+                let iss = forge.http.test_post_json(
+                    "/api/v1/repos/demo/spark/issues",
+                    "{\"title\":\"First issue\",\"body\":\"Details\",\"author\":\"alice\"}",
+                )
+                assert iss.status == 201u16
+                let iss_list = forge.http.test_get("/api/v1/repos/demo/spark/issues")
+                assert resp_body_str(iss_list).contains("First issue")
+
+                let pr = forge.http.test_post_json(
+                    "/api/v1/repos/demo/spark/pulls",
+                    "{\"title\":\"Add tests\",\"body\":\"WIP\",\"author\":\"bob\",\"source_branch\":\"tests\",\"target_branch\":\"main\"}",
+                )
+                assert pr.status == 201u16
+                let pr_list = forge.http.test_get("/api/v1/repos/demo/spark/pulls")
+                assert resp_body_str(pr_list).contains("Add tests")
+            }
+            assert cache_stats(cache).invalidations >= 5u64
+        }
+    } catch {
+        std.sys.IoError { .. } => assert false,
+    }
+}
+
+test "Smart HTTP clone upload-pack and push receive-pack invalidate ISG" {
+    try {
+        provide { std.sys.MemFs(), std.sys.Clock.Fixed, forge.http.Metrics.None } {
+            let store = std.sync.Shared.new_mutex(forge.db.ForgeStore.memory(11u64, 12u64))
+            defer std.sync.Shared.release_mutex(move store)
+            let cache = cache_new(128u64, 16_777_216u64, 13u64, 14u64)
+            defer std.sync.Shared.release_mutex(move cache)
+            let head_oid = seed_demo_repo_shared("/forge", store, 1000u64)?
+            let cfg = std.sync.Shared.new<ForgeConfig>(ForgeConfig.new("/forge", "http://127.0.0.1:8080", 0u64))
+            defer std.sync.Shared.release<ForgeConfig>(move cfg)
+
+            provide { ForgeApp(cfg, store, cache) } {
+                // Warm ISG cache for /blood/hello
+                let warm1 = forge.http.test_get("/blood/hello")
+                assert resp_has_header(warm1, "X-Cache", "MISS")
+                let warm2 = forge.http.test_get("/blood/hello")
+                assert resp_has_header(warm2, "X-Cache", "HIT-ISG")
+
+                // 1. info/refs?service=git-upload-pack
+                let adv = forge.http.test_get("/blood/hello.git/info/refs?service=git-upload-pack")
+                assert adv.status == 200u16
+                assert resp_body_str(adv).contains("service=git-upload-pack")
+                assert resp_body_str(adv).contains(head_oid.to_hex())
+
+                // 2. POST git-upload-pack -> valid PACKv2 payload
+                let up_req = build_upload_pack_body(head_oid)
+                let up_resp = forge.http.test_post(
+                    "/blood/hello.git/git-upload-pack",
+                    "application/x-git-upload-pack-request",
+                    up_req,
+                )
+                assert up_resp.status == 200u16
+                let up_bs = up_resp.body.view_of()
+                // Skip pkt-line "0008NAK\n" (8 bytes)
+                assert up_bs.len() > 40u64
+                let pack_objs = git.core.parse_packfile(up_bs[8..up_bs.len()]) catch { _ => [] }
+                assert pack_objs.len() >= 5u64
+
+                // 3. POST git-receive-pack pushing Commit 3
+                let (c3_oid, c3_pack) = make_test_commit(
+                    "/client",
+                    head_oid,
+                    "# pushed!\n\nFresh content delivered via Smart HTTP receive-pack.\n",
+                ) catch { _ => {
+                    let empty_pack: Vec<u8> = []
+                    (git.core.Oid.zero(), empty_pack)
+                } }
+                assert !c3_oid.is_zero()
+
+                let rc_req = build_receive_pack_body(head_oid, c3_oid, "refs/heads/main", c3_pack.view_of())
+                let rc_resp = forge.http.test_post(
+                    "/blood/hello.git/git-receive-pack",
+                    "application/x-git-receive-pack-request",
+                    rc_req,
+                )
+                assert rc_resp.status == 200u16
+                assert resp_body_str(rc_resp).contains("unpack ok")
+                assert resp_body_str(rc_resp).contains("ok refs/heads/main")
+
+                // Verify ISG cache was invalidated and serves Commit 3!
+                assert cache_stats(cache).invalidations >= 1u64
+                assert cache_repo_gen(cache, "blood/hello") >= 1u64
+
+                let after_push = forge.http.test_get("/blood/hello")
+                assert resp_status(after_push) == 200u16
+                assert resp_has_header(after_push, "X-Cache", "MISS")
+                assert resp_body_str(after_push).contains("pushed!")
+                assert resp_body_str(after_push).contains(c3_oid.short_hex())
+            }
+        }
+    } catch {
+        std.sys.IoError { .. } => assert false,
+    }
+}
+
+priv fn post_form(path: str, body: str) -> forge.http.Response needs { forge.http.App } {
+    forge.http.test_post(path, "application/x-www-form-urlencoded", std.bytes.of_str(body))
+}
+
+priv fn resp_location(r: forge.http.Response) -> str {
+    for i in 0..r.extra_headers.len() {
+        let h = r.extra_headers[i]
+        if h.name == "Location" {
+            return h.value.clone()
+        }
+    }
+    ""
+}
+
+test "Organizations, Users, and form creation flows work end-to-end" {
+    try {
+        provide { std.sys.MemFs(), std.sys.Clock.Fixed, forge.http.Metrics.None } {
+            let store = std.sync.Shared.new_mutex(forge.db.ForgeStore.memory(21u64, 22u64))
+            defer std.sync.Shared.release_mutex(move store)
+            let cache = cache_new(128u64, 16_777_216u64, 23u64, 24u64)
+            defer std.sync.Shared.release_mutex(move cache)
+            let _ = seed_demo_repo_shared("/forge", store, 1000u64)?
+            let cfg = std.sync.Shared.new<ForgeConfig>(ForgeConfig.new("/forge", "http://127.0.0.1:8080", 0u64))
+            defer std.sync.Shared.release<ForgeConfig>(move cfg)
+
+            provide { ForgeApp(cfg, store, cache) } {
+                // Orgs directory lists both seeded orgs
+                let orgs = forge.http.test_get("/orgs")
+                assert resp_status(orgs) == 200u16
+                assert resp_body_str(orgs).contains("Blood Language Core")
+                assert resp_body_str(orgs).contains("Acme Systems")
+
+                // Org profile tabs
+                let org_repos = forge.http.test_get("/orgs/blood?tab=repos")
+                assert resp_status(org_repos) == 200u16
+                assert resp_body_str(org_repos).contains("hello")
+
+                let org_people = forge.http.test_get("/orgs/blood?tab=people")
+                assert resp_status(org_people) == 200u16
+                assert resp_body_str(org_people).contains("alice")
+                assert resp_body_str(org_people).contains("carol")
+
+                let org_teams = forge.http.test_get("/orgs/blood?tab=teams")
+                assert resp_status(org_teams) == 200u16
+                assert resp_body_str(org_teams).contains("Core Engine")
+                assert resp_body_str(org_teams).contains("Forge UI")
+
+                // /:owner resolves both orgs and users
+                let blood_owner = forge.http.test_get("/blood")
+                assert resp_status(blood_owner) == 200u16
+                assert resp_body_str(blood_owner).contains("Blood Language Core")
+
+                let alice_owner = forge.http.test_get("/alice")
+                assert resp_status(alice_owner) == 200u16
+                assert resp_body_str(alice_owner).contains("Alice Mercer")
+
+                let alice_user = forge.http.test_get("/users/alice")
+                assert resp_status(alice_user) == 200u16
+                assert resp_body_str(alice_user).contains("Compiler &amp; Git Architect")
+
+                // Create new org, add member, create team, create repo via HTML forms
+                let c_org = post_form("/orgs", "slug=nebula&display_name=Nebula+Labs&description=Space+tools&website=https%3A%2F%2Fnebula.dev")
+                assert c_org.status == 302u16
+                assert resp_location(c_org) == "/orgs/nebula"
+
+                let c_mem = post_form("/orgs/nebula/members", "username=bob&role=admin")
+                assert c_mem.status == 302u16
+                assert resp_location(c_mem) == "/orgs/nebula?tab=people"
+
+                let c_team = post_form("/orgs/nebula/teams", "slug=launch&name=Launch+Ops&permission=admin")
+                assert c_team.status == 302u16
+                assert resp_location(c_team) == "/orgs/nebula?tab=teams"
+
+                let c_repo = post_form("/orgs/nebula/repos", "name=rocket&description=Launch+sim&visibility=public")
+                assert c_repo.status == 302u16
+                assert resp_location(c_repo) == "/nebula/rocket"
+
+                let nebula_teams = forge.http.test_get("/orgs/nebula?tab=teams")
+                assert resp_body_str(nebula_teams).contains("Launch Ops")
+
+                let nebula_people = forge.http.test_get("/orgs/nebula?tab=people")
+                assert resp_body_str(nebula_people).contains("bob")
+
+                let rocket = forge.http.test_get("/nebula/rocket")
+                assert resp_status(rocket) == 200u16
+                assert resp_body_str(rocket).contains("README.md")
+
+                // /new page renders form
+                let new_pg = forge.http.test_get("/new")
+                assert resp_status(new_pg) == 200u16
+                assert resp_body_str(new_pg).contains("Create a new repository")
+            }
+        }
+    } catch {
+        std.sys.IoError { .. } => assert false,
+    }
+}
+
+test "Full GitHub PR lifecycle: diff tabs, review, inline comment, and real merge" {
+    try {
+        provide { std.sys.MemFs(), std.sys.Clock.Fixed, forge.http.Metrics.None } {
+            let store = std.sync.Shared.new_mutex(forge.db.ForgeStore.memory(31u64, 32u64))
+            defer std.sync.Shared.release_mutex(move store)
+            let cache = cache_new(128u64, 16_777_216u64, 33u64, 34u64)
+            defer std.sync.Shared.release_mutex(move cache)
+            let orig_main = seed_demo_repo_shared("/forge", store, 1000u64)?
+            let cfg = std.sync.Shared.new<ForgeConfig>(ForgeConfig.new("/forge", "http://127.0.0.1:8080", 0u64))
+            defer std.sync.Shared.release<ForgeConfig>(move cfg)
+
+            provide { ForgeApp(cfg, store, cache) } {
+                // Warm ISG cache for /blood/hello
+                let w1 = forge.http.test_get("/blood/hello")
+                assert resp_has_header(w1, "X-Cache", "MISS")
+                let w2 = forge.http.test_get("/blood/hello")
+                assert resp_has_header(w2, "X-Cache", "HIT-ISG")
+                assert !resp_body_str(w2).contains("src/pack.blood")
+
+                // PR #1 Conversation tab
+                let conv = forge.http.test_get("/blood/hello/pull/1?tab=conversation")
+                assert resp_status(conv) == 200u16
+                let conv_body = resp_body_str(conv)
+                assert conv_body.contains("Add Packfile v2")
+                assert conv_body.contains("enhancement")
+                assert conv_body.contains("v0.2.0 Release")
+                assert conv_body.contains("Approved")
+
+                // PR #1 Commits tab
+                let commits = forge.http.test_get("/blood/hello/pull/1?tab=commits")
+                assert resp_status(commits) == 200u16
+                assert resp_body_str(commits).contains("src/pack.blood")
+                assert resp_body_str(commits).contains("Integrate Packfile v2")
+
+                // PR #1 Files changed: Unified and Split diffs + seeded inline comments
+                let unified = forge.http.test_get("/blood/hello/pull/1?tab=files&diff=unified")
+                assert resp_status(unified) == 200u16
+                assert resp_body_str(unified).contains("src/pack.blood")
+                assert resp_body_str(unified).contains("lookup_offset")
+                assert resp_body_str(unified).contains("binary search boundary check")
+
+                let split = forge.http.test_get("/blood/hello/pull/1?tab=files&diff=split")
+                assert resp_status(split) == 200u16
+                assert resp_body_str(split).contains("diff-split")
+                assert resp_body_str(split).contains("src/engine.blood")
+
+                // Submit Review, Conversation Comment, Inline Comment, Label, Reaction
+                let rev = post_form("/blood/hello/pull/1/reviews", "verdict=APPROVED&body=LGTM+after+split+diff+check")
+                assert rev.status == 302u16
+                let cmt = post_form("/blood/hello/pull/1/comments", "body=Merging+now")
+                assert cmt.status == 302u16
+                let icmt = post_form("/blood/hello/pull/1/inline-comments", "path=src%2Fpack.blood&line=20&side=right&body=Clean+helper!")
+                assert icmt.status == 302u16
+                let lbl = post_form("/blood/hello/pull/1/labels", "label=docs")
+                assert lbl.status == 302u16
+                let react = post_form("/blood/hello/pull/1/reactions", "emoji=heart")
+                assert react.status == 302u16
+
+                let conv_after = forge.http.test_get("/blood/hello/pull/1?tab=conversation")
+                assert resp_body_str(conv_after).contains("LGTM after split diff check")
+                assert resp_body_str(conv_after).contains("Merging now")
+                assert resp_body_str(conv_after).contains("docs")
+
+                // REAL MERGE of PR #1 (feat/packfile-v2 -> main)
+                let merged = post_form("/blood/hello/pull/1/merge", "mode=merge&author=alice")
+                assert merged.status == 302u16
+                assert resp_location(merged) == "/blood/hello/pull/1"
+
+                // Verify main advanced and src/pack.blood is now on main!
+                let r = git.odb.Repo.open("/forge/repos/blood/hello.git")?
+                let .Some(new_main) = r.resolve_ref("refs/heads/main") else {
+                    assert false
+                    return
+                }
+                assert new_main != orig_main
+
+                let pr_state = store.with_mutex { mut st =>
+                    match forge.db.get_pr(st, "blood/hello", 1u64) {
+                        .Some(p) => p.state.clone(),
+                        .None => "",
+                    }
+                }
+                assert pr_state == "merged"
+
+                // Verify ISG cache invalidated and /blood/hello now renders src/pack.blood!
+                let tree_after = forge.http.test_get("/blood/hello")
+                assert resp_status(tree_after) == 200u16
+                assert resp_has_header(tree_after, "X-Cache", "MISS")
+                let src_after = forge.http.test_get("/blood/hello/tree/main/src")
+                assert resp_body_str(src_after).contains("pack.blood")
+
+                let pr_merged_view = forge.http.test_get("/blood/hello/pull/1")
+                assert resp_body_str(pr_merged_view).contains("Pull request successfully merged")
+            }
+        }
+    } catch {
+        std.sys.IoError { .. } => assert false,
+    }
+}
+
+test "Fork, branches, releases, compare, blame, search, wiki, settings, and issue detail" {
+    try {
+        provide { std.sys.MemFs(), std.sys.Clock.Fixed, forge.http.Metrics.None } {
+            let store = std.sync.Shared.new_mutex(forge.db.ForgeStore.memory(41u64, 42u64))
+            defer std.sync.Shared.release_mutex(move store)
+            let cache = cache_new(128u64, 16_777_216u64, 43u64, 44u64)
+            defer std.sync.Shared.release_mutex(move cache)
+            let _ = seed_demo_repo_shared("/forge", store, 1000u64)?
+            let cfg = std.sync.Shared.new<ForgeConfig>(ForgeConfig.new("/forge", "http://127.0.0.1:8080", 0u64))
+            defer std.sync.Shared.release<ForgeConfig>(move cfg)
+
+            provide { ForgeApp(cfg, store, cache) } {
+                // Compare view (with slash branch name!) in unified and split modes
+                let cmp = forge.http.test_get("/blood/hello/compare/main...feat/packfile-v2")
+                assert resp_status(cmp) == 200u16
+                assert resp_body_str(cmp).contains("src/pack.blood")
+                let cmp_split = forge.http.test_get("/blood/hello/compare/main...feat/packfile-v2?diff=split")
+                assert resp_status(cmp_split) == 200u16
+                assert resp_body_str(cmp_split).contains("diff-split")
+
+                // Blame view
+                let blame = forge.http.test_get("/blood/hello/blame/main/src/engine.blood")
+                assert resp_status(blame) == 200u16
+                assert resp_body_str(blame).contains("Alice Mercer")
+                assert resp_body_str(blame).contains("Engine.new")
+
+                // Branches create & delete
+                let br_pg = forge.http.test_get("/blood/hello/branches")
+                assert resp_status(br_pg) == 200u16
+                assert resp_body_str(br_pg).contains("feat/packfile-v2")
+
+                let br_new = post_form("/blood/hello/branches", "name=tmp%2Fexp&from=main")
+                assert br_new.status == 302u16
+                let br_pg2 = forge.http.test_get("/blood/hello/branches")
+                assert resp_body_str(br_pg2).contains("tmp/exp")
+
+                let br_del = post_form("/blood/hello/branches/tmp/exp/delete", "")
+                assert br_del.status == 302u16
+                let br_pg3 = forge.http.test_get("/blood/hello/branches")
+                assert !resp_body_str(br_pg3).contains("tmp/exp")
+
+                // Releases + real Git tag creation
+                let rel_pg = forge.http.test_get("/blood/hello/releases")
+                assert resp_status(rel_pg) == 200u16
+                assert resp_body_str(rel_pg).contains("v0.1.0")
+
+                let rel_new = post_form("/blood/hello/releases", "tag_name=v0.1.1&title=Patch+Release&body=Bug+fixes")
+                assert rel_new.status == 302u16
+                let rel_pg2 = forge.http.test_get("/blood/hello/releases")
+                assert resp_body_str(rel_pg2).contains("v0.1.1")
+                let r = git.odb.Repo.open("/forge/repos/blood/hello.git")?
+                assert r.resolve_ref("refs/tags/v0.1.1").is_some()
+
+                // Real Repo Forking
+                let fk = post_form("/blood/hello/fork", "target_owner=alice&target_name=hello")
+                assert fk.status == 302u16
+                assert resp_location(fk) == "/alice/hello"
+                let fk_pg = forge.http.test_get("/alice/hello")
+                assert resp_status(fk_pg) == 200u16
+                assert resp_body_str(fk_pg).contains("README.md")
+                let fk_settings = forge.http.test_get("/alice/hello/settings")
+                assert resp_body_str(fk_settings).contains("blood/hello")
+
+                // Global Search: repos, issues, AND live code search
+                let s_repos = forge.http.test_get("/search?q=turbo&type=repos")
+                assert resp_status(s_repos) == 200u16
+                assert resp_body_str(s_repos).contains("turbo-kv")
+
+                let s_issues = forge.http.test_get("/search?q=pipelining&type=issues")
+                assert resp_status(s_issues) == 200u16
+                assert resp_body_str(s_issues).contains("keep-alive pipelining")
+
+                let s_code = forge.http.test_get("/search?q=Engine.format_banner&type=code")
+                assert resp_status(s_code) == 200u16
+                assert resp_body_str(s_code).contains("src/engine.blood")
+
+                // Wiki create/view
+                let wiki1 = forge.http.test_get("/blood/hello/wiki")
+                assert resp_status(wiki1) == 200u16
+                assert resp_body_str(wiki1).contains("Architecture")
+                let wiki_new = post_form("/blood/hello/wiki", "slug=Benchmarks&title=Benchmarks&body=%23+Bench+Notes")
+                assert wiki_new.status == 302u16
+                let wiki2 = forge.http.test_get("/blood/hello/wiki/Benchmarks")
+                assert resp_status(wiki2) == 200u16
+                assert resp_body_str(wiki2).contains("Bench Notes")
+
+                // Labels & Milestones
+                let lm = forge.http.test_get("/blood/hello/labels")
+                assert resp_status(lm) == 200u16
+                assert resp_body_str(lm).contains("v0.2.0 Release")
+                let _ = post_form("/blood/hello/labels", "name=security&color=%23dc1f3a&description=Sec+fixes")
+                let _ = post_form("/blood/hello/milestones", "title=v0.3.0&due_on=2027-03-01&description=Next")
+                let lm2 = forge.http.test_get("/blood/hello/milestones")
+                assert resp_body_str(lm2).contains("security")
+                assert resp_body_str(lm2).contains("v0.3.0")
+
+                // Settings update & archive toggle
+                let set_upd = post_form("/blood/hello/settings", "description=Updated+desc&default_branch=main&visibility=public&license=Apache-2.0")
+                assert set_upd.status == 302u16
+                let set_arch = post_form("/blood/hello/settings/archive", "")
+                assert set_arch.status == 302u16
+                let set_pg = forge.http.test_get("/blood/hello/settings")
+                assert resp_body_str(set_pg).contains("Updated desc")
+                assert resp_body_str(set_pg).contains("archived")
+
+                // Issue detail + comment + reaction + close
+                let iss_pg = forge.http.test_get("/blood/hello/issues/1")
+                assert resp_status(iss_pg) == 200u16
+                assert resp_body_str(iss_pg).contains("keep-alive pipelining")
+                let _ = post_form("/blood/hello/issues/1/comments", "body=Confirmed+on+4+shards")
+                let _ = post_form("/blood/hello/issues/1/reactions", "emoji=heart")
+                let _ = post_form("/blood/hello/issues/1/state", "state=closed")
+                let iss_pg2 = forge.http.test_get("/blood/hello/issues/1")
+                assert resp_body_str(iss_pg2).contains("Confirmed on 4 shards")
+                assert resp_body_str(iss_pg2).contains("closed")
+
+                // Activity feed
+                let act = forge.http.test_get("/activity")
+                assert resp_status(act) == 200u16
+                assert resp_body_str(act).contains("Benchmarks")
+            }
+        }
+    } catch {
+        std.sys.IoError { .. } => assert false,
+    }
+}
+
+test "GitHub JSON REST API covers orgs, users, search, activity, fork, branches, releases, PR merge" {
+    try {
+        provide { std.sys.MemFs(), std.sys.Clock.Fixed, forge.http.Metrics.None } {
+            let store = std.sync.Shared.new_mutex(forge.db.ForgeStore.memory(51u64, 52u64))
+            defer std.sync.Shared.release_mutex(move store)
+            let cache = cache_new(128u64, 16_777_216u64, 53u64, 54u64)
+            defer std.sync.Shared.release_mutex(move cache)
+            let _ = seed_demo_repo_shared("/forge", store, 1000u64)?
+            let cfg = std.sync.Shared.new<ForgeConfig>(ForgeConfig.new("/forge", "http://127.0.0.1:8080", 0u64))
+            defer std.sync.Shared.release<ForgeConfig>(move cfg)
+
+            provide { ForgeApp(cfg, store, cache) } {
+                let orgs = forge.http.test_get("/api/v1/orgs")
+                assert orgs.status == 200u16
+                assert resp_body_str(orgs).contains("blood")
+
+                let new_org = forge.http.test_post_json(
+                    "/api/v1/orgs",
+                    "{\"slug\":\"rustic\",\"display_name\":\"Rustic\",\"description\":\"Tools\",\"website\":\"\"}",
+                )
+                assert new_org.status == 201u16
+
+                let mem = forge.http.test_post_json(
+                    "/api/v1/orgs/rustic/members",
+                    "{\"username\":\"alice\",\"role\":\"owner\"}",
+                )
+                assert mem.status == 201u16
+
+                let team = forge.http.test_post_json(
+                    "/api/v1/orgs/rustic/teams",
+                    "{\"slug\":\"core\",\"name\":\"Core\",\"permission\":\"admin\",\"members\":[\"alice\"]}",
+                )
+                assert team.status == 201u16
+
+                let user = forge.http.test_get("/api/v1/users/alice")
+                assert user.status == 200u16
+                assert resp_body_str(user).contains("Alice Mercer")
+
+                let search = forge.http.test_get("/api/v1/search?q=pack")
+                assert search.status == 200u16
+                assert resp_body_str(search).contains("turbo-kv") || resp_body_str(search).contains("hello")
+
+                let act = forge.http.test_get("/api/v1/activity")
+                assert act.status == 200u16
+                assert resp_body_str(act).contains("alice")
+
+                let fork = forge.http.test_post_json(
+                    "/api/v1/repos/blood/hello/fork",
+                    "{\"target_owner\":\"carol\",\"target_name\":\"hello-fork\"}",
+                )
+                assert fork.status == 201u16
+
+                let br = forge.http.test_post_json(
+                    "/api/v1/repos/blood/hello/branches",
+                    "{\"name\":\"api-branch\",\"from\":\"main\"}",
+                )
+                assert br.status == 201u16
+                let brs = forge.http.test_get("/api/v1/repos/blood/hello/branches")
+                assert resp_body_str(brs).contains("api-branch")
+
+                let rel = forge.http.test_post_json(
+                    "/api/v1/repos/blood/hello/releases",
+                    "{\"tag_name\":\"v0.9.0\",\"title\":\"RC1\",\"body\":\"Notes\",\"author\":\"alice\",\"prerelease\":true}",
+                )
+                assert rel.status == 201u16
+
+                let pr_det = forge.http.test_get("/api/v1/repos/blood/hello/pulls/1")
+                assert pr_det.status == 200u16
+                assert resp_body_str(pr_det).contains("\"mergeable\":true")
+
+                let pr_rev = forge.http.test_post_json(
+                    "/api/v1/repos/blood/hello/pulls/1/reviews",
+                    "{\"author\":\"bob\",\"verdict\":\"approved\",\"body\":\"Ship via API\"}",
+                )
+                assert pr_rev.status == 201u16
+
+                let pr_mrg = forge.http.test_post_json(
+                    "/api/v1/repos/blood/hello/pulls/1/merge",
+                    "{\"author\":\"alice\",\"message\":\"Squash PR 1\",\"mode\":\"squash\"}",
+                )
+                assert pr_mrg.status == 200u16
+                assert resp_body_str(pr_mrg).contains("\"status\":\"squashed\"")
+            }
+        }
+    } catch {
+        std.sys.IoError { .. } => assert false,
+    }
+}

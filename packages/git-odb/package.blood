@@ -1,0 +1,8 @@
+/// Filesystem Git repository & object database (loose + packfile read/write, atomic refs, DAG walk, diff).
+Package {
+    name: "git.odb"
+    src: "src"
+    deps: [
+        Dep { name: "git.core", caps: [] }
+    ]
+}

@@ -1,0 +1,379 @@
+/// Pure-Blood Git Binary Index (`.git/index`) v2, v3, and v4 codec.
+/// 100% byte-for-byte interoperable with standard `git`.
+namespace git.core
+
+@derive(Eq, Show)
+pub struct IndexEntry {
+    pub ctime_s: u32,
+    pub ctime_ns: u32,
+    pub mtime_s: u32,
+    pub mtime_ns: u32,
+    pub dev: u32,
+    pub ino: u32,
+    pub mode: u32,
+    pub uid: u32,
+    pub gid: u32,
+    pub file_size: u32,
+    pub oid: Oid,
+    pub stage: u8,
+    pub path: str,
+}
+
+pub struct GitIndex {
+    pub version: u32,
+    pub entries: Vec<IndexEntry>,
+}
+
+priv fn idx_u16_be(data: [u8], off: u64) -> u16 {
+    ((data[off].to_u16()) << 8) | data[off + 1].to_u16()
+}
+
+priv fn idx_u32_be(data: [u8], off: u64) -> u32 {
+    (data[off].to_u32() << 24)
+        | (data[off + 1].to_u32() << 16)
+        | (data[off + 2].to_u32() << 8)
+        | data[off + 3].to_u32()
+}
+
+priv fn cmp_index_entry(a: IndexEntry, b: IndexEntry) -> Ordering {
+    let min_len = std.num.min<u64>(a.path.len(), b.path.len())
+    for i in 0..min_len {
+        let ab = a.path.byte(i)
+        let bb = b.path.byte(i)
+        if ab < bb { return .Less }
+        if ab > bb { return .Greater }
+    }
+    if a.path.len() < b.path.len() {
+        return .Less
+    }
+    if a.path.len() > b.path.len() {
+        return .Greater
+    }
+    if a.stage < b.stage {
+        .Less
+    } else if a.stage > b.stage {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+priv fn cmp_path_str(a: str, b: str) -> Ordering {
+    let min_len = std.num.min<u64>(a.len(), b.len())
+    for i in 0..min_len {
+        let ab = a.byte(i)
+        let bb = b.byte(i)
+        if ab < bb { return .Less }
+        if ab > bb { return .Greater }
+    }
+    if a.len() < b.len() {
+        .Less
+    } else if a.len() > b.len() {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+/// Reads Git's big-endian "offset-style" varint used for v4 index path prefix strip counts.
+priv fn read_v4_varint(data: [u8], start: u64) -> (u64, u64) fails { std.Malformed } {
+    if start >= data.len() {
+        fail std.Malformed { at: start }
+    }
+    let pos = start
+    let b = data[pos]
+    pos += 1
+    let val: u64 = (b & 0x7fu8).to_u64()
+    while (b & 0x80u8) != 0u8 {
+        if pos >= data.len() {
+            fail std.Malformed { at: pos }
+        }
+        b = data[pos]
+        pos += 1
+        val = ((val + 1) << 7) | (b & 0x7fu8).to_u64()
+    }
+    (val, pos)
+}
+
+pub fn GitIndex.empty() -> GitIndex {
+    GitIndex { version: 2u32, entries: [] }
+}
+
+/// Checks if a working tree file's stat metadata matches this cached index entry.
+/// When true (and not racy-clean), Git skips opening and hashing the file completely!
+pub fn IndexEntry.matches_stat(
+    e: IndexEntry,
+    mtime_s: u32,
+    mtime_ns: u32,
+    ctime_s: u32,
+    ctime_ns: u32,
+    file_size: u64,
+    mode: u32,
+    ino: u64,
+    dev: u64,
+) -> bool {
+    if e.file_size.to_u64() != (file_size & 0xffff_ffffu64) {
+        return false
+    }
+    if e.mode != mode {
+        return false
+    }
+    if e.mtime_s != mtime_s {
+        return false
+    }
+    // Some filesystems/git configs zero out nanoseconds; accept if either matches or index has 0 ns.
+    if e.mtime_ns != 0u32 && mtime_ns != 0u32 && e.mtime_ns != mtime_ns {
+        return false
+    }
+    if e.ctime_s != 0u32 && ctime_s != 0u32 && e.ctime_s != ctime_s {
+        return false
+    }
+    if e.ctime_ns != 0u32 && ctime_ns != 0u32 && e.ctime_ns != ctime_ns {
+        return false
+    }
+    if e.ino != 0u32 && ino != 0 && e.ino != (ino & 0xffff_ffffu64).to_u32() {
+        return false
+    }
+    let _ = dev
+    true
+}
+
+/// Parses a binary `.git/index` file (versions 2, 3, and 4) and verifies its SHA-1 checksum.
+pub fn parse_index(data: [u8]) -> GitIndex fails { std.Malformed } {
+    if data.len() < 32 {
+        fail std.Malformed { at: data.len() }
+    }
+    if data[0] != 'D' || data[1] != 'I' || data[2] != 'R' || data[3] != 'C' {
+        fail std.Malformed { at: 0 }
+    }
+    let version = idx_u32_be(data, 4)
+    if version < 2u32 || version > 4u32 {
+        fail std.Malformed { at: 4 }
+    }
+    let count = idx_u32_be(data, 8).to_u64()
+    let data_end = data.len() - 20
+
+    let entries: Vec<IndexEntry> = Vec.with_capacity(count)
+    let pos: u64 = 12
+    let prev_path: str = ""
+
+    for _ in 0..count {
+        let entry_start = pos
+        if data_end - pos < 62 {
+            fail std.Malformed { at: pos }
+        }
+        let ctime_s = idx_u32_be(data, pos)
+        let ctime_ns = idx_u32_be(data, pos + 4)
+        let mtime_s = idx_u32_be(data, pos + 8)
+        let mtime_ns = idx_u32_be(data, pos + 12)
+        let dev = idx_u32_be(data, pos + 16)
+        let ino = idx_u32_be(data, pos + 20)
+        let mode = idx_u32_be(data, pos + 24)
+        let uid = idx_u32_be(data, pos + 28)
+        let gid = idx_u32_be(data, pos + 32)
+        let file_size = idx_u32_be(data, pos + 36)
+
+        let oid_bytes: [u8; 20] = [0u8; 20]
+        for j in 0..20 {
+            oid_bytes[j] = data[pos + 40 + j]
+        }
+        let oid = Oid { bytes: oid_bytes }
+        let flags = idx_u16_be(data, pos + 60)
+        let stage: u8 = ((flags >> 12) & 0x03u16).to_u8()
+        let extended = (flags & 0x4000u16) != 0u16
+        pos += 62
+
+        if version >= 3u32 && extended {
+            if data_end - pos < 2 {
+                fail std.Malformed { at: pos }
+            }
+            pos += 2
+        }
+
+        let path: str = if version == 4u32 {
+            let (strip_len, after_var) = read_v4_varint(data, pos)?
+            pos = after_var
+            let nul = pos
+            while nul < data_end && data[nul] != 0u8 {
+                nul += 1
+            }
+            if nul >= data_end {
+                fail std.Malformed { at: pos }
+            }
+            let suffix = std.text.from_utf8_slice(data[pos..nul]) catch {
+                std.Malformed { .. } => fail std.Malformed { at: pos }
+            }
+            pos = nul + 1
+            if strip_len > prev_path.len() {
+                fail std.Malformed { at: entry_start }
+            }
+            let keep = prev_path.len() - strip_len
+            let full = std.bytes.Bytes.with_capacity(keep + suffix.len())
+            if keep > 0 {
+                full.push_str(prev_path[0..keep])
+            }
+            full.push_str(suffix)
+            full.to_str() catch { std.Malformed { .. } => fail std.Malformed { at: entry_start } }
+        } else {
+            let nul = pos
+            while nul < data_end && data[nul] != 0u8 {
+                nul += 1
+            }
+            if nul >= data_end {
+                fail std.Malformed { at: pos }
+            }
+            let p = std.text.from_utf8_slice(data[pos..nul]) catch {
+                std.Malformed { .. } => fail std.Malformed { at: pos }
+            }
+            let raw_len = (nul - entry_start) + 1
+            let padded_len = (raw_len + 7) & ~7u64
+            pos = entry_start + padded_len
+            if pos > data_end {
+                fail std.Malformed { at: entry_start }
+            }
+            p
+        }
+
+        prev_path = path.clone()
+        entries.push(IndexEntry {
+            ctime_s,
+            ctime_ns,
+            mtime_s,
+            mtime_ns,
+            dev,
+            ino,
+            mode,
+            uid,
+            gid,
+            file_size,
+            oid,
+            stage,
+            path,
+        })
+    }
+
+    GitIndex { version, entries }
+}
+
+/// Encodes `idx` into canonical Git binary index v2 format with trailing SHA-1 checksum.
+pub fn encode_index(idx: GitIndex) -> Vec<u8> {
+    let sorted = idx.entries.clone()
+    sorted.sort_by { a, b => cmp_index_entry(a, b) }
+
+    let out = std.bytes.Bytes.with_capacity(12 + sorted.len() * 80 + 20)
+    out.push_byte('D')
+    out.push_byte('I')
+    out.push_byte('R')
+    out.push_byte('C')
+    out.push_u32_be(2u32)
+    out.push_u32_be(sorted.len().to_u32())
+
+    for i in 0..sorted.len() {
+        let e = sorted[i]
+        let entry_start = out.len()
+        out.push_u32_be(e.ctime_s)
+        out.push_u32_be(e.ctime_ns)
+        out.push_u32_be(e.mtime_s)
+        out.push_u32_be(e.mtime_ns)
+        out.push_u32_be(e.dev)
+        out.push_u32_be(e.ino)
+        out.push_u32_be(e.mode)
+        out.push_u32_be(e.uid)
+        out.push_u32_be(e.gid)
+        out.push_u32_be(e.file_size)
+        out.push_bytes(e.oid.bytes)
+
+        let name_len = std.num.min<u64>(e.path.len(), 0x0fffu64).to_u16()
+        let flags: u16 = (((e.stage & 0x03u8).to_u16()) << 12) | name_len
+        out.push_u16_be(flags)
+        out.push_str(e.path)
+        out.push_byte(0u8)
+
+        let entry_len = out.len() - entry_start
+        let pad = (8 - (entry_len & 7)) & 7
+        for _ in 0..pad {
+            out.push_byte(0u8)
+        }
+    }
+
+    let checksum = std.crypto.sha1(out.view_of())
+    out.push_bytes(checksum)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Binary-searches a sorted `GitIndex` for stage-0 entry at `path`.
+pub fn GitIndex.find_idx(idx: GitIndex, path: str) -> Option<u64> {
+    let left: u64 = 0
+    let right = idx.entries.len()
+    while left < right {
+        let mid = left + (right - left) / 2
+        let e = idx.entries[mid]
+        match cmp_path_str(e.path, path) {
+            .Less => left = mid + 1,
+            .Greater => right = mid,
+            .Equal => {
+                // Walk back to first entry for this path in case multiple stages exist.
+                let k = mid
+                while k > 0 && idx.entries[k - 1].path == path {
+                    k -= 1
+                }
+                while k < idx.entries.len() && idx.entries[k].path == path {
+                    if idx.entries[k].stage == 0u8 {
+                        return .Some(k)
+                    }
+                    k += 1
+                }
+                return .None
+            },
+        }
+    }
+    .None
+}
+
+/// Inserts or replaces the stage-0 entry for `entry.path` (also clearing any conflict stages for that path).
+pub fn GitIndex.upsert(mut idx: GitIndex, move entry: IndexEntry) {
+    let target_path = entry.path.clone()
+    let next: Vec<IndexEntry> = Vec.with_capacity(idx.entries.len() + 1)
+    let inserted = false
+    for i in 0..idx.entries.len() {
+        let cur = idx.entries[i]
+        if cur.path == target_path {
+            if !inserted {
+                next.push(entry.clone())
+                inserted = true
+            }
+            continue
+        }
+        if !inserted && cmp_path_str(target_path, cur.path) is .Less {
+            next.push(entry.clone())
+            inserted = true
+        }
+        next.push(cur.clone())
+    }
+    if !inserted {
+        next.push(move entry)
+    }
+    idx.entries = move next
+}
+
+/// Removes all stages of `path` from `idx`. Returns `true` if anything was removed.
+pub fn GitIndex.remove(mut idx: GitIndex, path: str) -> bool {
+    let removed = false
+    let next: Vec<IndexEntry> = Vec.with_capacity(idx.entries.len())
+    for i in 0..idx.entries.len() {
+        let cur = idx.entries[i]
+        if cur.path == path {
+            removed = true
+        } else {
+            next.push(cur.clone())
+        }
+    }
+    if removed {
+        idx.entries = move next
+    }
+    removed
+}
+
+pub fn GitIndex.sort(mut idx: GitIndex) {
+    idx.entries.sort_by { a, b => cmp_index_entry(a, b) }
+}

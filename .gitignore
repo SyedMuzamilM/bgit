@@ -1,0 +1,14 @@
+# Blood compiler store & build caches
+.blood/
+
+# Runtime Forge data directory
+.bloodgit-data/
+
+# Compiled binaries
+bin/
+
+# OS & editor junk
+.DS_Store
+*.swp
+*.swo
+*~

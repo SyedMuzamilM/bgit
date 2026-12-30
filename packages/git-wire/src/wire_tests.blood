@@ -1,0 +1,375 @@
+namespace git.wire
+
+priv fn vec_as_str(v: [u8]) -> str {
+    std.text.from_utf8_slice(v) catch { std.Malformed { .. } => "<INVALID_UTF8>" }
+}
+
+priv fn pkt_item_is_flush(item: PktItem) -> bool {
+    match item {
+        .Flush => true,
+        .Delim => false,
+        .Data(_) => false,
+    }
+}
+
+priv fn pkt_item_is_delim(item: PktItem) -> bool {
+    match item {
+        .Delim => true,
+        .Flush => false,
+        .Data(_) => false,
+    }
+}
+
+priv fn pkt_item_str(item: PktItem) -> str {
+    match item {
+        .Data(d) => vec_as_str(d.view_of()),
+        .Flush => "<FLUSH>",
+        .Delim => "<DELIM>",
+    }
+}
+
+test "pkt_line encode decode flush delim" {
+    let out = std.bytes.Bytes.new()
+    pkt_str("hello\n", mut out)
+    let empty: [u8] = []
+    pkt_line(empty, mut out)
+    pkt_delim(mut out)
+    pkt_str("world", mut out)
+    pkt_flush(mut out)
+
+    let raw = out.view_of()
+    let s = vec_as_str(raw)
+    assert(s == "000ahello\n000400010009world0000")
+
+    let (items, consumed) = parse_pkt_lines(raw)?
+    assert(consumed == raw.len())
+    assert(items.len() == 5)
+    assert(pkt_item_str(items[0]) == "hello\n")
+    assert(pkt_item_str(items[1]) == "")
+    assert(pkt_item_is_delim(items[2]))
+    assert(pkt_item_str(items[3]) == "world")
+    assert(pkt_item_is_flush(items[4]))
+}
+
+test "parse_pkt_lines stops before PACK trailer and parse_pkt_until_flush returns exact offset" {
+    let out = std.bytes.Bytes.new()
+    pkt_str("cmd1\n", mut out)
+    pkt_str("cmd2\n", mut out)
+    pkt_flush(mut out)
+    let pack_offset = out.len()
+    out.push_str("PACK")
+    out.push_byte(0u8)
+    out.push_byte(0u8)
+    out.push_byte(0u8)
+    out.push_byte(2u8)
+
+    let raw = out.view_of()
+    let (items, pos) = parse_pkt_lines(raw)?
+    assert(pos == pack_offset)
+    assert(items.len() == 3)
+    assert(pkt_item_str(items[0]) == "cmd1\n")
+    assert(pkt_item_str(items[1]) == "cmd2\n")
+    assert(pkt_item_is_flush(items[2]))
+
+    let (lines, after_flush) = parse_pkt_until_flush(raw, 0)?
+    assert(after_flush == pack_offset)
+    assert(lines.len() == 2)
+    assert(vec_as_str(lines[0].view_of()) == "cmd1\n")
+    assert(vec_as_str(lines[1].view_of()) == "cmd2\n")
+    assert(raw[after_flush] == 'P')
+    assert(raw[after_flush + 3] == 'K')
+    assert(raw[after_flush + 7] == 2u8)
+}
+
+test "parse_pkt rejects malformed inputs" {
+    let bad_hex = std.bytes.of_str("zzzz")
+    let rejected_hex = try {
+        let _ = parse_pkt_lines(bad_hex.view_of())?
+        false
+    } catch {
+        std.Malformed { .. } => true,
+    }
+    assert(rejected_hex)
+
+    let bad_len = std.bytes.of_str("0003")
+    let rejected_len = try {
+        let _ = parse_pkt_lines(bad_len.view_of())?
+        false
+    } catch {
+        std.Malformed { .. } => true,
+    }
+    assert(rejected_len)
+
+    let trunc = std.bytes.of_str("000aabc")
+    let rejected_trunc = try {
+        let _ = parse_pkt_lines(trunc.view_of())?
+        false
+    } catch {
+        std.Malformed { .. } => true,
+    }
+    assert(rejected_trunc)
+
+    let no_flush = std.bytes.of_str("0008abcd")
+    let rejected_no_flush = try {
+        let _ = parse_pkt_until_flush(no_flush.view_of(), 0)?
+        false
+    } catch {
+        std.Malformed { .. } => true,
+    }
+    assert(rejected_no_flush)
+}
+
+test "advertise upload-pack empty repo" {
+    let adv = RefAdvertisement {
+        head_symref: "refs/heads/main",
+        head_oid: .None,
+        refs: [],
+    }
+    let encoded = encode_upload_pack_refs(adv)
+    let (items, consumed) = parse_pkt_lines(encoded.view_of())?
+    assert(consumed == encoded.len())
+    assert(items.len() == 4)
+    assert(pkt_item_str(items[0]) == "# service=git-upload-pack\n")
+    assert(pkt_item_is_flush(items[1]))
+    assert(pkt_item_is_flush(items[3]))
+
+    let expected = "0000000000000000000000000000000000000000 capabilities^{}\0multi_ack multi_ack_detailed thin-pack side-band side-band-64k ofs-delta shallow deepen-since deepen-not deepen-relative no-progress include-tag symref=HEAD:refs/heads/main agent=bloodgit/0.1\n"
+    assert(pkt_item_str(items[2]) == expected)
+}
+
+test "advertise upload-pack populated repo with and without symref" {
+    let oid1 = git.core.Oid.from_hex("1111111111111111111111111111111111111111")?
+    let oid2 = git.core.Oid.from_hex("2222222222222222222222222222222222222222")?
+    let adv = RefAdvertisement {
+        head_symref: "refs/heads/main",
+        head_oid: .Some(oid1),
+        refs: [
+            AdvRef { name: "refs/heads/main", oid: oid1 },
+            AdvRef { name: "refs/tags/v1.0", oid: oid2 },
+        ],
+    }
+    let encoded = encode_upload_pack_refs(adv)
+    let (items, consumed) = parse_pkt_lines(encoded.view_of())?
+    assert(consumed == encoded.len())
+    assert(items.len() == 6)
+    assert(pkt_item_str(items[0]) == "# service=git-upload-pack\n")
+    assert(pkt_item_is_flush(items[1]))
+    let head_line = "1111111111111111111111111111111111111111 HEAD\0multi_ack multi_ack_detailed thin-pack side-band side-band-64k ofs-delta shallow deepen-since deepen-not deepen-relative no-progress include-tag symref=HEAD:refs/heads/main agent=bloodgit/0.1\n"
+    assert(pkt_item_str(items[2]) == head_line)
+    assert(pkt_item_str(items[3]) == "1111111111111111111111111111111111111111 refs/heads/main\n")
+    assert(pkt_item_str(items[4]) == "2222222222222222222222222222222222222222 refs/tags/v1.0\n")
+    assert(pkt_item_is_flush(items[5]))
+
+    // Without head_symref and without head_oid: caps go on first ref line, no symref=HEAD:
+    let adv2 = RefAdvertisement {
+        head_symref: "",
+        head_oid: .None,
+        refs: [AdvRef { name: "refs/heads/main", oid: oid1 }],
+    }
+    let encoded2 = encode_upload_pack_refs(adv2)
+    let (items2, _) = parse_pkt_lines(encoded2.view_of())?
+    assert(items2.len() == 4)
+    let expected2 = "1111111111111111111111111111111111111111 refs/heads/main\0multi_ack multi_ack_detailed thin-pack side-band side-band-64k ofs-delta shallow deepen-since deepen-not deepen-relative no-progress include-tag agent=bloodgit/0.1\n"
+    assert(pkt_item_str(items2[2]) == expected2)
+}
+
+test "advertise receive-pack empty and populated repo" {
+    let empty_adv = RefAdvertisement {
+        head_symref: "refs/heads/main",
+        head_oid: .None,
+        refs: [],
+    }
+    let empty_enc = encode_receive_pack_refs(empty_adv)
+    let (eitems, _) = parse_pkt_lines(empty_enc.view_of())?
+    assert(eitems.len() == 4)
+    assert(pkt_item_str(eitems[0]) == "# service=git-receive-pack\n")
+    assert(pkt_item_is_flush(eitems[1]))
+    assert(pkt_item_str(eitems[2]) == "0000000000000000000000000000000000000000 capabilities^{}\0report-status delete-refs ofs-delta atomic agent=bloodgit/0.1\n")
+    assert(pkt_item_is_flush(eitems[3]))
+
+    let oid1 = git.core.Oid.from_hex("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")?
+    let oid2 = git.core.Oid.from_hex("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")?
+    let pop_adv = RefAdvertisement {
+        head_symref: "refs/heads/main",
+        head_oid: .Some(oid1),
+        refs: [
+            AdvRef { name: "refs/heads/main", oid: oid1 },
+            AdvRef { name: "refs/heads/dev", oid: oid2 },
+        ],
+    }
+    let pop_enc = encode_receive_pack_refs(pop_adv)
+    let (pitems, _) = parse_pkt_lines(pop_enc.view_of())?
+    assert(pitems.len() == 5)
+    assert(pkt_item_str(pitems[0]) == "# service=git-receive-pack\n")
+    assert(pkt_item_is_flush(pitems[1]))
+    assert(pkt_item_str(pitems[2]) == "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa refs/heads/main\0report-status delete-refs ofs-delta atomic agent=bloodgit/0.1\n")
+    assert(pkt_item_str(pitems[3]) == "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb refs/heads/dev\n")
+    assert(pkt_item_is_flush(pitems[4]))
+}
+
+test "parse_upload_pack_req with sideband-64k multiple wants haves and done" {
+    let w1 = "1111111111111111111111111111111111111111"
+    let w2 = "2222222222222222222222222222222222222222"
+    let h1 = "3333333333333333333333333333333333333333"
+    let out = std.bytes.Bytes.new()
+    pkt_str("want ${w1} multi_ack_detailed no-done side-band-64k thin-pack ofs-delta agent=git/2.43.0\n", mut out)
+    pkt_str("want ${w2}\n", mut out)
+    pkt_flush(mut out)
+    pkt_str("have ${h1}\n", mut out)
+    pkt_str("done\n", mut out)
+
+    let req = parse_upload_pack_req(out.view_of())?
+    assert(req.wants.len() == 2)
+    assert(req.wants[0].to_hex() == w1)
+    assert(req.wants[1].to_hex() == w2)
+    assert(req.haves.len() == 1)
+    assert(req.haves[0].to_hex() == h1)
+    assert(req.use_sideband_64k)
+    assert(!req.use_sideband)
+    assert(req.has_done)
+}
+
+test "parse_upload_pack_req legacy side-band and unknown line" {
+    let w1 = "4444444444444444444444444444444444444444"
+    let out = std.bytes.Bytes.new()
+    pkt_str("want ${w1} side-band no-progress\n", mut out)
+    pkt_str("deepen 1\n", mut out)
+    pkt_flush(mut out)
+
+    let req = parse_upload_pack_req(out.view_of())?
+    assert(req.wants.len() == 1)
+    assert(!req.use_sideband_64k)
+    assert(req.use_sideband)
+    assert(!req.has_done)
+}
+
+test "encode_upload_pack_resp chunks 70 KiB pack into 2 sideband-64k pkt-lines" {
+    let pack_len: u64 = 71680
+    let pack: Vec<u8> = Vec.with_capacity(pack_len)
+    for i in 0..pack_len {
+        pack.push((i % 251).to_u8())
+    }
+    let resp = encode_upload_pack_resp(pack.view_of(), true, false)
+    let (items, consumed) = parse_pkt_lines(resp.view_of())?
+    assert(consumed == resp.len())
+    assert(items.len() == 4)
+    assert(pkt_item_str(items[0]) == "NAK\n")
+    assert(pkt_item_is_flush(items[3]))
+
+    let reassembled: Vec<u8> = Vec.with_capacity(pack_len)
+    match items[1] {
+        .Data(chunk1) => {
+            assert(chunk1.len() == 65516)
+            assert(chunk1[0] == 1u8)
+            for i in 1..chunk1.len() {
+                reassembled.push(chunk1[i])
+            }
+        },
+        _ => assert(false),
+    }
+    match items[2] {
+        .Data(chunk2) => {
+            assert(chunk2.len() == (pack_len - 65515) + 1)
+            assert(chunk2[0] == 1u8)
+            for i in 1..chunk2.len() {
+                reassembled.push(chunk2[i])
+            }
+        },
+        _ => assert(false),
+    }
+    assert(reassembled.len() == pack_len)
+    for i in 0..pack_len {
+        assert(reassembled[i] == pack[i])
+    }
+}
+
+test "encode_upload_pack_resp legacy side-band and raw mode" {
+    let pack: Vec<u8> = Vec.with_capacity(1200)
+    for i in 0..1200 {
+        pack.push((i % 256).to_u8())
+    }
+    let sb_resp = encode_upload_pack_resp(pack.view_of(), false, true)
+    let (items, consumed) = parse_pkt_lines(sb_resp.view_of())?
+    assert(consumed == sb_resp.len())
+    assert(items.len() == 4)
+    assert(pkt_item_str(items[0]) == "NAK\n")
+    assert(pkt_item_is_flush(items[3]))
+    match items[1] {
+        .Data(c) => {
+            assert(c.len() == 996)
+            assert(c[0] == 1u8)
+        },
+        _ => assert(false),
+    }
+    match items[2] {
+        .Data(c) => {
+            assert(c.len() == 206)
+            assert(c[0] == 1u8)
+        },
+        _ => assert(false),
+    }
+
+    let raw_pack = std.bytes.of_str("PACK1234")
+    let raw_resp = encode_upload_pack_resp(raw_pack.view_of(), false, false)
+    assert(vec_as_str(raw_resp.view_of()) == "0008NAK\nPACK1234")
+}
+
+test "parse_receive_pack_req with report-status and binary packfile" {
+    let old_hex = "0000000000000000000000000000000000000000"
+    let new_hex = "abcdef0123456789abcdef0123456789abcdef01"
+    let out = std.bytes.Bytes.new()
+    pkt_str("${old_hex} ${new_hex} refs/heads/main\0report-status agent=git/2.43.0\n", mut out)
+    pkt_str("${new_hex} ${old_hex} refs/heads/old\n", mut out)
+    pkt_flush(mut out)
+    let pack_data: [u8; 8] = ['P', 'A', 'C', 'K', 0u8, 0u8, 0u8, 2u8]
+    out.push_bytes(pack_data)
+
+    let req = parse_receive_pack_req(out.view_of())?
+    assert(req.commands.len() == 2)
+    assert(req.commands[0].old_oid.is_zero())
+    assert(req.commands[0].new_oid.to_hex() == new_hex)
+    assert(req.commands[0].refname == "refs/heads/main")
+    assert(req.commands[1].old_oid.to_hex() == new_hex)
+    assert(req.commands[1].new_oid.is_zero())
+    assert(req.commands[1].refname == "refs/heads/old")
+    assert(req.report_status)
+    assert(!req.use_sideband_64k)
+    assert(req.pack_bytes.len() == 8)
+    for i in 0..8 {
+        assert(req.pack_bytes[i] == pack_data[i])
+    }
+}
+
+test "encode_receive_pack_resp plain and sideband-64k" {
+    let results: [RefUpdateResult; 2] = [
+        RefUpdateResult { refname: "refs/heads/main", error: .None },
+        RefUpdateResult { refname: "refs/heads/locked", error: .Some("non-fast-forward") },
+    ]
+    let resp = encode_receive_pack_resp(true, results, false)
+    let (items, consumed) = parse_pkt_lines(resp.view_of())?
+    assert(consumed == resp.len())
+    assert(items.len() == 4)
+    assert(pkt_item_str(items[0]) == "unpack ok\n")
+    assert(pkt_item_str(items[1]) == "ok refs/heads/main\n")
+    assert(pkt_item_str(items[2]) == "ng refs/heads/locked non-fast-forward\n")
+    assert(pkt_item_is_flush(items[3]))
+
+    let fail_resp = encode_receive_pack_resp(false, results, true)
+    let (outer, oconsumed) = parse_pkt_lines(fail_resp.view_of())?
+    assert(oconsumed == fail_resp.len())
+    assert(outer.len() == 2)
+    assert(pkt_item_is_flush(outer[1]))
+    match outer[0] {
+        .Data(sb) => {
+            assert(sb[0] == 1u8)
+            let (inner, iconsumed) = parse_pkt_lines(sb.view_of()[1..sb.len()])?
+            assert(iconsumed == sb.len() - 1)
+            assert(inner.len() == 4)
+            assert(pkt_item_str(inner[0]) == "unpack failed\n")
+            assert(pkt_item_str(inner[1]) == "ok refs/heads/main\n")
+            assert(pkt_item_str(inner[2]) == "ng refs/heads/locked non-fast-forward\n")
+            assert(pkt_item_is_flush(inner[3]))
+        },
+        _ => assert(false),
+    }
+}

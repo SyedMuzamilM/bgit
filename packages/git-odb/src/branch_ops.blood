@@ -1,0 +1,832 @@
+namespace git.odb
+
+@derive(Eq, Show)
+pub enum MergeResult {
+    FastForward(git.core.Oid),
+    Merged(git.core.Oid),
+    Squashed(git.core.Oid),
+    Conflict(Vec<str>),
+    UpToDate(git.core.Oid),
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CodeMatch {
+    pub path: str,
+    pub line_num: u64,
+    pub line_text: str,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct BlameLine {
+    pub line_num: u64,
+    pub oid_hex: str,
+    pub oid_short: str,
+    pub author: str,
+    pub timestamp: i64,
+    pub text: str,
+}
+
+priv struct TreeBuildItem {
+    rel_path: str,
+    mode: u32,
+    blob_oid: git.core.Oid,
+}
+
+priv fn cmp_str_lex(a: str, b: str) -> Ordering {
+    let min_len = std.num.min<u64>(a.len(), b.len())
+    for i in 0..min_len {
+        let ab = a.byte(i)
+        let bb = b.byte(i)
+        if ab < bb { return .Less }
+        if ab > bb { return .Greater }
+    }
+    if a.len() < b.len() {
+        .Less
+    } else if a.len() > b.len() {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+priv fn read_commit_checked(r: Repo, oid: git.core.Oid) -> git.core.Commit needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let obj = r.read_object(oid)?
+    if obj.kind != .Commit {
+        fail std.Malformed { at: 0 }
+    }
+    git.core.parse_commit(obj.payload.view_of())?
+}
+
+priv fn read_blob_text_opt(r: Repo, oid: git.core.Oid) -> Option<str> needs { std.sys.Fs } {
+    let obj = r.read_object(oid) catch {
+        std.sys.IoError { .. } => return .None,
+        std.Malformed { .. } => return .None,
+    }
+    if obj.kind != .Blob {
+        return .None
+    }
+    let data = obj.payload.view_of()
+    for i in 0..data.len() {
+        if data[i] == 0u8 {
+            return .None
+        }
+    }
+    let text = std.text.from_utf8_slice(data) catch {
+        std.Malformed { .. } => return .None,
+    }
+    .Some(text)
+}
+
+priv fn read_blob_text_or_empty(r: Repo, oid: git.core.Oid) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let obj = r.read_object(oid)?
+    if obj.kind != .Blob {
+        fail std.Malformed { at: 0 }
+    }
+    let data = obj.payload.view_of()
+    for i in 0..data.len() {
+        if data[i] == 0u8 {
+            return ""
+        }
+    }
+    std.text.from_utf8_slice(data) catch { std.Malformed { .. } => "" }
+}
+
+priv fn split_text_lines(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = s.len()
+    if n == 0 {
+        return out
+    }
+    let start: u64 = 0
+    for i in 0..n {
+        if s.byte(i) == '\n' {
+            let end = if i > start && s.byte(i - 1) == '\r' { i - 1 } else { i }
+            out.push(s[start..end].clone())
+            start = i + 1
+        }
+    }
+    if start < n {
+        let end = if n > start && s.byte(n - 1) == '\r' { n - 1 } else { n }
+        out.push(s[start..end].clone())
+    }
+    out
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
+priv fn flatten_tree_oids(r: Repo, tree_oid: git.core.Oid, prefix: str, mut out: Map<str, git.core.Oid>) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let entries = r.list_tree(tree_oid)?
+    for i in 0..entries.len() {
+        let e = entries[i]
+        let full = if prefix.is_empty() { e.name.clone() } else { "${prefix}/${e.name}" }
+        if e.is_dir() {
+            flatten_tree_oids(r, e.oid, full, mut out)?
+        } else if e.mode != 57344u32 {
+            out.insert(full, e.oid)
+        }
+    }
+}
+
+priv fn flatten_tree_modes(r: Repo, tree_oid: git.core.Oid, prefix: str, mut out: Map<str, (u32, git.core.Oid)>) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let entries = r.list_tree(tree_oid)?
+    for i in 0..entries.len() {
+        let e = entries[i]
+        let full = if prefix.is_empty() { e.name.clone() } else { "${prefix}/${e.name}" }
+        if e.is_dir() {
+            flatten_tree_modes(r, e.oid, full, mut out)?
+        } else if e.mode != 57344u32 {
+            out.insert(full, (e.mode, e.oid))
+        }
+    }
+}
+
+priv fn build_tree_items(r: Repo, items: [TreeBuildItem]) -> git.core.Oid needs { std.sys.Fs } fails { std.sys.IoError } {
+    let entries: Vec<git.core.TreeEntry> = []
+    let subdirs: Map<str, Vec<TreeBuildItem>> = Map.new()
+
+    for i in 0..items.len() {
+        let item = items[i]
+        let rel = item.rel_path
+        let slash_opt: Option<u64> = try {
+            .Some(rel.find("/")?)
+        } catch {
+            NotFound { .. } => .None,
+        }
+        if slash_opt is .Some(slash) {
+            let dir_name = rel[0..slash].clone()
+            let rest = rel[(slash + 1)..rel.len()].clone()
+            if rest.is_empty() {
+                continue
+            }
+            let bucket: Vec<TreeBuildItem> = subdirs.remove(dir_name) ?? []
+            bucket.push(TreeBuildItem {
+                rel_path: rest,
+                mode: item.mode,
+                blob_oid: item.blob_oid,
+            })
+            subdirs.insert(dir_name, move bucket)
+        } else if !rel.is_empty() {
+            entries.push(git.core.TreeEntry {
+                mode: item.mode,
+                name: rel.clone(),
+                oid: item.blob_oid,
+            })
+        }
+    }
+
+    let dir_keys = subdirs.keys_view()
+    for i in 0..dir_keys.len() {
+        let dir_name = dir_keys[i]
+        if subdirs.get_view(dir_name) is .Some(bucket) {
+            let sub_oid = build_tree_items(r, bucket.view_of())?
+            entries.push(git.core.TreeEntry {
+                mode: 16384u32,
+                name: dir_name.clone(),
+                oid: sub_oid,
+            })
+        }
+    }
+
+    let encoded = git.core.encode_tree(entries)
+    r.write_object(.Tree, encoded.view_of())?
+}
+
+priv fn write_tree_from_mode_map(r: Repo, files: Map<str, (u32, git.core.Oid)>) -> git.core.Oid needs { std.sys.Fs } fails { std.sys.IoError } {
+    let items: Vec<TreeBuildItem> = []
+    let keys = files.keys_view()
+    for i in 0..keys.len() {
+        let path = keys[i]
+        if files.lookup(path) is .Some((mode, oid)) {
+            items.push(TreeBuildItem {
+                rel_path: path.clone(),
+                mode,
+                blob_oid: oid,
+            })
+        }
+    }
+    build_tree_items(r, items.view_of())?
+}
+
+priv fn same_tree_entry(a: Option<(u32, git.core.Oid)>, b: Option<(u32, git.core.Oid)>) -> bool {
+    match (a, b) {
+        (.None, .None) => true,
+        (.Some((am, ao)), .Some((bm, bo))) => am == bm && ao == bo,
+        _ => false,
+    }
+}
+
+priv fn merge_tree_maps(
+    base_map: Map<str, (u32, git.core.Oid)>,
+    target_map: Map<str, (u32, git.core.Oid)>,
+    source_map: Map<str, (u32, git.core.Oid)>,
+) -> (Map<str, (u32, git.core.Oid)>, Vec<str>) {
+    let path_set: Set<str> = Set.new()
+    let t_keys = target_map.keys_view()
+    for i in 0..t_keys.len() {
+        path_set.insert(t_keys[i].clone())
+    }
+    let s_keys = source_map.keys_view()
+    for i in 0..s_keys.len() {
+        path_set.insert(s_keys[i].clone())
+    }
+
+    let all_paths: Vec<str> = []
+    let pview = path_set.items_view()
+    for i in 0..pview.len() {
+        all_paths.push(pview[i].clone())
+    }
+    all_paths.sort_by { a, b => cmp_str_lex(a, b) }
+
+    let merged: Map<str, (u32, git.core.Oid)> = Map.new()
+    let conflicts: Vec<str> = []
+
+    for i in 0..all_paths.len() {
+        let path = all_paths[i]
+        let b_opt = base_map.lookup(path)
+        let t_opt = target_map.lookup(path)
+        let s_opt = source_map.lookup(path)
+
+        if same_tree_entry(t_opt, s_opt) {
+            if t_opt is .Some(tv) {
+                merged.insert(path.clone(), tv)
+            }
+        } else if same_tree_entry(t_opt, b_opt) {
+            if s_opt is .Some(sv) {
+                merged.insert(path.clone(), sv)
+            }
+        } else if same_tree_entry(s_opt, b_opt) {
+            if t_opt is .Some(tv) {
+                merged.insert(path.clone(), tv)
+            }
+        } else {
+            conflicts.push(path.clone())
+        }
+    }
+    (merged, conflicts)
+}
+
+priv fn validate_short_ref_name(name: str) -> bool {
+    if name.is_empty() || name.starts_with("/") || name.ends_with("/") {
+        return false
+    }
+    if name.contains("..") || name.contains("//") || name.ends_with(".lock") {
+        return false
+    }
+    if name == "@" || name.contains("@{") {
+        return false
+    }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b <= 32u8 || b == 127u8 || b == '~' || b == '^' || b == ':' || b == '?' || b == '*' || b == '[' || b == '\\' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn resolve_target_refname(r: Repo, target_ref: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let name = target_ref.trim()
+    if name == "HEAD" {
+        let head = r.head_ref()?
+        if head.starts_with("refs/") {
+            head
+        } else {
+            "HEAD"
+        }
+    } else if name.starts_with("refs/") {
+        name.clone()
+    } else {
+        "refs/heads/${name}"
+    }
+}
+
+priv fn write_commit_obj(
+    r: Repo,
+    tree: git.core.Oid,
+    parents: Vec<git.core.Oid>,
+    author: git.core.Signature,
+    message: str,
+) -> git.core.Oid needs { std.sys.Fs } fails { std.sys.IoError } {
+    let c = git.core.Commit {
+        tree,
+        parents: parents.clone(),
+        author: author.clone(),
+        committer: author.clone(),
+        message: message.clone(),
+    }
+    let payload = git.core.encode_commit(c)
+    r.write_object(.Commit, payload.view_of())?
+}
+
+/// Diffs two trees (or an empty tree when `old_tree` is `.None` against `new_tree`)
+/// using mmapped `OdbSession` and O(1) identical-subtree skipping.
+pub fn Repo.diff_trees(r: Repo, old_tree: Option<git.core.Oid>, new_tree: git.core.Oid) -> Vec<ChangedFile> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let s = OdbSession.open(r)
+    defer OdbSession.close(move s)
+    s.diff_trees(old_tree, new_tree)?
+}
+
+/// Resolves `base_ref` and `head_ref` to commits and diffs their trees.
+pub fn Repo.diff_refs(r: Repo, base_ref: str, head_ref: str) -> Vec<ChangedFile> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let s = OdbSession.open(r)
+    defer OdbSession.close(move s)
+    let .Some(base_oid) = s.resolve_rev(base_ref) else {
+        fail std.sys.IoError { kind: .NotFound, path: base_ref.clone() }
+    }
+    let .Some(head_oid) = s.resolve_rev(head_ref) else {
+        fail std.sys.IoError { kind: .NotFound, path: head_ref.clone() }
+    }
+    let base_commit = sess_read_commit(mut s, base_oid)?
+    let head_commit = sess_read_commit(mut s, head_oid)?
+    s.diff_trees(.Some(base_commit.tree), head_commit.tree)?
+}
+
+/// Walks commits reachable from `head_ref` that are not reachable from `base_ref` using a max-heap.
+pub fn OdbSession.commits_between(mut s: OdbSession, base_oid: git.core.Oid, head_oid: git.core.Oid, max_count: u64) -> Vec<CommitSummary> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let out: Vec<CommitSummary> = []
+    if max_count == 0 {
+        return out
+    }
+    let exclude: Set<git.core.Oid> = Set.new()
+    let base_stack: Vec<git.core.Oid> = [base_oid]
+    while base_stack.len() > 0 {
+        let cur = base_stack.pop() catch { NotFound { .. } => break }
+        if !exclude.insert(cur) {
+            continue
+        }
+        let c = sess_read_commit(mut s, cur)?
+        for i in 0..c.parents.len() {
+            base_stack.push(c.parents[i])
+        }
+    }
+
+    if exclude.contains(head_oid) {
+        return out
+    }
+
+    let seen: Set<git.core.Oid> = Set.new()
+    let heap: std.BinaryHeap<CommitHeapItem> = std.BinaryHeap.new()
+    let seq: u64 = 0
+    seen.insert(head_oid)
+    let head_commit = sess_read_commit(mut s, head_oid)?
+    let h_ts = head_commit.committer.timestamp
+    heap.push(CommitHeapItem { timestamp: h_ts, seq, oid: head_oid, commit: move head_commit })
+    seq += 1
+
+    while out.len() < max_count {
+        let .Some(item) = heap.pop() else { break }
+        for i in 0..item.commit.parents.len() {
+            let p_oid = item.commit.parents[i]
+            if !exclude.contains(p_oid) && seen.insert(p_oid) {
+                let p_opt: Option<git.core.Commit> = try {
+                    .Some(sess_read_commit(mut s, p_oid)?)
+                } catch {
+                    std.sys.IoError { kind, .. } if kind == .NotFound => .None,
+                    e => fail e,
+                }
+                if p_opt is .Some(p_commit) {
+                    let p_ts = p_commit.committer.timestamp
+                    heap.push(CommitHeapItem { timestamp: p_ts, seq, oid: p_oid, commit: move p_commit })
+                    seq += 1
+                }
+            }
+        }
+        out.push(CommitSummary { oid: item.oid, commit: move item.commit })
+    }
+    out
+}
+
+/// Walks commits reachable from `head_ref` that are not reachable from `base_ref`.
+pub fn Repo.commits_between(r: Repo, base_ref: str, head_ref: str, max_count: u64) -> Vec<CommitSummary> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let s = OdbSession.open(r)
+    defer OdbSession.close(move s)
+    let .Some(base_oid) = s.resolve_rev(base_ref) else {
+        fail std.sys.IoError { kind: .NotFound, path: base_ref.clone() }
+    }
+    let .Some(head_oid) = s.resolve_rev(head_ref) else {
+        fail std.sys.IoError { kind: .NotFound, path: head_ref.clone() }
+    }
+    s.commits_between(base_oid, head_oid, max_count)?
+}
+
+/// Finds the lowest common ancestor commit OID of `a` and `b` via BFS using `OdbSession` and `Set<Oid>`.
+pub fn OdbSession.find_merge_base(mut s: OdbSession, a: git.core.Oid, b: git.core.Oid) -> Option<git.core.Oid> needs { std.sys.Fs } {
+    if a == b {
+        return .Some(a)
+    }
+    let ancestors_a: Set<git.core.Oid> = Set.new()
+    let queue_a: Vec<git.core.Oid> = [a]
+    let head_a: u64 = 0
+    while head_a < queue_a.len() {
+        let cur = queue_a[head_a]
+        head_a += 1
+        if !ancestors_a.insert(cur) {
+            continue
+        }
+        let c_opt: Option<git.core.Commit> = try {
+            .Some(sess_read_commit(mut s, cur)?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+            std.Malformed { .. } => .None,
+        }
+        if c_opt is .Some(c) {
+            for i in 0..c.parents.len() {
+                queue_a.push(c.parents[i])
+            }
+        }
+    }
+
+    let seen_b: Set<git.core.Oid> = Set.new()
+    let queue_b: Vec<git.core.Oid> = [b]
+    let head_b: u64 = 0
+    while head_b < queue_b.len() {
+        let cur = queue_b[head_b]
+        head_b += 1
+        if seen_b.contains(cur) {
+            continue
+        }
+        if ancestors_a.contains(cur) {
+            return .Some(cur)
+        }
+        seen_b.insert(cur)
+        let c_opt: Option<git.core.Commit> = try {
+            .Some(sess_read_commit(mut s, cur)?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+            std.Malformed { .. } => .None,
+        }
+        if c_opt is .Some(c) {
+            for i in 0..c.parents.len() {
+                queue_b.push(c.parents[i])
+            }
+        }
+    }
+    .None
+}
+
+/// Finds the lowest common ancestor commit OID of `a` and `b` via BFS.
+pub fn Repo.find_merge_base(r: Repo, a: git.core.Oid, b: git.core.Oid) -> Option<git.core.Oid> needs { std.sys.Fs } {
+    let s = OdbSession.open(r)
+    defer OdbSession.close(move s)
+    s.find_merge_base(a, b)
+}
+
+/// Checks 3-way file-level mergeability of `source_ref` into `target_ref`.
+pub fn Repo.check_mergeable(r: Repo, source_ref: str, target_ref: str) -> Result<bool, Vec<str>> needs { std.sys.Fs } {
+    let .Some(source_oid) = r.resolve_ref(source_ref) else {
+        return .Err([source_ref.clone()])
+    }
+    let .Some(target_oid) = r.resolve_ref(target_ref) else {
+        return .Err([target_ref.clone()])
+    }
+    if source_oid == target_oid {
+        return .Ok(true)
+    }
+
+    let base_oid = r.find_merge_base(target_oid, source_oid)
+    let maps_res: Result<(Map<str, (u32, git.core.Oid)>, Map<str, (u32, git.core.Oid)>, Map<str, (u32, git.core.Oid)>), str> = try {
+        let base_map: Map<str, (u32, git.core.Oid)> = Map.new()
+        if base_oid is .Some(bo) {
+            let bc = read_commit_checked(r, bo)?
+            flatten_tree_modes(r, bc.tree, "", mut base_map)?
+        }
+        let target_map: Map<str, (u32, git.core.Oid)> = Map.new()
+        let tc = read_commit_checked(r, target_oid)?
+        flatten_tree_modes(r, tc.tree, "", mut target_map)?
+        let source_map: Map<str, (u32, git.core.Oid)> = Map.new()
+        let sc = read_commit_checked(r, source_oid)?
+        flatten_tree_modes(r, sc.tree, "", mut source_map)?
+        .Ok((base_map, target_map, source_map))
+    } catch {
+        std.sys.IoError { path, .. } => .Err(path),
+        std.Malformed { .. } => .Err("corrupt git object"),
+    }
+    let (base_map, target_map, source_map) = match maps_res {
+        .Ok(v) => v,
+        .Err(err_path) => return .Err([err_path]),
+    }
+
+    let (_, conflicts) = merge_tree_maps(base_map, target_map, source_map)
+    if conflicts.len() == 0 {
+        .Ok(true)
+    } else {
+        .Err(conflicts)
+    }
+}
+
+/// Merges `source_ref` into `target_ref` using mode `"merge"`, `"squash"`, or `"ff"`.
+pub fn Repo.merge_branches(
+    r: Repo,
+    source_ref: str,
+    target_ref: str,
+    author: git.core.Signature,
+    message: str,
+    mode: str,
+) -> MergeResult needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let .Some(source_oid) = r.resolve_ref(source_ref) else {
+        fail std.sys.IoError { kind: .NotFound, path: source_ref.clone() }
+    }
+    let .Some(target_oid) = r.resolve_ref(target_ref) else {
+        fail std.sys.IoError { kind: .NotFound, path: target_ref.clone() }
+    }
+    let target_refname = resolve_target_refname(r, target_ref)?
+
+    if source_oid == target_oid {
+        return .UpToDate(target_oid)
+    }
+
+    let base_oid = r.find_merge_base(target_oid, source_oid)
+    if mode == "ff" {
+        if base_oid == .Some(target_oid) {
+            r.update_ref(target_refname, source_oid)?
+            return .FastForward(source_oid)
+        }
+        if base_oid == .Some(source_oid) {
+            return .UpToDate(target_oid)
+        }
+    }
+
+    let base_map: Map<str, (u32, git.core.Oid)> = Map.new()
+    if base_oid is .Some(bo) {
+        let bc = read_commit_checked(r, bo)?
+        flatten_tree_modes(r, bc.tree, "", mut base_map)?
+    }
+    let target_map: Map<str, (u32, git.core.Oid)> = Map.new()
+    let tc = read_commit_checked(r, target_oid)?
+    flatten_tree_modes(r, tc.tree, "", mut target_map)?
+    let source_map: Map<str, (u32, git.core.Oid)> = Map.new()
+    let sc = read_commit_checked(r, source_oid)?
+    flatten_tree_modes(r, sc.tree, "", mut source_map)?
+
+    let (merged_map, conflicts) = merge_tree_maps(base_map, target_map, source_map)
+    if conflicts.len() > 0 {
+        return .Conflict(conflicts)
+    }
+
+    let merged_tree = write_tree_from_mode_map(r, merged_map)?
+    if mode == "squash" {
+        let new_oid = write_commit_obj(r, merged_tree, [target_oid], author, message)?
+        r.update_ref(target_refname, new_oid)?
+        .Squashed(new_oid)
+    } else {
+        let new_oid = write_commit_obj(r, merged_tree, [target_oid, source_oid], author, message)?
+        r.update_ref(target_refname, new_oid)?
+        .Merged(new_oid)
+    }
+}
+
+/// Validates `branch_name` and creates `refs/heads/<branch_name>` pointing to `start_ref`.
+pub fn Repo.create_branch(r: Repo, branch_name: str, start_ref: str) -> git.core.Oid needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !validate_short_ref_name(branch_name) {
+        fail std.sys.IoError { kind: .Invalid, path: branch_name.clone() }
+    }
+    let .Some(oid) = r.resolve_ref(start_ref) else {
+        fail std.sys.IoError { kind: .NotFound, path: start_ref.clone() }
+    }
+    r.update_ref("refs/heads/${branch_name}", oid)?
+    oid
+}
+
+/// Validates `tag_name` and creates `refs/tags/<tag_name>` pointing to `target_ref`.
+pub fn Repo.create_tag(r: Repo, tag_name: str, target_ref: str) -> git.core.Oid needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !validate_short_ref_name(tag_name) {
+        fail std.sys.IoError { kind: .Invalid, path: tag_name.clone() }
+    }
+    let .Some(oid) = r.resolve_ref(target_ref) else {
+        fail std.sys.IoError { kind: .NotFound, path: target_ref.clone() }
+    }
+    r.update_ref("refs/tags/${tag_name}", oid)?
+    oid
+}
+
+/// Forks `r` into a new bare repository at `dest_git_dir`, copying all reachable objects, refs, and `HEAD`.
+pub fn Repo.fork_to(r: Repo, dest_git_dir: str) -> Repo needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let dest = Repo.init_bare(dest_git_dir)?
+    let refs = r.list_refs()
+    let wants: Vec<git.core.Oid> = []
+    if r.resolve_ref("HEAD") is .Some(head_oid) {
+        wants.push(head_oid)
+    }
+    for i in 0..refs.len() {
+        wants.push(refs[i].oid)
+    }
+
+    if wants.len() > 0 {
+        let entries = r.collect_reachable(wants.view_of(), [])?
+        for i in 0..entries.len() {
+            let e = entries[i]
+            let _ = dest.write_object(e.kind, e.payload.view_of())?
+        }
+    }
+
+    for i in 0..refs.len() {
+        let re = refs[i]
+        dest.update_ref(re.name, re.oid)?
+    }
+
+    let src_head = std.path.join(r.git_dir, "HEAD")
+    let dst_head = std.path.join(dest.git_dir, "HEAD")
+    let head_bytes_opt: Option<Vec<u8>> = try {
+        .Some(std.sys.Fs.read(src_head)?)
+    } catch {
+        std.sys.IoError { kind, .. } if kind == .NotFound => .None,
+        e => fail e,
+    }
+    if head_bytes_opt is .Some(head_bytes) {
+        std.sys.Fs.write_atomic(dst_head, head_bytes.view_of())?
+    }
+    dest
+}
+
+/// Performs case-insensitive live code search across all non-binary blobs in `ref_name`.
+pub fn Repo.search_code(r: Repo, ref_name: str, query: str, max_hits: u64) -> Vec<CodeMatch> needs { std.sys.Fs } {
+    let out: Vec<CodeMatch> = []
+    if max_hits == 0 || query.is_empty() {
+        return out
+    }
+    let .Some(oid) = r.resolve_ref(ref_name) else {
+        return out
+    }
+    let commit = read_commit_checked(r, oid) catch {
+        std.sys.IoError { .. } => return out,
+        std.Malformed { .. } => return out,
+    }
+    let files: Map<str, git.core.Oid> = Map.new()
+    let flattened = try {
+        flatten_tree_oids(r, commit.tree, "", mut files)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+        std.Malformed { .. } => false,
+    }
+    if !flattened {
+        return out
+    }
+
+    let all_paths: Vec<str> = []
+    let keys = files.keys_view()
+    for i in 0..keys.len() {
+        all_paths.push(keys[i].clone())
+    }
+    all_paths.sort_by { a, b => cmp_str_lex(a, b) }
+
+    let q_lower = ascii_lower(query)
+    for i in 0..all_paths.len() {
+        if out.len() >= max_hits {
+            break
+        }
+        let path = all_paths[i]
+        let .Some(blob_oid) = files.lookup(path) else { continue }
+        let .Some(text) = read_blob_text_opt(r, blob_oid) else { continue }
+        let lines = split_text_lines(text)
+        for j in 0..lines.len() {
+            let line = lines[j]
+            if ascii_lower(line).contains(q_lower) {
+                out.push(CodeMatch {
+                    path: path.clone(),
+                    line_num: j + 1,
+                    line_text: line.clone(),
+                })
+                if out.len() >= max_hits {
+                    break
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Computes per-line blame for `path` at `ref_name`, walking up to 64 first-parent commits.
+pub fn Repo.blame_file(r: Repo, ref_name: str, path: str) -> Vec<BlameLine> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let .Some(start_oid) = r.resolve_ref(ref_name) else {
+        fail std.sys.IoError { kind: .NotFound, path: ref_name.clone() }
+    }
+    let start_commit = read_commit_checked(r, start_oid)?
+    let .Some(start_entry) = r.resolve_tree_path(start_commit.tree, path) else {
+        return []
+    }
+    if start_entry.is_dir() {
+        return []
+    }
+
+    let cur_text = read_blob_text_or_empty(r, start_entry.oid)?
+    let orig_lines = split_text_lines(cur_text)
+    let n = orig_lines.len()
+    if n == 0 {
+        return []
+    }
+
+    let assigned: Vec<bool> = []
+    let blame_oid: Vec<git.core.Oid> = []
+    let blame_author: Vec<str> = []
+    let blame_ts: Vec<i64> = []
+    let line_map: Vec<Option<u64>> = []
+    for i in 0..n {
+        assigned.push(false)
+        blame_oid.push(start_oid)
+        blame_author.push(start_commit.author.name.clone())
+        blame_ts.push(start_commit.author.timestamp)
+        line_map.push(.Some(i))
+    }
+
+    let cur_oid = start_oid
+    let cur_commit = start_commit
+    let cur_blob_oid = start_entry.oid
+    let remaining = n
+    let steps: u64 = 0
+    let max_steps: u64 = 64
+
+    while remaining > 0 && steps < max_steps {
+        steps += 1
+        if cur_commit.parents.len() == 0 {
+            break
+        }
+        let parent_oid = cur_commit.parents[0]
+        let parent_commit = read_commit_checked(r, parent_oid)?
+        let .Some(parent_entry) = r.resolve_tree_path(parent_commit.tree, path) else {
+            break
+        }
+        if parent_entry.is_dir() {
+            break
+        }
+        if parent_entry.oid == cur_blob_oid {
+            cur_oid = parent_oid
+            cur_commit = parent_commit
+            continue
+        }
+
+        let parent_text = read_blob_text_or_empty(r, parent_entry.oid)?
+        let parent_lines = split_text_lines(parent_text)
+        let next_map: Vec<Option<u64>> = []
+        for _ in 0..parent_lines.len() {
+            next_map.push(.None)
+        }
+
+        let diff = git.core.diff_lines(parent_text, cur_text)
+        for k in 0..diff.lines.len() {
+            let dl = diff.lines[k]
+            match dl.op {
+                .Added => {
+                    if dl.new_line > 0 && dl.new_line <= line_map.len() {
+                        if line_map[dl.new_line - 1] is .Some(orig_idx) {
+                            if !assigned[orig_idx] {
+                                assigned[orig_idx] = true
+                                blame_oid[orig_idx] = cur_oid
+                                blame_author[orig_idx] = cur_commit.author.name.clone()
+                                blame_ts[orig_idx] = cur_commit.author.timestamp
+                                remaining -= 1
+                            }
+                        }
+                    }
+                },
+                .Context => {
+                    if dl.new_line > 0 && dl.new_line <= line_map.len() && dl.old_line > 0 && dl.old_line <= next_map.len() {
+                        if line_map[dl.new_line - 1] is .Some(orig_idx) {
+                            next_map[dl.old_line - 1] = .Some(orig_idx)
+                        }
+                    }
+                },
+                .Removed => {},
+            }
+        }
+
+        cur_oid = parent_oid
+        cur_commit = parent_commit
+        cur_blob_oid = parent_entry.oid
+        cur_text = parent_text
+        line_map = move next_map
+    }
+
+    for i in 0..n {
+        if !assigned[i] {
+            blame_oid[i] = cur_oid
+            blame_author[i] = cur_commit.author.name.clone()
+            blame_ts[i] = cur_commit.author.timestamp
+        }
+    }
+
+    let out: Vec<BlameLine> = []
+    for i in 0..n {
+        let bo = blame_oid[i]
+        out.push(BlameLine {
+            line_num: i + 1,
+            oid_hex: bo.to_hex(),
+            oid_short: bo.short_hex(),
+            author: blame_author[i].clone(),
+            timestamp: blame_ts[i],
+            text: orig_lines[i].clone(),
+        })
+    }
+    out
+}

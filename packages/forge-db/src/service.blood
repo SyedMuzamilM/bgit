@@ -1,0 +1,39 @@
+namespace forge.db
+
+/// Swappable metadata storage effect for handlers, decoupled from the backing engine.
+pub shareable service MetadataStore {
+    fn list_repos() -> Vec<RepoRecord>;
+    fn get_repo(owner: str, name: str) -> Option<RepoRecord>;
+    fn search_repos(query: str) -> Vec<RepoRecord>;
+    fn list_issues(repo_key: str) -> Vec<IssueRecord>;
+    fn list_prs(repo_key: str) -> Vec<PrRecord>;
+}
+
+/// Live `MetadataStore` layer backed by a mutex-guarded `ForgeStore`.
+pub layer MetadataStore.Live(store: std.sync.Shared<std.sync.Mutex<ForgeStore>>): MetadataStore {
+    fn list_repos() -> Vec<RepoRecord> {
+        std.sync.Shared.with_mutex<ForgeStore, Vec<RepoRecord>>(store, |mut st: ForgeStore| -> Vec<RepoRecord> {
+            forge.db.list_repos(st)
+        })
+    }
+    fn get_repo(owner: str, name: str) -> Option<RepoRecord> {
+        std.sync.Shared.with_mutex<ForgeStore, Option<RepoRecord>>(store, |mut st: ForgeStore| -> Option<RepoRecord> {
+            forge.db.get_repo(st, owner, name)
+        })
+    }
+    fn search_repos(query: str) -> Vec<RepoRecord> {
+        std.sync.Shared.with_mutex<ForgeStore, Vec<RepoRecord>>(store, |mut st: ForgeStore| -> Vec<RepoRecord> {
+            forge.db.search_repos(st, query)
+        })
+    }
+    fn list_issues(repo_key: str) -> Vec<IssueRecord> {
+        std.sync.Shared.with_mutex<ForgeStore, Vec<IssueRecord>>(store, |mut st: ForgeStore| -> Vec<IssueRecord> {
+            forge.db.list_issues(st, repo_key)
+        })
+    }
+    fn list_prs(repo_key: str) -> Vec<PrRecord> {
+        std.sync.Shared.with_mutex<ForgeStore, Vec<PrRecord>>(store, |mut st: ForgeStore| -> Vec<PrRecord> {
+            forge.db.list_prs(st, repo_key)
+        })
+    }
+}

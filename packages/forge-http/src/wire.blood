@@ -1,0 +1,301 @@
+namespace forge.http
+
+priv const DIGITS2: str = "00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899"
+priv const WEEKDAYS: str = "ThuFriSatSunMonTueWed"
+priv const MONTHS: str = "JanFebMarAprMayJunJulAugSepOctNovDec"
+
+/// Fast 2-digit LUT integer formatter into a 20-byte stack buffer (zero heap allocations).
+pub fn push_u64_fast(mut out: std.bytes.Bytes, n: u64) {
+    if n == 0 {
+        out.push_byte('0')
+        return
+    }
+    let dtab: [u8] = DIGITS2
+    let buf: [u8; 20] = [0u8; 20]
+    let pos: u64 = 20
+    let rem: u64 = n
+    while rem >= 100 {
+        let idx: u64 = (rem % 100) * 2
+        rem = rem / 100
+        pos -= 2
+        buf[pos] = dtab[idx]
+        buf[pos + 1] = dtab[idx + 1]
+    }
+    if rem >= 10 {
+        let idx: u64 = rem * 2
+        pos -= 2
+        buf[pos] = dtab[idx]
+        buf[pos + 1] = dtab[idx + 1]
+    } else {
+        pos -= 1
+        buf[pos] = ('0' + rem.to_u8())
+    }
+    out.push_bytes(buf[pos..20])
+}
+
+priv fn push_2digits(mut out: std.bytes.Bytes, v: u64) {
+    let dtab: [u8] = DIGITS2
+    let idx: u64 = (v % 100) * 2
+    out.push_byte(dtab[idx])
+    out.push_byte(dtab[idx + 1])
+}
+
+priv fn push_4digits(mut out: std.bytes.Bytes, y: i64) {
+    let yy: u64 = if y < 0 { 0 } else { y.to_u64() }
+    let dtab: [u8] = DIGITS2
+    let hi: u64 = ((yy / 100) % 100) * 2
+    let lo: u64 = (yy % 100) * 2
+    let buf: [u8; 4] = [dtab[hi], dtab[hi + 1], dtab[lo], dtab[lo + 1]]
+    out.push_bytes(buf[0..4])
+}
+
+/// Formats `unix_secs` as an IMF-fixdate (RFC 9110): `Wed, 23 Dec 2026 04:45:00 GMT`.
+/// Zero heap allocations.
+pub fn format_http_date(unix_secs: i64, mut out: std.bytes.Bytes) {
+    let days: i64 = unix_secs / 86400
+    let sod: i64 = unix_secs % 86400
+    if sod < 0 {
+        sod += 86400
+        days -= 1
+    }
+    // Day of week: 1970-01-01 (day 0) was Thursday.
+    let wday: i64 = days % 7
+    if wday < 0 { wday += 7 }
+
+    // Howard Hinnant's civil_from_days algorithm.
+    let z: i64 = days + 719468
+    let era: i64 = if z >= 0 { z / 146097 } else { (z - 146096) / 146097 }
+    let doe: i64 = z - era * 146097
+    let yoe: i64 = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let y: i64 = yoe + era * 400
+    let doy: i64 = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp: i64 = (5 * doy + 2) / 153
+    let d: i64 = doy - (153 * mp + 2) / 5 + 1
+    let m: i64 = if mp < 10 { mp + 3 } else { mp - 9 }
+    let year: i64 = if m <= 2 { y + 1 } else { y }
+
+    let hour: u64 = (sod / 3600).to_u64()
+    let min: u64 = ((sod % 3600) / 60).to_u64()
+    let sec: u64 = (sod % 60).to_u64()
+
+    let wbytes: [u8] = WEEKDAYS
+    let woff: u64 = wday.to_u64() * 3
+    let mbytes: [u8] = MONTHS
+    let moff: u64 = (m - 1).to_u64() * 3
+
+    out.push_bytes(wbytes[woff..woff + 3])
+    out.push_str(", ")
+    push_2digits(mut out, d.to_u64())
+    out.push_byte(' ')
+    out.push_bytes(mbytes[moff..moff + 3])
+    out.push_byte(' ')
+    push_4digits(mut out, year)
+    out.push_byte(' ')
+    push_2digits(mut out, hour)
+    out.push_byte(':')
+    push_2digits(mut out, min)
+    out.push_byte(':')
+    push_2digits(mut out, sec)
+    out.push_str(" GMT")
+}
+
+pub struct DateCache {
+    pub last_sec: i64,
+    pub cached: std.bytes.Bytes,
+}
+
+pub fn DateCache.new() -> DateCache {
+    DateCache {
+        last_sec: -1,
+        cached: std.bytes.Bytes.with_capacity(32),
+    }
+}
+
+pub fn DateCache.refresh(mut d: DateCache, unix_secs: i64) {
+    if d.last_sec != unix_secs {
+        d.cached.clear()
+        format_http_date(unix_secs, mut d.cached)
+        d.last_sec = unix_secs
+    }
+}
+
+pub fn status_reason(status: u16) -> str {
+    match status {
+        100 => "Continue",
+        101 => "Switching Protocols",
+        200 => "OK",
+        201 => "Created",
+        202 => "Accepted",
+        204 => "No Content",
+        206 => "Partial Content",
+        301 => "Moved Permanently",
+        302 => "Found",
+        303 => "See Other",
+        304 => "Not Modified",
+        307 => "Temporary Redirect",
+        308 => "Permanent Redirect",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        408 => "Request Timeout",
+        409 => "Conflict",
+        413 => "Payload Too Large",
+        415 => "Unsupported Media Type",
+        422 => "Unprocessable Content",
+        429 => "Too Many Requests",
+        500 => "Internal Server Error",
+        501 => "Not Implemented",
+        502 => "Bad Gateway",
+        503 => "Service Unavailable",
+        504 => "Gateway Timeout",
+        _ => "Unknown",
+    }
+}
+
+/// Writes an HTTP/1.1 response head into `out` with zero heap allocations (when `out` has capacity).
+pub fn write_response_head(
+    status: u16,
+    content_type: str,
+    extra: [Header],
+    content_len: u64,
+    date_bytes: [u8],
+    keep_alive: bool,
+    mut out: std.bytes.Bytes,
+) {
+    out.push_str("HTTP/1.1 ")
+    push_u64_fast(mut out, status.to_u64())
+    out.push_byte(' ')
+    out.push_str(status_reason(status))
+    if content_type.len() > 0 {
+        out.push_str("\r\nContent-Type: ")
+        out.push_str(content_type)
+    }
+    out.push_str("\r\nContent-Length: ")
+    push_u64_fast(mut out, content_len)
+    if date_bytes.len() > 0 {
+        out.push_str("\r\nDate: ")
+        out.push_bytes(date_bytes)
+    }
+    if keep_alive {
+        out.push_str("\r\nConnection: keep-alive\r\nServer: bloodgit\r\n")
+    } else {
+        out.push_str("\r\nConnection: close\r\nServer: bloodgit\r\n")
+    }
+    let extra_n: u64 = extra.len()
+    for i in 0..extra_n {
+        out.push_str(extra[i].name)
+        out.push_str(": ")
+        out.push_str(extra[i].value)
+        out.push_str("\r\n")
+    }
+    out.push_str("\r\n")
+}
+
+/// Writes a prebuilt HTTP/1.1 wire response into `out`, patching `Connection: keep-alive`
+/// to `Connection: close` when `keep_alive == false` so `libcurl`/Git sees an exact header.
+pub fn write_prebuilt_wire(wire: [u8], keep_alive: bool, mut out: std.bytes.Bytes) {
+    if keep_alive {
+        out.push_bytes(wire)
+        return
+    }
+    let head_end: u64 = simd_find_head_end(wire, 0, wire.len())
+    if head_end == wire.len() {
+        out.push_bytes(wire)
+        return
+    }
+    let headers_limit: u64 = head_end + 2
+    let needle: str = "connection: keep-alive"
+    let nlen: u64 = needle.len()
+    let pos: u64 = 0
+    while pos + nlen <= headers_limit {
+        if wire[pos] == '\r' && pos + 1 < headers_limit && wire[pos + 1] == '\n' {
+            let line_start: u64 = pos + 2
+            if line_start + nlen <= headers_limit &&
+                std.bytes.eq_ignore_ascii_case(wire, line_start, line_start + nlen, needle) {
+                let after: u64 = line_start + nlen
+                if after + 2 <= wire.len() && wire[after] == '\r' && wire[after + 1] == '\n' {
+                    out.push_bytes(wire[0..line_start])
+                    out.push_str("Connection: close\r\n")
+                    out.push_bytes(wire[after + 2..wire.len()])
+                    return
+                }
+            }
+        }
+        pos += 1
+    }
+    out.push_bytes(wire)
+}
+
+pub fn encode_response(r: Response, date_bytes: [u8], keep_alive: bool, mut out: std.bytes.Bytes) {
+    match r.prebuilt_wire {
+        .Some(wire) => {
+            write_prebuilt_wire(wire.view_of(), keep_alive, mut out)
+        },
+        .None => {
+            write_response_head(
+                r.status,
+                r.content_type,
+                r.extra_headers.view_of(),
+                r.body.len(),
+                date_bytes,
+                keep_alive,
+                mut out,
+            )
+            out.push_bytes(r.body.view_of())
+        },
+    }
+}
+
+/// Prebuilds a complete HTTP/1.1 wire response (status line + headers + body) for ISG/immutable caching.
+/// Pass empty strings to omit `Cache-Control`, `ETag`, or `X-Cache`.
+pub fn prebuild_response(
+    status: u16,
+    content_type: str,
+    cache_control: str,
+    etag: str,
+    x_cache: str,
+    body: [u8],
+) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(body.len() + 224)
+    out.push_str("HTTP/1.1 ")
+    push_u64_fast(mut out, status.to_u64())
+    out.push_byte(' ')
+    out.push_str(status_reason(status))
+    if content_type.len() > 0 {
+        out.push_str("\r\nContent-Type: ")
+        out.push_str(content_type)
+    }
+    out.push_str("\r\nContent-Length: ")
+    push_u64_fast(mut out, body.len())
+    if cache_control.len() > 0 {
+        out.push_str("\r\nCache-Control: ")
+        out.push_str(cache_control)
+    }
+    if etag.len() > 0 {
+        out.push_str("\r\nETag: ")
+        out.push_str(etag)
+    }
+    if x_cache.len() > 0 {
+        out.push_str("\r\nX-Cache: ")
+        out.push_str(x_cache)
+    }
+    out.push_str("\r\nConnection: keep-alive\r\nServer: bloodgit\r\n\r\n")
+    out.push_bytes(body)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Prebuilds a complete HTTP/1.1 wire response with arbitrary custom headers.
+pub fn prebuild_response_with_headers(
+    status: u16,
+    content_type: str,
+    extra: [Header],
+    body: [u8],
+) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(body.len() + 224)
+    let empty_date: [u8] = []
+    write_response_head(status, content_type, extra, body.len(), empty_date, true, mut out)
+    out.push_bytes(body)
+    std.bytes.Bytes.into_vec(move out)
+}

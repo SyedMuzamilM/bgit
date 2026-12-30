@@ -1,0 +1,10 @@
+/// Pure-Blood Git CLI (`bgit`) compatible with real Git repositories.
+Package {
+    name: "bgit"
+    src: "src"
+    entry: "bgit.main"
+    deps: [
+        Dep { name: "git.core", caps: [] }
+        Dep { name: "git.odb", caps: [.Fs] }
+    ]
+}

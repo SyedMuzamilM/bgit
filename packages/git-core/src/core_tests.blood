@@ -1,0 +1,502 @@
+namespace git.core
+
+test "oid empty blob real git sha1" {
+    let empty: [u8] = []
+    let o = Oid.hash_object(.Blob, empty)
+    assert(o.to_hex() == "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391")
+    assert(o.short_hex() == "e69de29")
+    assert(!o.is_zero())
+    assert(Oid.zero().is_zero())
+}
+
+test "oid hello newline real git sha1" {
+    let data = std.bytes.of_str("hello\n")
+    let o = Oid.hash_object(.Blob, data.view_of())
+    assert(o.to_hex() == "ce013625030ba8dba906f756967f9e9ca394464a")
+    assert(o.short_hex() == "ce01362")
+    let parsed = Oid.from_hex("CE013625030BA8DBA906F756967F9E9CA394464A")?
+    assert(parsed == o)
+}
+
+test "oid from_hex rejects malformed" {
+    let bad_len = try {
+        let _ = Oid.from_hex("abcd")?
+        false
+    } catch {
+        std.Malformed { .. } => true,
+    }
+    assert(bad_len)
+
+    let bad_char = try {
+        let _ = Oid.from_hex("ge013625030ba8dba906f756967f9e9ca394464a")?
+        false
+    } catch {
+        std.Malformed { .. } => true,
+    }
+    assert(bad_char)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn hash_hello_zero_alloc() -> Oid {
+    let msg: [u8; 6] = ['h', 'e', 'l', 'l', 'o', '\n']
+    Oid.hash_object(.Blob, msg)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn from_hex_zero_alloc() -> bool {
+    let o = Oid.from_hex("e69de29bb2d1d6434b8b29ae775ad8c2e48c5391") catch {
+        std.Malformed { .. } => return false,
+    }
+    o.bytes[0] == 0xe6u8 && o.bytes[19] == 0x91u8
+}
+
+test "oid hash_object and from_hex zero heap allocs" {
+    let o = hash_hello_zero_alloc()
+    assert(o.bytes[0] == 0xceu8 && o.bytes[19] == 0x4au8)
+    assert(from_hex_zero_alloc())
+}
+
+test "loose object encode decode roundtrip" {
+    let payload = std.bytes.of_str("hello bloodgit loose object\n")
+    let compressed = encode_loose(.Blob, payload.view_of())
+    let decoded = decode_loose(compressed.view_of())?
+    assert(decoded.kind == .Blob)
+    assert(decoded.payload == payload)
+
+    let empty: Vec<u8> = []
+    let enc_empty = encode_loose(.Blob, empty.view_of())
+    let dec_empty = decode_loose(enc_empty.view_of())?
+    assert(dec_empty.kind == .Blob)
+    assert(dec_empty.payload.len() == 0)
+}
+
+test "tree canonical git directory sort and roundtrip" {
+    let o1 = Oid.from_hex("1111111111111111111111111111111111111111")?
+    let o2 = Oid.from_hex("2222222222222222222222222222222222222222")?
+    let o3 = Oid.from_hex("3333333333333333333333333333333333333333")?
+    let o4 = Oid.from_hex("4444444444444444444444444444444444444444")?
+    // In ASCII: '-' (45) < '.' (46) < '/' (47)
+    // So Git canonical order is: "a-file", "a.txt", "a" (dir -> "a/"), "b"
+    let entries: Vec<TreeEntry> = [
+        TreeEntry { mode: 33188u32, name: "b", oid: o4 },
+        TreeEntry { mode: 16384u32, name: "a", oid: o3 },
+        TreeEntry { mode: 33188u32, name: "a.txt", oid: o2 },
+        TreeEntry { mode: 33261u32, name: "a-file", oid: o1 },
+    ]
+    let encoded = encode_tree(entries)
+    let parsed = parse_tree(encoded.view_of())?
+    assert(parsed.len() == 4)
+    assert(parsed[0].name == "a-file")
+    assert(parsed[0].mode_str() == "100755")
+    assert(parsed[1].name == "a.txt")
+    assert(parsed[1].mode_str() == "100644")
+    assert(parsed[2].name == "a")
+    assert(parsed[2].is_dir())
+    assert(parsed[2].mode_str() == "40000")
+    assert(parsed[3].name == "b")
+}
+
+test "commit roundtrip with 0 1 and 2 parents" {
+    let tree = Oid.from_hex("4b825dc642cb6eb9a060e54bf8d69288fbee4904")?
+    let p1 = Oid.from_hex("1111111111111111111111111111111111111111")?
+    let p2 = Oid.from_hex("2222222222222222222222222222222222222222")?
+    let sig = Signature { name: "Ada Lovelace", email: "ada@example.com", timestamp: 1700000000, tz: "+0530" }
+
+    // 0 parents (root commit)
+    let c0 = Commit { tree, parents: [], author: sig.clone(), committer: sig.clone(), message: "Initial commit\n\nBody line.\n" }
+    let p0 = parse_commit(encode_commit(c0).view_of())?
+    assert(p0.parents.len() == 0)
+    assert(p0.subject() == "Initial commit")
+    assert(p0.author.name == "Ada Lovelace")
+    assert(p0.author.email == "ada@example.com")
+    assert(p0.author.timestamp == 1700000000)
+    assert(p0.author.tz == "+0530")
+    assert(p0.message == "Initial commit\n\nBody line.\n")
+
+    // 1 parent
+    let c1 = Commit { tree, parents: [p1], author: sig.clone(), committer: sig.clone(), message: "Second commit\n" }
+    let p1_dec = parse_commit(encode_commit(c1).view_of())?
+    assert(p1_dec.parents.len() == 1)
+    assert(p1_dec.parents[0] == p1)
+    assert(p1_dec.subject() == "Second commit")
+
+    // 2 parents (merge commit)
+    let c2 = Commit { tree, parents: [p1, p2], author: sig.clone(), committer: sig, message: "Merge branch 'feat'\n" }
+    let p2_dec = parse_commit(encode_commit(c2).view_of())?
+    assert(p2_dec.parents.len() == 2)
+    assert(p2_dec.parents[0] == p1 && p2_dec.parents[1] == p2)
+    assert(p2_dec.subject() == "Merge branch 'feat'")
+}
+
+test "commit parse skips gpgsig continuation header" {
+    let raw = "tree 4b825dc642cb6eb9a060e54bf8d69288fbee4904\n"
+    raw.push("author Bob <bob@example.com> 12345 -0800\n")
+    raw.push("committer Bob <bob@example.com> 12345 -0800\n")
+    raw.push("gpgsig -----BEGIN PGP SIGNATURE-----\n")
+    raw.push(" iQEzBAABCAAdFiEE\n")
+    raw.push(" -----END PGP SIGNATURE-----\n")
+    raw.push("\nSigned commit\n")
+    let c = parse_commit(std.bytes.of_str(raw).view_of())?
+    assert(c.subject() == "Signed commit")
+    assert(c.author.timestamp == 12345)
+    assert(c.author.tz == "-0800")
+}
+
+test "diff_lines identical insert delete modify empty" {
+    let d_empty = diff_lines("", "")
+    assert(d_empty.additions == 0 && d_empty.deletions == 0 && d_empty.lines.len() == 0)
+
+    let d_same = diff_lines("a\nb\nc\n", "a\nb\nc\n")
+    assert(d_same.additions == 0 && d_same.deletions == 0 && d_same.lines.len() == 3)
+    assert(d_same.lines[0].op == .Context && d_same.lines[0].old_line == 1 && d_same.lines[0].new_line == 1)
+
+    let d_ins = diff_lines("a\nc\n", "a\nb\nc\n")
+    assert(d_ins.additions == 1 && d_ins.deletions == 0)
+    assert(d_ins.lines.len() == 3)
+    assert(d_ins.lines[1].op == .Added && d_ins.lines[1].text == "b" && d_ins.lines[1].new_line == 2)
+
+    let d_del = diff_lines("a\nb\nc\n", "a\nc\n")
+    assert(d_del.additions == 0 && d_del.deletions == 1)
+    assert(d_del.lines.len() == 3)
+    assert(d_del.lines[1].op == .Removed && d_del.lines[1].text == "b" && d_del.lines[1].old_line == 2)
+
+    let d_mod = diff_lines("a\nold\nc\n", "a\nnew\nc\n")
+    assert(d_mod.additions == 1 && d_mod.deletions == 1)
+    assert(d_mod.lines.len() == 4)
+}
+
+test "packfile v2 roundtrip" {
+    let blob_data = std.bytes.of_str("hello\n")
+    let blob_oid = Oid.hash_object(.Blob, blob_data.view_of())
+    let tree_data = encode_tree([TreeEntry { mode: 33188u32, name: "hello.txt", oid: blob_oid }])
+    let tree_oid = Oid.hash_object(.Tree, tree_data.view_of())
+    let sig = Signature { name: "Test", email: "t@example.com", timestamp: 1700000000, tz: "+0000" }
+    let commit_data = encode_commit(Commit { tree: tree_oid, parents: [], author: sig.clone(), committer: sig, message: "init\n" })
+    let commit_oid = Oid.hash_object(.Commit, commit_data.view_of())
+
+    let entries: Vec<PackEntry> = [
+        PackEntry { kind: .Blob, oid: blob_oid, payload: blob_data },
+        PackEntry { kind: .Tree, oid: tree_oid, payload: tree_data },
+        PackEntry { kind: .Commit, oid: commit_oid, payload: commit_data },
+    ]
+    let pack = build_packfile(entries.view_of())
+    assert(pack[0] == 'P' && pack[1] == 'A' && pack[2] == 'C' && pack[3] == 'K')
+    let parsed = parse_packfile(pack.view_of())?
+    assert(parsed.len() == 3)
+    assert(parsed[0].kind == .Blob && parsed[0].oid == blob_oid)
+    assert(parsed[1].kind == .Tree && parsed[1].oid == tree_oid)
+    assert(parsed[2].kind == .Commit && parsed[2].oid == commit_oid)
+}
+
+priv fn push_test_pack_hdr(t: u8, size: u64, mut out: std.bytes.Bytes) {
+    let rem = size >> 4
+    let first: u8 = ((t & 7u8) << 4) | (size & 0x0fu64).to_u8()
+    if rem > 0 {
+        out.push_byte(first | 0x80u8)
+        while rem > 0 {
+            let ch = (rem & 0x7fu64).to_u8()
+            rem = rem >> 7
+            out.push_byte(if rem > 0 { ch | 0x80u8 } else { ch })
+        }
+    } else {
+        out.push_byte(first)
+    }
+}
+
+test "apply_git_delta and OFS_DELTA and REF_DELTA packfile parsing" {
+    let base = std.bytes.of_str("Hello, world! This is a base blob.\n")
+    // Delta transforms base -> "Hello, BloodGit! This is a base blob.\n"
+    // src_size = 35 (0x23), dst_size = 38 (0x26)
+    // copy off=0 size=7 ("Hello, ") -> cmd=0x90 (size byte 0 present) + 7
+    // insert 8 ("BloodGit") -> cmd=0x08 + "BloodGit"
+    // copy off=12 size=23 ("! This is a base blob.\n") -> cmd=0x91 (off0 + size0) + 12 + 23
+    let delta = std.bytes.Bytes.new()
+    delta.push_byte(base.len().to_u8())
+    delta.push_byte(38u8)
+    delta.push_byte(0x90u8)
+    delta.push_byte(7u8)
+    delta.push_byte(8u8)
+    delta.push_str("BloodGit")
+    delta.push_byte(0x91u8)
+    delta.push_byte(12u8)
+    delta.push_byte(23u8)
+
+    let applied = apply_git_delta(base.view_of(), delta.view_of())?
+    let applied_str = std.text.from_utf8_slice(applied.view_of())?
+    assert(applied_str == "Hello, BloodGit! This is a base blob.\n")
+
+    let expected_oid = Oid.hash_object(.Blob, applied.view_of())
+    let base_oid = Oid.hash_object(.Blob, base.view_of())
+
+    // Build packfile manually with: base blob, OFS_DELTA, and REF_DELTA (3 objects)
+    let p = std.bytes.Bytes.new()
+    p.push_str("PACK")
+    p.push_u32_be(2u32)
+    p.push_u32_be(3u32)
+
+    let base_off = p.len()
+    push_test_pack_hdr(3u8, base.len(), mut p)
+    p.push_bytes(std.compress.deflate.deflate_zlib(base.view_of()).view_of())
+
+    let ofs_entry_off = p.len()
+    let rel_off = ofs_entry_off - base_off
+    assert(rel_off < 128)
+    push_test_pack_hdr(6u8, delta.len(), mut p)
+    p.push_byte(rel_off.to_u8())
+    p.push_bytes(std.compress.deflate.deflate_zlib(delta.view_of()).view_of())
+
+    push_test_pack_hdr(7u8, delta.len(), mut p)
+    p.push_bytes(base_oid.bytes)
+    p.push_bytes(std.compress.deflate.deflate_zlib(delta.view_of()).view_of())
+
+    p.push_bytes(std.crypto.sha1(p.view_of()))
+
+    let parsed = parse_packfile(p.view_of())?
+    assert(parsed.len() == 3)
+    assert(parsed[0].oid == base_oid)
+    assert(parsed[1].oid == expected_oid)
+    assert(parsed[1].kind == .Blob)
+    assert(parsed[2].oid == expected_oid)
+    assert(parsed[2].kind == .Blob)
+}
+
+test "packfile rejects corrupted sha1 trailer" {
+    let entries: Vec<PackEntry> = [
+        PackEntry { kind: .Blob, oid: Oid.hash_object(.Blob, std.bytes.of_str("x").view_of()), payload: std.bytes.of_str("x") },
+    ]
+    let pack = build_packfile(entries.view_of())
+    let last = pack.len() - 1
+    pack[last] = pack[last] ^ 0xffu8
+    let rejected = try {
+        let _ = parse_packfile(pack.view_of())?
+        false
+    } catch {
+        std.Malformed { .. } => true,
+    }
+    assert(rejected)
+}
+
+test "crc32_ieee standard check vector" {
+    let data = std.bytes.of_str("123456789")
+    assert(crc32_ieee(data.view_of()) == 0xcbf4_3926u32)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn lookup_idx_zero_alloc(idx: [u8], target: Oid) -> Option<u64> {
+    lookup_pack_idx_v2(idx, target)
+}
+
+test "pack_idx v2 build lookup large offset and zero alloc" {
+    let o1 = Oid.from_hex("00112233445566778899aabbccddeeff00112233")?
+    let o2 = Oid.from_hex("7f112233445566778899aabbccddeeff00112233")?
+    let o3 = Oid.from_hex("ff112233445566778899aabbccddeeff00112233")?
+    let missing = Oid.from_hex("80112233445566778899aabbccddeeff00112233")?
+    let pack_sha = Oid.from_hex("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")?
+
+    let large_off: u64 = 0x1_2345_6789u64
+    let entries: Vec<PackIdxEntry> = [
+        PackIdxEntry { oid: o3, offset: large_off, crc32: 0x3333_3333u32 },
+        PackIdxEntry { oid: o1, offset: 12u64, crc32: 0x1111_1111u32 },
+        PackIdxEntry { oid: o2, offset: 4096u64, crc32: 0x2222_2222u32 },
+    ]
+    let idx = build_pack_idx_v2(entries.view_of(), pack_sha)
+    assert(idx[0] == 0xffu8 && idx[1] == 't' && idx[2] == 'O' && idx[3] == 'c')
+    assert(is_pack_idx_v2(idx.view_of()))
+
+    // Zero heap allocation lookup check.
+    let r1 = lookup_idx_zero_alloc(idx.view_of(), o1)
+    let r2 = lookup_idx_zero_alloc(idx.view_of(), o2)
+    let r3 = lookup_idx_zero_alloc(idx.view_of(), o3)
+    let rm = lookup_idx_zero_alloc(idx.view_of(), missing)
+    assert(r1 == .Some(12u64))
+    assert(r2 == .Some(4096u64))
+    assert(r3 == .Some(large_off))
+    assert(rm.is_none())
+}
+
+priv fn make_large_source_file(variant: u64) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    if variant == 2 {
+        b.push_str("// shifted header line inserted at top\n")
+    }
+    for i in 0..80 {
+        if variant == 2 && i == 25 {
+            b.push_str("    let updated = compute_delta_metric(value * 2 + 1)\n")
+        } else if variant == 3 && i == 60 {
+            b.push_str("    let third_rev = emit_ofs_delta_block(offset, length)\n")
+        } else {
+            b.push_str("    let item_${i} = process_record_chunk(buffer, ${i}, 1024)\n")
+        }
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+test "encode_git_delta apply_git_delta roundtrip and savings" {
+    let v1 = make_large_source_file(1)
+    let v2 = make_large_source_file(2)
+    let delta = encode_git_delta(v1.view_of(), v2.view_of())
+    assert(delta.len() < v2.len() / 4)
+    let reconstructed = apply_git_delta(v1.view_of(), delta.view_of())?
+    assert(reconstructed == v2)
+
+    // Edge cases: empty target, empty base, identical, small
+    let empty: Vec<u8> = []
+    let d_empty = encode_git_delta(v1.view_of(), empty.view_of())
+    assert(apply_git_delta(v1.view_of(), d_empty.view_of())? == empty)
+
+    let small = std.bytes.of_str("hi!")
+    let d_small = encode_git_delta(empty.view_of(), small.view_of())
+    assert(apply_git_delta(empty.view_of(), d_small.view_of())? == small)
+
+    let d_same = encode_git_delta(v1.view_of(), v1.view_of())
+    assert(d_same.len() < 32)
+    assert(apply_git_delta(v1.view_of(), d_same.view_of())? == v1)
+}
+
+test "build_packfile_delta roundtrip direct OFS_DELTA read and idx lookup" {
+    let v1 = make_large_source_file(1)
+    let v2 = make_large_source_file(2)
+    let v3 = make_large_source_file(3)
+    let oid1 = Oid.hash_object(.Blob, v1.view_of())
+    let oid2 = Oid.hash_object(.Blob, v2.view_of())
+    let oid3 = Oid.hash_object(.Blob, v3.view_of())
+
+    let tree_data = encode_tree([TreeEntry { mode: 33188u32, name: "src.blood", oid: oid3 }])
+    let tree_oid = Oid.hash_object(.Tree, tree_data.view_of())
+    let sig = Signature { name: "Test", email: "t@example.com", timestamp: 1700000000, tz: "+0000" }
+    let commit_data = encode_commit(Commit { tree: tree_oid, parents: [], author: sig.clone(), committer: sig, message: "delta test\n" })
+    let commit_oid = Oid.hash_object(.Commit, commit_data.view_of())
+
+    let entries: Vec<PackEntry> = [
+        PackEntry { kind: .Blob, oid: oid1, payload: v1.clone() },
+        PackEntry { kind: .Blob, oid: oid2, payload: v2.clone() },
+        PackEntry { kind: .Blob, oid: oid3, payload: v3.clone() },
+        PackEntry { kind: .Tree, oid: tree_oid, payload: tree_data.clone() },
+        PackEntry { kind: .Commit, oid: commit_oid, payload: commit_data.clone() },
+    ]
+
+    let plain_pack = build_packfile(entries.view_of())
+    let (delta_pack, idx) = build_packfile_delta(entries.view_of())
+    assert(delta_pack.len() < plain_pack.len())
+
+    // Full parse_packfile roundtrip succeeds.
+    let parsed = parse_packfile(delta_pack.view_of())?
+    assert(parsed.len() == 5)
+
+    // Verify at least one entry in delta_pack is actually encoded as OFS_DELTA (type 6).
+    let saw_ofs_delta = false
+    for i in 0..entries.len() {
+        let e_oid = entries[i].oid
+        let .Some(off) = lookup_pack_idx_v2(idx.view_of(), e_oid) else { assert(false) }
+        let obj_type = (delta_pack[off] >> 4) & 0x07u8
+        if obj_type == 6u8 {
+            saw_ofs_delta = true
+        }
+        // Direct O(1) single-object read via offset from O(log N) .idx v2 lookup.
+        let obj = read_pack_object_at(delta_pack.view_of(), off)?
+        assert(obj.kind == entries[i].kind)
+        assert(obj.payload == entries[i].payload)
+    }
+    assert(saw_ofs_delta)
+
+    // Missing OID returns None.
+    let missing = Oid.from_hex("deadbeefdeadbeefdeadbeefdeadbeefdeadbeef")?
+    assert(lookup_pack_idx_v2(idx.view_of(), missing).is_none())
+}
+
+test "git binary index v2 encode parse upsert remove and stat cache" {
+    let o1 = Oid.from_hex("1111111111111111111111111111111111111111")?
+    let o2 = Oid.from_hex("2222222222222222222222222222222222222222")?
+    let idx = GitIndex.empty()
+    idx.upsert(IndexEntry {
+        ctime_s: 100u32, ctime_ns: 10u32, mtime_s: 200u32, mtime_ns: 20u32,
+        dev: 1u32, ino: 42u32, mode: 33188u32, uid: 501u32, gid: 20u32, file_size: 12u32,
+        oid: o2, stage: 0u8, path: "src/main.blood",
+    })
+    idx.upsert(IndexEntry {
+        ctime_s: 101u32, ctime_ns: 0u32, mtime_s: 201u32, mtime_ns: 0u32,
+        dev: 1u32, ino: 43u32, mode: 33261u32, uid: 501u32, gid: 20u32, file_size: 5u32,
+        oid: o1, stage: 0u8, path: "README.md",
+    })
+    let raw = encode_index(idx)
+    let parsed = parse_index(raw.view_of())?
+    assert(parsed.entries.len() == 2)
+    assert(parsed.entries[0].path == "README.md")
+    assert(parsed.entries[0].oid == o1)
+    assert(parsed.entries[0].mode == 33261u32)
+    assert(parsed.entries[1].path == "src/main.blood")
+    assert(parsed.entries[1].oid == o2)
+    assert(parsed.find_idx("src/main.blood") == .Some(1u64))
+    assert(parsed.entries[1].matches_stat(200u32, 20u32, 100u32, 10u32, 12u64, 33188u32, 42u64, 1u64))
+    assert(!parsed.entries[1].matches_stat(200u32, 20u32, 100u32, 10u32, 13u64, 33188u32, 42u64, 1u64))
+    assert(parsed.remove("README.md"))
+    assert(parsed.entries.len() == 1)
+}
+
+test "gitignore rules wildcard negation dir-only anchored and globstar" {
+    let m = IgnoreMatcher.new()
+    m.add_gitignore("", """
+        # comment
+        *.log
+        !important.log
+        build/
+        /root_only.txt
+        **/temp/*.tmp
+        """)
+    assert(m.is_ignored("debug.log", false))
+    assert(m.is_ignored("sub/app.log", false))
+    assert(!m.is_ignored("important.log", false))
+    assert(m.is_ignored("build", true))
+    assert(!m.is_ignored("build", false))
+    assert(m.is_ignored("root_only.txt", false))
+    assert(!m.is_ignored("sub/root_only.txt", false))
+    assert(m.is_ignored("a/b/temp/x.tmp", false))
+    assert(m.is_ignored("temp/x.tmp", false))
+}
+
+test "git config ini parse get set unset subsections and roundtrip" {
+    let raw = """
+        [core]
+        \trepositoryformatversion = 0
+        \tbare = false
+        [user]
+        \tname = Ada Lovelace
+        \temail = ada@example.com
+        [remote "origin"]
+        \turl = https://github.com/example/repo.git
+        \tfetch = +refs/heads/*:refs/remotes/origin/*
+        """
+    let cfg = parse_config(raw)
+    assert(cfg.get("user.name") == .Some("Ada Lovelace"))
+    assert(cfg.get("remote.origin.url") == .Some("https://github.com/example/repo.git"))
+    assert(cfg.subsections("remote") == ["origin"])
+    assert(cfg.set("user.name", "Grace Hopper"))
+    assert(cfg.get("user.name") == .Some("Grace Hopper"))
+    let serialized = cfg.to_text()
+    let reparsed = parse_config(serialized)
+    assert(reparsed.get("user.name") == .Some("Grace Hopper"))
+    assert(reparsed.get("remote.origin.url") == .Some("https://github.com/example/repo.git"))
+    assert(reparsed.unset("user.email"))
+    assert(reparsed.get("user.email").is_none())
+}
+
+test "peek_loose_header, oid prefix match, unified hunks, and 3-way line merge" {
+    let payload = std.bytes.of_str("line1\nline2\nline3\n")
+    let enc = encode_loose(.Blob, payload.view_of())
+    let (kind, sz) = peek_loose_header(enc.view_of())?
+    assert(kind == .Blob)
+    assert(sz == payload.len())
+
+    let oid = Oid.hash_object(.Blob, payload.view_of())
+    let hex = oid.to_hex()
+    assert(oid.matches_prefix(hex[0..7]))
+    assert(!oid.matches_prefix("0000000"))
+
+    let (clean, has_conf) = merge_3way_text("a\nb\nc\nd\n", "a1\nb\nc\nd\n", "a\nb\nc\nd2\n", "main", "feat")
+    assert(!has_conf)
+    assert(clean == "a1\nb\nc\nd2\n")
+
+    let (conf_text, has_conf2) = merge_3way_text("a\nb\nc\n", "a\nb_ours\nc\n", "a\nb_theirs\nc\n", "main", "feat")
+    assert(has_conf2)
+    assert(conf_text.contains("<<<<<<< main\nb_ours\n=======\nb_theirs\n>>>>>>> feat\n"))
+}

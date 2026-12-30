@@ -1,0 +1,15 @@
+/// BloodGit Forge: Smart HTTP Git Hosting + ISG/SSR Web Platform + REST API in 100% pure Blood.
+Package {
+    name: "forge"
+    src: "src"
+    entry: "forge.main"
+    deps: [
+        Dep { name: "git.core", caps: [] }
+        Dep { name: "git.odb", caps: [.Fs] }
+        Dep { name: "git.wire", caps: [] }
+        Dep { name: "forge.http", caps: [.Clock, .Net, .Process, .Scheduler, .Stdio] }
+        Dep { name: "forge.cache", caps: [] }
+        Dep { name: "forge.db", caps: [.Fs, .Clock] }
+        Dep { name: "forge.ssr", caps: [] }
+    ]
+}

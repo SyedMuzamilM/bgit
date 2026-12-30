@@ -1,0 +1,188 @@
+namespace forge.db
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65 && b <= 90 { b + 32 } else { b }
+}
+
+priv fn ascii_eq_ignore_case(a: str, b: str) -> bool {
+    let n = a.len()
+    if n != b.len() {
+        return false
+    }
+    for i in 0..n {
+        if ascii_lower_byte(a.byte(i)) != ascii_lower_byte(b.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn ascii_starts_with_ignore_case(haystack: str, needle: str) -> bool {
+    let m = needle.len()
+    if haystack.len() < m {
+        return false
+    }
+    for i in 0..m {
+        if ascii_lower_byte(haystack.byte(i)) != ascii_lower_byte(needle.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn ascii_contains_ignore_case(haystack: str, needle: str) -> bool {
+    let m = needle.len()
+    if m == 0 {
+        return true
+    }
+    let n = haystack.len()
+    if m > n {
+        return false
+    }
+    let limit = n - m + 1
+    let first = ascii_lower_byte(needle.byte(0))
+    for i in 0..limit {
+        if ascii_lower_byte(haystack.byte(i)) == first {
+            let matched = for j in 1..m {
+                if ascii_lower_byte(haystack.byte(i + j)) != ascii_lower_byte(needle.byte(j)) {
+                    break false
+                }
+            } else {
+                true
+            }
+            if matched {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn matches_state(actual: str, state_filter: Option<str>) -> bool {
+    if state_filter is .Some(f) {
+        if f.is_empty() {
+            true
+        } else {
+            ascii_eq_ignore_case(actual, f)
+        }
+    } else {
+        true
+    }
+}
+
+@derive(Copy)
+priv struct RankedRepo {
+    rank: u8,
+    stars: u64,
+    order: u64,
+}
+
+priv fn compare_ranked_repo(a: RankedRepo, b: RankedRepo) -> Ordering {
+    if a.rank < b.rank {
+        .Less
+    } else if a.rank > b.rank {
+        .Greater
+    } else if a.stars > b.stars {
+        .Less
+    } else if a.stars < b.stars {
+        .Greater
+    } else if a.order < b.order {
+        .Less
+    } else if a.order > b.order {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+/// ASCII case-insensitive substring search across `owner`, `name`, and `description`.
+/// Ranked by exact `name` match, then prefix `name` match, then `stars` descending.
+pub fn search_repos(s: ForgeStore, query: str) -> Vec<RepoRecord> {
+    let ranked: Vec<RankedRepo> = []
+    let empty_q = query.is_empty()
+    for i in 0..s.repo_order.len() {
+        if s.repos.get_view_str(s.repo_order[i]) is .Some(r) {
+            let rank_opt: Option<u8> = if empty_q {
+                .Some(2u8)
+            } else if ascii_eq_ignore_case(r.name, query) {
+                .Some(0u8)
+            } else if ascii_starts_with_ignore_case(r.name, query) {
+                .Some(1u8)
+            } else if ascii_contains_ignore_case(r.name, query)
+                || ascii_contains_ignore_case(r.owner, query)
+                || ascii_contains_ignore_case(r.description, query) {
+                .Some(2u8)
+            } else {
+                .None
+            }
+            if rank_opt is .Some(rank) {
+                ranked.push(RankedRepo {
+                    rank: rank,
+                    stars: r.stars,
+                    order: i,
+                })
+            }
+        }
+    }
+    ranked.sort_by(compare_ranked_repo)
+    let out: Vec<RepoRecord> = Vec.with_capacity(ranked.len())
+    for i in 0..ranked.len() {
+        let ord = ranked[i].order
+        if s.repos.get_cloned_str(s.repo_order[ord]) is .Some(r) {
+            out.push(move r)
+        }
+    }
+    out
+}
+
+/// ASCII case-insensitive substring search across issue `title` and `body`,
+/// with an optional state filter (`"open"` / `"closed"`).
+pub fn search_issues(
+    s: ForgeStore,
+    repo_key: str,
+    query: str,
+    state_filter: Option<str>,
+) -> Vec<IssueRecord> {
+    let out: Vec<IssueRecord> = []
+    let .Some(idxs) = s.issue_by_repo.get_view_str(repo_key) else {
+        return out
+    }
+    let empty_q = query.is_empty()
+    for i in 0..idxs.len() {
+        let idx = idxs[i]
+        if matches_state(s.issues[idx].state, state_filter) {
+            if empty_q
+                || ascii_contains_ignore_case(s.issues[idx].title, query)
+                || ascii_contains_ignore_case(s.issues[idx].body, query) {
+                out.push(s.issues[idx].clone())
+            }
+        }
+    }
+    out
+}
+
+/// ASCII case-insensitive substring search across PR `title` and `body`,
+/// with an optional state filter (`"open"` / `"closed"` / `"merged"`).
+pub fn search_prs(
+    s: ForgeStore,
+    repo_key: str,
+    query: str,
+    state_filter: Option<str>,
+) -> Vec<PrRecord> {
+    let out: Vec<PrRecord> = []
+    let .Some(idxs) = s.pr_by_repo.get_view_str(repo_key) else {
+        return out
+    }
+    let empty_q = query.is_empty()
+    for i in 0..idxs.len() {
+        let idx = idxs[i]
+        if matches_state(s.prs[idx].state, state_filter) {
+            if empty_q
+                || ascii_contains_ignore_case(s.prs[idx].title, query)
+                || ascii_contains_ignore_case(s.prs[idx].body, query) {
+                out.push(s.prs[idx].clone())
+            }
+        }
+    }
+    out
+}

@@ -1,0 +1,889 @@
+namespace forge.ssr
+
+/// Summary card for a hosted repository on Explore and repository header views.
+pub struct RepoCard {
+    pub owner: str,
+    pub name: str,
+    pub description: str,
+    pub default_branch: str,
+    pub stars: u64,
+    pub open_issues: u64,
+    pub open_prs: u64,
+    pub head_short_oid: str,
+    pub commit_count: u64,
+}
+
+/// Single row inside a repository tree listing.
+pub struct TreeRow {
+    pub name: str,
+    pub path: str,
+    pub is_dir: bool,
+    pub mode_str: str,
+    pub short_oid: str,
+}
+
+/// Single commit summary row in a timeline or diff header.
+pub struct CommitRow {
+    pub oid_hex: str,
+    pub short_oid: str,
+    pub subject: str,
+    pub author_name: str,
+    pub timestamp: i64,
+}
+
+/// Single changed file diff rendered on the commit diff page.
+pub struct DiffFileView {
+    pub path: str,
+    pub status: str,
+    pub diff: git.core.FileDiff,
+}
+
+/// Issue view model for the repository issues list.
+pub struct IssueView {
+    pub number: u64,
+    pub title: str,
+    pub body: str,
+    pub author: str,
+    pub state: str,
+}
+
+/// Pull request view model for the repository pull requests list.
+pub struct PrView {
+    pub number: u64,
+    pub title: str,
+    pub body: str,
+    pub author: str,
+    pub source_branch: str,
+    pub target_branch: str,
+    pub state: str,
+}
+
+/// Live ISG cache and SSR timing telemetry embedded in each rendered page footer.
+pub struct RenderMeta {
+    pub cache_tier: str,
+    pub repo_gen: u64,
+    pub render_us: u64,
+    pub cache_stats: forge.cache.CacheStats,
+}
+
+priv fn push_two_digits(mut out: std.bytes.Bytes, v: u64) {
+    if v < 10 {
+        out.push_byte('0')
+    }
+    out.push_u64(v)
+}
+
+/// Formats a Unix timestamp (seconds) as UTC `YYYY-MM-DD HH:MM` using Howard Hinnant's civil algorithm.
+priv fn format_timestamp(ts: i64) -> str {
+    let secs = if ts < 0 { 0u64 } else { ts.to_u64() }
+    let days = (secs / 86400).to_i64()
+    let rem = secs % 86400
+    let hour = rem / 3600
+    let minute = (rem % 3600) / 60
+
+    let z = days + 719468
+    let era = (if z >= 0 { z } else { z - 146096 }) / 146097
+    let doe = (z - era * 146097).to_u64()
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let y = yoe.to_i64() + era * 400
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    let year = if m <= 2 { y + 1 } else { y }
+
+    let out = std.bytes.Bytes.with_capacity(16)
+    if year >= 0 {
+        out.push_u64(year.to_u64())
+    } else {
+        out.push_i64(year)
+    }
+    out.push_byte('-')
+    push_two_digits(mut out, m)
+    out.push_byte('-')
+    push_two_digits(mut out, d)
+    out.push_byte(' ')
+    push_two_digits(mut out, hour)
+    out.push_byte(':')
+    push_two_digits(mut out, minute)
+    out.to_str() catch { std.Malformed { .. } => "1970-01-01 00:00" }
+}
+
+priv fn format_bytes(n: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(16)
+    if n < 1024 {
+        out.push_u64(n)
+        out.push_str(" B")
+    } else if n < 1024 * 1024 {
+        let kb = n / 1024
+        let tenths = ((n % 1024) * 10) / 1024
+        out.push_u64(kb)
+        out.push_byte('.')
+        out.push_u64(tenths)
+        out.push_str(" KiB")
+    } else {
+        let mb = n / (1024 * 1024)
+        let tenths = ((n % (1024 * 1024)) * 10) / (1024 * 1024)
+        out.push_u64(mb)
+        out.push_byte('.')
+        out.push_u64(tenths)
+        out.push_str(" MiB")
+    }
+    out.to_str() catch { std.Malformed { .. } => "0 B" }
+}
+
+priv fn hit_rate_pct(stats: forge.cache.CacheStats) -> u64 {
+    let total = stats.hits + stats.misses
+    if total == 0 {
+        return 0
+    }
+    (stats.hits * 100) / total
+}
+
+priv fn tier_css_class(tier: str) -> str {
+    let tb: [u8] = tier
+    if tb.len() >= 3 {
+        let has_hit = false
+        let has_stale = false
+        for i in 0..(tb.len() - 2) {
+            let c0 = ascii_lower(tb[i])
+            let c1 = ascii_lower(tb[i + 1])
+            let c2 = ascii_lower(tb[i + 2])
+            if c0 == 'h' && c1 == 'i' && c2 == 't' {
+                has_hit = true
+            }
+            if c0 == 's' && c1 == 't' && c2 == 'a' {
+                has_stale = true
+            }
+        }
+        if has_stale { return "stale" }
+        if has_hit { return "hit" }
+    }
+    "miss"
+}
+
+priv fn state_css_class(state: str) -> str {
+    let sb: [u8] = state
+    if eq_ascii_ci(sb, "open") {
+        "open"
+    } else if eq_ascii_ci(sb, "merged") {
+        "merged"
+    } else if eq_ascii_ci(sb, "draft") {
+        "draft"
+    } else {
+        "closed"
+    }
+}
+
+priv fn str_less_ci(a: str, b: str) -> bool {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    let min_len = std.num.min<u64>(ab.len(), bb.len())
+    for i in 0..min_len {
+        let ca = ascii_lower(ab[i])
+        let cb = ascii_lower(bb[i])
+        if ca < cb { return true }
+        if ca > cb { return false }
+    }
+    ab.len() < bb.len()
+}
+
+priv fn compare_tree_rows(a: TreeRow, b: TreeRow) -> Ordering {
+    if a.is_dir && !b.is_dir {
+        return .Less
+    }
+    if !a.is_dir && b.is_dir {
+        return .Greater
+    }
+    if str_less_ci(a.name, b.name) {
+        .Less
+    } else if str_less_ci(b.name, a.name) {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+priv fn push_doc_head(mut b: HtmlBuf, title: str) {
+    b.push_raw("<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\">")
+    b.push_raw("<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">")
+    b.open("title")
+    b.push_text(title)
+    b.push_text(" · BloodGit")
+    b.close("title")
+    b.open("style")
+    b.push_raw(stylesheet_css())
+    b.close("style")
+    b.push_raw("</head><body>")
+    // Top navigation bar
+    b.push_raw("<header class=\"topbar\"><div class=\"topbar-inner\">")
+    b.push_raw("<a class=\"brand\" href=\"/\">")
+    b.push_raw("<span class=\"brand-mark\"><svg width=\"14\" height=\"14\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"#fff\" stroke-width=\"2.4\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M12 2.69l5.66 5.66a8 8 0 1 1-11.31 0z\"/></svg></span>")
+    b.push_raw("<span>BloodGit</span><span class=\"brand-tag\">Forge</span></a>")
+    b.push_raw("<form class=\"nav-search\" method=\"GET\" action=\"/search\">")
+    b.push_raw("<input class=\"nav-search-input\" type=\"search\" name=\"q\" placeholder=\"Search repos &amp; code\" aria-label=\"Search\">")
+    b.push_raw("</form>")
+    b.push_raw("<nav class=\"nav-links\">")
+    b.push_raw("<a class=\"nav-link\" href=\"/\">Repositories</a>")
+    b.push_raw("<a class=\"nav-link\" href=\"/orgs\">Organizations</a>")
+    b.push_raw("<a class=\"nav-link\" href=\"/activity\">Activity</a>")
+
+    b.push_raw("<a class=\"nav-btn\" href=\"/new\">+ New repository</a>")
+    b.push_raw("</nav></div></header>")
+    b.push_raw("<main class=\"container\">")
+}
+
+priv fn push_doc_footer(mut b: HtmlBuf, meta: RenderMeta) {
+    b.push_raw("</main><footer class=\"footer\"><div class=\"footer-inner\">")
+    b.push_raw("<span>BloodGit Forge</span>")
+    let tcls = tier_css_class(meta.cache_tier)
+    b.open_class("div", "telemetry-pill")
+    b.open_class("span", "cache-dot $tcls")
+    b.close("span")
+    b.open_class("span", "tier-tag $tcls")
+    b.push_text(meta.cache_tier)
+    b.close("span")
+    b.push_raw("<span>gen #")
+    b.push_u64(meta.repo_gen)
+    b.push_raw("</span><span>·</span><span>")
+    b.push_u64(meta.render_us)
+    b.push_raw(" µs</span><span>·</span><span>hit ")
+    b.push_u64(hit_rate_pct(meta.cache_stats))
+    b.push_raw("%</span><span>·</span><span>")
+    b.push_u64(meta.cache_stats.entries)
+    b.push_raw(" cached (")
+    b.push_text(format_bytes(meta.cache_stats.bytes_cached))
+    b.push_raw(")</span>")
+    b.close("div")
+    b.push_raw("</div></footer></body></html>")
+}
+
+priv fn push_repo_header(mut b: HtmlBuf, repo: RepoCard, active_tab: str, ref_name: str) {
+    let base = "/${repo.owner}/${repo.name}"
+    b.open_class("div", "repo-header")
+    b.open_class("div", "repo-header-top")
+    b.open_class("div", "repo-breadcrumb")
+    b.push_raw("<a")
+    b.push_attr("class", "owner")
+    b.push_attr("href", "/")
+    b.push_raw(">")
+    b.push_text(repo.owner)
+    b.close("a")
+    b.elem("span", "sep", "/")
+    b.push_raw("<a")
+    b.push_attr("href", base)
+    b.push_raw(">")
+    b.push_text(repo.name)
+    b.close("a")
+    b.close("div")
+
+    b.open_class("div", "repo-badges")
+    b.elem("span", "pill branch mono", ref_name)
+    if repo.head_short_oid.len() > 0 {
+        b.elem("span", "pill mono", repo.head_short_oid)
+    }
+    b.push_raw("<form class=\"inline-form-btn\" method=\"POST\"")
+    b.push_attr("action", "$base/star")
+    b.push_raw("><button type=\"submit\" class=\"pill accent\">★ ")
+    b.push_u64(repo.stars)
+    b.push_raw("</button></form>")
+    b.push_raw("<form class=\"inline-form-btn\" method=\"POST\"")
+    b.push_attr("action", "$base/fork")
+    b.push_raw("><button type=\"submit\" class=\"btn btn-sm\">Fork</button></form>")
+    b.close("div")
+    b.close("div")
+
+    if repo.description.len() > 0 {
+        b.elem("p", "repo-desc", repo.description)
+    }
+    b.close("div")
+
+    // Navigation Tabs
+    b.open_class("nav", "tabs")
+    let code_cls = if active_tab == "code" { "tab active" } else { "tab" }
+    b.push_raw("<a")
+    b.push_attr("class", code_cls)
+    b.push_attr("href", base)
+    b.push_raw(">Code</a>")
+
+    let issues_cls = if active_tab == "issues" { "tab active" } else { "tab" }
+    b.push_raw("<a")
+    b.push_attr("class", issues_cls)
+    b.push_attr("href", "$base/issues")
+    b.push_raw(">Issues ")
+    b.open_class("span", "tab-count")
+    b.push_u64(repo.open_issues)
+    b.close("span")
+    b.close("a")
+
+    let prs_cls = if active_tab == "prs" { "tab active" } else { "tab" }
+    b.push_raw("<a")
+    b.push_attr("class", prs_cls)
+    b.push_attr("href", "$base/pulls")
+    b.push_raw(">Pull requests ")
+    b.open_class("span", "tab-count")
+    b.push_u64(repo.open_prs)
+    b.close("span")
+    b.close("a")
+
+    let commits_cls = if active_tab == "commits" { "tab active" } else { "tab" }
+    b.push_raw("<a")
+    b.push_attr("class", commits_cls)
+    b.push_attr("href", "$base/commits/$ref_name")
+    b.push_raw(">Commits ")
+    b.open_class("span", "tab-count")
+    b.push_u64(repo.commit_count)
+    b.close("span")
+    b.close("a")
+
+    let branches_cls = if active_tab == "branches" { "tab active" } else { "tab" }
+    b.push_raw("<a")
+    b.push_attr("class", branches_cls)
+    b.push_attr("href", "$base/branches")
+    b.push_raw(">Branches</a>")
+
+    let releases_cls = if active_tab == "releases" { "tab active" } else { "tab" }
+    b.push_raw("<a")
+    b.push_attr("class", releases_cls)
+    b.push_attr("href", "$base/releases")
+    b.push_raw(">Releases</a>")
+
+    let wiki_cls = if active_tab == "wiki" { "tab active" } else { "tab" }
+    b.push_raw("<a")
+    b.push_attr("class", wiki_cls)
+    b.push_attr("href", "$base/wiki")
+    b.push_raw(">Wiki</a>")
+
+    let settings_cls = if active_tab == "settings" { "tab active" } else { "tab" }
+    b.push_raw("<a")
+    b.push_attr("class", settings_cls)
+    b.push_attr("href", "$base/settings")
+    b.push_raw(">Settings</a>")
+    b.close("nav")
+}
+
+priv fn push_path_breadcrumbs(mut b: HtmlBuf, base: str, ref_name: str, subpath: str, is_blob: bool) {
+    b.open_class("div", "path-crumbs")
+    b.push_raw("<a")
+    b.push_attr("href", "$base/tree/$ref_name")
+    b.push_raw(">root</a>")
+    if subpath.len() > 0 {
+        let parts = subpath.split("/")
+        let accum = ""
+        for i in 0..parts.len() {
+            let seg = parts[i]
+            if seg.len() == 0 {
+                continue
+            }
+            if accum.len() > 0 {
+                accum.push("/")
+            }
+            accum.push(seg)
+            b.elem("span", "sep", "/")
+            if i + 1 == parts.len() {
+                b.elem("span", "crumb-cur", seg)
+            } else {
+                let target_kind = if is_blob && i + 1 == parts.len() { "blob" } else { "tree" }
+                b.push_raw("<a")
+                b.push_attr("href", "$base/$target_kind/$ref_name/$accum")
+                b.push_raw(">")
+                b.push_text(seg)
+                b.close("a")
+            }
+        }
+    }
+    b.close("div")
+}
+
+/// Renders the platform Explore home page with hosted repos, live ISG stats, and git quickstart.
+pub fn render_explore(repos: [RepoCard], meta: RenderMeta) -> SafeHtml {
+    let b = HtmlBuf.with_capacity(8192)
+    push_doc_head(mut b, "Explore")
+
+    b.push_raw("<div class='directory-head'><h1>Repositories</h1><a class='btn btn-primary' href='/new'>+ New repository</a></div>")
+    b.push_raw("<input class='input filter' type='search' aria-label='Filter repositories' placeholder='Filter by name or description' oninput='let n=0; for(const row of document.querySelectorAll(&quot;.project&quot;)){row.hidden=!row.textContent.toLowerCase().includes(this.value.toLowerCase()); if(!row.hidden)n++} document.getElementById(&quot;empty&quot;).hidden=n>0'>")
+    b.push_raw(directory(repos))
+    if repos.len() == 0 {
+        b.elem("p", "empty", "Create your first repository to start tracking changes.")
+    } else {
+        b.push_raw("<p class='empty' id='empty' hidden>No matching repositories. Try another name.</p>")
+    }
+    b.push_raw("<p class='guide'>Open a repository for <code>git clone</code> and <code>git push</code> commands.</p>")
+    push_doc_footer(mut b, meta)
+    b.finish()
+}
+
+/// Renders a GitHub-style repository tree page with clone box, file table, and rendered README.md.
+pub fn render_repo_tree(
+    repo: RepoCard,
+    branch: str,
+    subpath: str,
+    head_oid_hex: str,
+    rows: [TreeRow],
+    readme_md: Option<str>,
+    clone_url: str,
+    meta: RenderMeta,
+) -> SafeHtml {
+    let b = HtmlBuf.with_capacity(12288)
+    let base = "/${repo.owner}/${repo.name}"
+    push_doc_head(mut b, "${repo.owner}/${repo.name}")
+    push_repo_header(mut b, repo, "code", branch)
+
+    b.open_class("div", "toolbar")
+    push_path_breadcrumbs(mut b, base, branch, subpath, false)
+    b.push_raw(git_tools(base, branch, head_oid_hex, clone_url))
+    b.close("div")
+
+    // Tree listing panel
+    b.open_class("section", "panel")
+    b.open_class("div", "panel-head")
+    b.open_class("span", "panel-title")
+    b.push_text(if subpath.len() > 0 { subpath } else { repo.name })
+    b.close("span")
+    if head_oid_hex.len() > 0 {
+        let short_head = if head_oid_hex.len() >= 7 { head_oid_hex[0..7] } else { head_oid_hex }
+        b.push_raw("<a")
+        b.push_attr("class", "oid-chip")
+        b.push_attr("href", "$base/commit/$head_oid_hex")
+        b.push_raw(">")
+        b.push_text(short_head)
+        b.close("a")
+    }
+    b.close("div")
+
+    let order: Vec<u64> = Vec.with_capacity(rows.len())
+    for i in 0..rows.len() {
+        order.push(i)
+    }
+    order.sort_by { xi, yi => compare_tree_rows(rows[xi], rows[yi]) }
+
+    if order.len() == 0 {
+        b.elem("div", "empty", "This directory is empty.")
+    } else {
+        b.open_class("table", "tree-table")
+        b.open("tbody")
+        for i in 0..order.len() {
+            let row = rows[order[i]]
+            let link_kind = if row.is_dir { "tree" } else { "blob" }
+            let row_href = "$base/$link_kind/$branch/${row.path}"
+            b.open("tr")
+            b.open("td")
+            b.open_class("div", "tree-name-cell")
+            if row.is_dir {
+                b.push_raw("<span class=\"tree-icon dir\"><svg width=\"15\" height=\"15\" viewBox=\"0 0 24 24\" fill=\"currentColor\"><path d=\"M10 4H4c-1.1 0-2 .9-2 2v12c0 1.1.9 2 2 2h16c1.1 0 2-.9 2-2V8c0-1.1-.9-2-2-2h-8l-2-2z\"/></svg></span>")
+            } else {
+                b.push_raw("<span class=\"tree-icon file\"><svg width=\"15\" height=\"15\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.8\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z\"/><polyline points=\"14 2 14 8 20 8\"/></svg></span>")
+            }
+            b.push_raw("<a")
+            b.push_attr("class", "tree-link")
+            b.push_attr("href", row_href)
+            b.push_raw(">")
+            b.push_text(row.name)
+            b.close("a")
+            b.close("div")
+            b.close("td")
+            b.elem("td", "tree-mode", row.mode_str)
+            b.open_class("td", "tree-oid")
+            b.elem("span", "oid-chip", row.short_oid)
+            b.close("td")
+            b.close("tr")
+        }
+        b.close("tbody")
+        b.close("table")
+    }
+    b.close("section")
+
+    // Rendered README card
+    if readme_md is .Some(md) {
+        b.open_class("section", "panel")
+        b.open_class("div", "panel-head")
+        b.elem("span", "panel-title", "README.md")
+        b.elem("span", "pill", "Markdown")
+        b.close("div")
+        b.open_class("article", "md")
+        b.push_safe(render_markdown(md))
+        b.close("article")
+        b.close("section")
+    }
+
+    push_doc_footer(mut b, meta)
+    b.finish()
+}
+
+/// Renders a line-numbered syntax-highlighted code blob viewer.
+pub fn render_blob(
+    repo: RepoCard,
+    ref_name: str,
+    path: str,
+    oid_hex: str,
+    content: str,
+    size_bytes: u64,
+    meta: RenderMeta,
+) -> SafeHtml {
+    let b = HtmlBuf.with_capacity(content.len() + 8192)
+    let base = "/${repo.owner}/${repo.name}"
+    push_doc_head(mut b, "$path · ${repo.owner}/${repo.name}")
+    push_repo_header(mut b, repo, "code", ref_name)
+
+    b.open_class("div", "toolbar")
+    push_path_breadcrumbs(mut b, base, ref_name, path, true)
+    b.open_class("div", "repo-badges")
+    let short_oid = if oid_hex.len() >= 7 { oid_hex[0..7] } else { oid_hex }
+    b.elem("span", "pill mono", short_oid)
+    b.elem("span", "pill mono", format_bytes(size_bytes))
+    b.push_raw("<a")
+    b.push_attr("class", "btn")
+    b.push_attr("href", "$base/blame/$ref_name/$path")
+    b.push_raw(">Blame</a>")
+    b.push_raw("<a")
+    b.push_attr("class", "btn")
+    b.push_attr("href", "$base/raw/$ref_name/$path")
+    b.push_raw(">Raw</a>")
+    b.close("div")
+    b.close("div")
+
+    b.open_class("section", "panel")
+    b.open_class("div", "panel-head")
+    b.elem("span", "panel-title mono", path)
+    let src: [u8] = content
+    let lines = split_line_spans(src)
+    b.open_class("span", "pill mono")
+    b.push_u64(lines.len())
+    b.push_text(" lines")
+    b.close("span")
+    b.close("div")
+
+    b.open_class("div", "code-wrap")
+    b.open_class("table", "code-table")
+    b.open("tbody")
+    let lang = detect_lang_from_filename(path)
+    let in_cmt = false
+    for idx in 0..lines.len() {
+        let sp = lines[idx]
+        b.open("tr")
+        b.open_class("td", "line-num")
+        b.push_u64(idx + 1)
+        b.close("td")
+        b.open_class("td", "line-code")
+        in_cmt = highlight_line_state(mut b.out, src, sp.start, sp.end, lang, in_cmt)
+        b.close("td")
+        b.close("tr")
+    }
+    b.close("tbody")
+    b.close("table")
+    b.close("div")
+    b.close("section")
+
+    push_doc_footer(mut b, meta)
+    b.finish()
+}
+
+/// Renders the repository commit timeline linking each commit to its diff view.
+pub fn render_commits(
+    repo: RepoCard,
+    ref_name: str,
+    commits: [CommitRow],
+    meta: RenderMeta,
+) -> SafeHtml {
+    let b = HtmlBuf.with_capacity(8192)
+    let base = "/${repo.owner}/${repo.name}"
+    push_doc_head(mut b, "Commits · ${repo.owner}/${repo.name}")
+    push_repo_header(mut b, repo, "commits", ref_name)
+
+    b.open_class("section", "panel")
+    b.open_class("div", "panel-head")
+    b.elem("span", "panel-title", "Commit History")
+    b.elem("span", "pill branch mono", ref_name)
+    b.close("div")
+
+    if commits.len() == 0 {
+        b.elem("div", "empty", "No commits found on this ref.")
+    } else {
+        for i in 0..commits.len() {
+            let c = commits[i]
+            let href = "$base/commit/${c.oid_hex}"
+            b.open_class("div", "list-row")
+            b.open_class("div", "list-main")
+            b.open_class("div", "list-title")
+            b.push_raw("<a")
+            b.push_attr("href", href)
+            b.push_raw(">")
+            b.push_text(c.subject)
+            b.close("a")
+            b.close("div")
+            b.open_class("div", "list-sub")
+            b.elem("span", "", c.author_name)
+            b.push_raw("<span>·</span>")
+            b.elem("span", "mono", format_timestamp(c.timestamp))
+            b.close("div")
+            b.close("div")
+            b.open_class("div", "list-right")
+            b.push_raw("<a")
+            b.push_attr("class", "oid-chip")
+            b.push_attr("href", href)
+            b.push_raw(">")
+            b.push_text(c.short_oid)
+            b.close("a")
+            b.close("div")
+            b.close("div")
+        }
+    }
+    b.close("section")
+
+    push_doc_footer(mut b, meta)
+    b.finish()
+}
+
+/// Renders a commit detail page with full colored unified diffs and total `+add / -del` summary.
+pub fn render_commit_diff(
+    repo: RepoCard,
+    commit: CommitRow,
+    files: [DiffFileView],
+    meta: RenderMeta,
+) -> SafeHtml {
+    let b = HtmlBuf.with_capacity(12288)
+    push_doc_head(mut b, "${commit.short_oid} · ${repo.owner}/${repo.name}")
+    push_repo_header(mut b, repo, "commits", repo.default_branch)
+
+    let total_add: u64 = 0
+    let total_del: u64 = 0
+    for i in 0..files.len() {
+        total_add += files[i].diff.additions
+        total_del += files[i].diff.deletions
+    }
+
+    // Commit header summary
+    b.open_class("section", "panel")
+    b.open_class("div", "panel-head")
+    b.open_class("div", "")
+    b.elem("div", "list-title", commit.subject)
+    b.open_class("div", "list-sub")
+    b.elem("span", "", commit.author_name)
+    b.push_raw("<span>·</span>")
+    b.elem("span", "mono", format_timestamp(commit.timestamp))
+    b.push_raw("<span>·</span>")
+    b.elem("span", "oid-chip", commit.short_oid)
+    b.close("div")
+    b.close("div")
+
+    b.open_class("div", "diff-summary")
+    b.open_class("span", "pill")
+    b.push_u64(files.len())
+    b.push_text(" files")
+    b.close("span")
+    b.open_class("span", "pill add")
+    b.push_text("+")
+    b.push_u64(total_add)
+    b.close("span")
+    b.open_class("span", "pill del")
+    b.push_text("-")
+    b.push_u64(total_del)
+    b.close("span")
+    b.close("div")
+    b.close("div")
+    b.close("section")
+
+    if files.len() == 0 {
+        b.open_class("section", "panel")
+        b.elem("div", "empty", "No file changes in this commit.")
+        b.close("section")
+    } else {
+        for fi in 0..files.len() {
+            let fv = files[fi]
+            b.open_class("section", "panel")
+            b.open_class("div", "panel-head")
+            b.open_class("span", "panel-title mono")
+            b.push_text(fv.path)
+            b.elem("span", "pill", fv.status)
+            b.close("span")
+            b.open_class("div", "diff-summary")
+            b.open_class("span", "pill add")
+            b.push_text("+")
+            b.push_u64(fv.diff.additions)
+            b.close("span")
+            b.open_class("span", "pill del")
+            b.push_text("-")
+            b.push_u64(fv.diff.deletions)
+            b.close("span")
+            b.close("div")
+            b.close("div")
+
+            b.open_class("div", "code-wrap")
+            b.open_class("table", "diff-table")
+            b.open("tbody")
+            for li in 0..fv.diff.lines.len() {
+                let dl = fv.diff.lines[li]
+                let row_cls = match dl.op {
+                    .Added => "diff-add",
+                    .Removed => "diff-del",
+                    .Context => "diff-ctx",
+                }
+                let sig = match dl.op {
+                    .Added => "+",
+                    .Removed => "-",
+                    .Context => " ",
+                }
+                b.open_class("tr", row_cls)
+                b.open_class("td", "diff-num")
+                if dl.old_line > 0 {
+                    b.push_u64(dl.old_line)
+                }
+                b.close("td")
+                b.open_class("td", "diff-num")
+                if dl.new_line > 0 {
+                    b.push_u64(dl.new_line)
+                }
+                b.close("td")
+                b.elem("td", "diff-sig", sig)
+                b.elem("td", "diff-text", dl.text)
+                b.close("tr")
+            }
+            b.close("tbody")
+            b.close("table")
+            b.close("div")
+            b.close("section")
+        }
+    }
+
+    push_doc_footer(mut b, meta)
+    b.finish()
+}
+
+/// Renders the repository issues list page.
+pub fn render_issues(
+    repo: RepoCard,
+    issues: [IssueView],
+    meta: RenderMeta,
+) -> SafeHtml {
+    let b = HtmlBuf.with_capacity(8192)
+    push_doc_head(mut b, "Issues · ${repo.owner}/${repo.name}")
+    push_repo_header(mut b, repo, "issues", repo.default_branch)
+    b.push_raw(discussion(repo, false))
+
+    b.open_class("section", "panel")
+    b.open_class("div", "panel-head")
+    b.elem("span", "panel-title", "Issues")
+    b.open_class("span", "pill mono")
+    b.push_u64(issues.len())
+    b.push_text(" total")
+    b.close("span")
+    b.close("div")
+
+    if issues.len() == 0 {
+        b.elem("div", "empty", "No issues yet.")
+    } else {
+        for i in 0..issues.len() {
+            let iss = issues[i]
+            let scls = state_css_class(iss.state)
+            let iss_href = "/${repo.owner}/${repo.name}/issues/${iss.number}"
+            b.open_class("div", "list-row")
+            b.open_class("div", "list-main")
+            b.open_class("div", "list-title")
+            b.push_raw("<a")
+            b.push_attr("href", iss_href)
+            b.push_raw(">")
+            b.push_text(iss.title)
+            b.close("a")
+            b.close("div")
+            b.open_class("div", "list-sub")
+            b.open_class("span", "mono")
+            b.push_text("#")
+            b.push_u64(iss.number)
+            b.close("span")
+            b.push_raw("<span>·</span>")
+            b.elem("span", "", iss.author)
+            b.close("div")
+            if iss.body.len() > 0 {
+                b.elem("p", "list-body-preview", iss.body)
+            }
+            b.close("div")
+            b.open_class("div", "list-right")
+            b.elem("span", "pill $scls", iss.state)
+            b.close("div")
+            b.close("div")
+        }
+    }
+    b.close("section")
+
+    push_doc_footer(mut b, meta)
+    b.finish()
+}
+
+/// Renders the repository pull requests list page.
+pub fn render_prs(
+    repo: RepoCard,
+    prs: [PrView],
+    meta: RenderMeta,
+) -> SafeHtml {
+    let b = HtmlBuf.with_capacity(8192)
+    push_doc_head(mut b, "Pull Requests · ${repo.owner}/${repo.name}")
+    push_repo_header(mut b, repo, "prs", repo.default_branch)
+    b.push_raw(discussion(repo, true))
+
+    b.open_class("section", "panel")
+    b.open_class("div", "panel-head")
+    b.elem("span", "panel-title", "Pull Requests")
+    b.open_class("span", "pill mono")
+    b.push_u64(prs.len())
+    b.push_text(" total")
+    b.close("span")
+    b.close("div")
+
+    if prs.len() == 0 {
+        b.elem("div", "empty", "No pull requests yet.")
+    } else {
+        for i in 0..prs.len() {
+            let pr = prs[i]
+            let scls = state_css_class(pr.state)
+            let pr_href = "/${repo.owner}/${repo.name}/pull/${pr.number}"
+            b.open_class("div", "list-row")
+            b.open_class("div", "list-main")
+            b.open_class("div", "list-title")
+            b.push_raw("<a")
+            b.push_attr("href", pr_href)
+            b.push_raw(">")
+            b.push_text(pr.title)
+            b.close("a")
+            b.close("div")
+            b.open_class("div", "list-sub")
+            b.open_class("span", "mono")
+            b.push_text("#")
+            b.push_u64(pr.number)
+            b.close("span")
+            b.push_raw("<span>·</span>")
+            b.elem("span", "", pr.author)
+            b.push_raw("<span>·</span>")
+            b.elem("span", "pill branch mono", "${pr.source_branch} -> ${pr.target_branch}")
+            b.close("div")
+            if pr.body.len() > 0 {
+                b.elem("p", "list-body-preview", pr.body)
+            }
+            b.close("div")
+            b.open_class("div", "list-right")
+            b.elem("span", "pill $scls", pr.state)
+            b.close("div")
+            b.close("div")
+        }
+    }
+    b.close("section")
+
+    push_doc_footer(mut b, meta)
+    b.finish()
+}
+
+/// Renders an XSS-safe 404 Not Found page.
+pub fn render_not_found(path: str) -> SafeHtml {
+    let b = HtmlBuf.with_capacity(2048)
+    push_doc_head(mut b, "404 Not Found")
+    b.open_class("div", "notfound")
+    b.elem("div", "notfound-code", "404")
+    b.elem("h2", "", "Page not found")
+    b.elem("p", "repo-desc", "The requested repository, ref, or object does not exist on this Forge node.")
+    b.elem("div", "notfound-path", path)
+    b.push_raw("<div><a class=\"btn\" href=\"/\">Back to Explore</a></div>")
+    b.close("div")
+    b.push_raw("</main><footer class=\"footer\"><div class=\"footer-inner\">")
+    b.push_raw("<span>Powered by <strong>BloodGit</strong> · 100% Pure Blood SSR</span>")
+    b.push_raw("</div></footer></body></html>")
+    b.finish()
+}

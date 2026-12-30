@@ -1,0 +1,625 @@
+namespace forge.http
+
+@derive(Eq, Show, Copy)
+pub enum Method {
+    Get,
+    Post,
+    Put,
+    Patch,
+    Delete,
+    Head,
+    Options,
+    Other,
+}
+
+pub fn Method.as_str(m: Method) -> str {
+    match m {
+        .Get => "GET",
+        .Post => "POST",
+        .Put => "PUT",
+        .Patch => "PATCH",
+        .Delete => "DELETE",
+        .Head => "HEAD",
+        .Options => "OPTIONS",
+        .Other => "OTHER",
+    }
+}
+
+pub fn Method.from_bytes(bs: [u8]) -> Method {
+    let n: u64 = bs.len()
+    if n == 3 {
+        if bs[0] == 'G' && bs[1] == 'E' && bs[2] == 'T' { return .Get }
+        if bs[0] == 'P' && bs[1] == 'U' && bs[2] == 'T' { return .Put }
+        return .Other
+    }
+    if n == 4 {
+        if bs[0] == 'P' && bs[1] == 'O' && bs[2] == 'S' && bs[3] == 'T' { return .Post }
+        if bs[0] == 'H' && bs[1] == 'E' && bs[2] == 'A' && bs[3] == 'D' { return .Head }
+        return .Other
+    }
+    if n == 5 {
+        if bs[0] == 'P' && bs[1] == 'A' && bs[2] == 'T' && bs[3] == 'C' && bs[4] == 'H' {
+            return .Patch
+        }
+        return .Other
+    }
+    if n == 6 {
+        if bs[0] == 'D' && bs[1] == 'E' && bs[2] == 'L' && bs[3] == 'E' && bs[4] == 'T' && bs[5] == 'E' {
+            return .Delete
+        }
+        return .Other
+    }
+    if n == 7 {
+        if bs[0] == 'O' && bs[1] == 'P' && bs[2] == 'T' && bs[3] == 'I' && bs[4] == 'O' && bs[5] == 'N' && bs[6] == 'S' {
+            return .Options
+        }
+        return .Other
+    }
+    .Other
+}
+
+priv fn method_ord(m: Method) -> u64 {
+    match m {
+        .Get => 1,
+        .Post => 2,
+        .Put => 3,
+        .Patch => 4,
+        .Delete => 5,
+        .Head => 6,
+        .Options => 7,
+        .Other => 8,
+    }
+}
+
+@derive(Eq, Show)
+pub struct Header {
+    pub name: str,
+    pub value: str,
+}
+
+@derive(Eq, Show)
+pub struct Param {
+    pub name: str,
+    pub value: str,
+}
+
+@derive(Eq, Show, Copy)
+pub struct ParsedHead {
+    pub method: Method,
+    pub path_start: u64,
+    pub path_end: u64,
+    pub query_start: u64,
+    pub query_end: u64,
+    pub minor_version: u8,
+    pub keep_alive: bool,
+    pub content_length: u64,
+    pub head_len: u64,
+    pub headers_start: u64,
+    pub headers_end: u64,
+    pub accept_sse: bool,
+    pub is_chunked: bool,
+    pub is_gzip: bool,
+    pub expect_continue: bool,
+}
+
+pub enum ParseStatus {
+    Complete(ParsedHead),
+    Incomplete,
+    Invalid(str),
+}
+
+pub enum ChunkedStatus {
+    Complete { body: Vec<u8>, consumed: u64 },
+    Incomplete,
+    Invalid(str),
+}
+
+pub enum ChunkedCheck {
+    Complete { consumed: u64, decoded_len: u64 },
+    Incomplete,
+    TooLarge,
+    Invalid(str),
+}
+
+pub struct Request {
+    pub method: Method,
+    pub path: str,
+    pub query: str,
+    pub headers: Vec<Header>,
+    pub params: Vec<Param>,
+    pub body: Vec<u8>,
+    pub keep_alive: bool,
+    pub is_gzip: bool,
+}
+
+priv fn slice_to_str_lossy(bs: [u8]) -> str {
+    std.text.from_utf8_slice(bs) catch {
+        std.Malformed { .. } => std.text.from_utf8_lossy(bs),
+    }
+}
+
+priv fn eq_str_ignore_ascii_case(a: str, b: str) -> bool {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    if ab.len() != bb.len() { return false }
+    std.bytes.eq_ignore_ascii_case(ab, 0, ab.len(), b)
+}
+
+pub fn Request.from_parsed(buf: [u8], head: ParsedHead, body: Vec<u8>) -> Request {
+    let path: str = slice_to_str_lossy(buf[head.path_start..head.path_end])
+    let query: str = slice_to_str_lossy(buf[head.query_start..head.query_end])
+    let headers: Vec<Header> = Vec.new()
+    let pos: u64 = head.headers_start
+    let end: u64 = head.headers_end
+    while pos < end {
+        let line_end: u64 = pos
+        while line_end < end && buf[line_end] != '\r' {
+            line_end += 1
+        }
+        if line_end > pos {
+            let colon: u64 = pos
+            while colon < line_end && buf[colon] != ':' {
+                colon += 1
+            }
+            if colon > pos && colon < line_end {
+                let v_start: u64 = colon + 1
+                while v_start < line_end && (buf[v_start] == ' ' || buf[v_start] == '\t') {
+                    v_start += 1
+                }
+                let v_end: u64 = line_end
+                while v_end > v_start && (buf[v_end - 1] == ' ' || buf[v_end - 1] == '\t') {
+                    v_end -= 1
+                }
+                let name: str = slice_to_str_lossy(buf[pos..colon])
+                let value: str = slice_to_str_lossy(buf[v_start..v_end])
+                headers.push(Header { name: name, value: value })
+            }
+        }
+        if line_end + 1 < end && buf[line_end] == '\r' && buf[line_end + 1] == '\n' {
+            pos = line_end + 2
+        } else {
+            break
+        }
+    }
+    Request {
+        method: head.method,
+        path: path,
+        query: query,
+        headers: headers,
+        params: Vec.new(),
+        body: body.clone(),
+        keep_alive: head.keep_alive,
+        is_gzip: head.is_gzip,
+    }
+}
+
+pub fn Request.param(r: Request, name: str) -> Option<str> {
+    let n: u64 = r.params.len()
+    for i in 0..n {
+        if r.params[i].name == name {
+            return .Some(r.params[i].value.clone())
+        }
+    }
+    .None
+}
+
+pub fn Request.header(r: Request, name: str) -> Option<str> {
+    let n: u64 = r.headers.len()
+    for i in 0..n {
+        if eq_str_ignore_ascii_case(r.headers[i].name, name) {
+            return .Some(r.headers[i].value.clone())
+        }
+    }
+    .None
+}
+
+pub fn Request.query_param(r: Request, name: str) -> Option<str> {
+    let qb: [u8] = r.query
+    let nb: [u8] = name
+    let total: u64 = qb.len()
+    let pos: u64 = 0
+    while pos < total {
+        let seg_end: u64 = pos
+        while seg_end < total && qb[seg_end] != '&' {
+            seg_end += 1
+        }
+        let eq_pos: u64 = pos
+        while eq_pos < seg_end && qb[eq_pos] != '=' {
+            eq_pos += 1
+        }
+        let key_len: u64 = eq_pos - pos
+        if key_len == nb.len() {
+            let matched: bool = for k in 0..key_len {
+                if qb[pos + k] != nb[k] {
+                    break false
+                }
+            } else {
+                true
+            }
+            if matched {
+                if eq_pos < seg_end {
+                    return .Some(slice_to_str_lossy(qb[eq_pos + 1..seg_end]))
+                }
+                return .Some("")
+            }
+        }
+        pos = seg_end + 1
+    }
+    .None
+}
+
+pub fn Request.body_text(r: Request) -> str fails { std.Malformed } {
+    std.text.from_utf8_slice(r.body.view_of())?
+}
+
+priv fn hex_nibble(b: u8) -> i16 {
+    if b >= '0' && b <= '9' {
+        return (b - '0').to_i16()
+    }
+    if b >= 'a' && b <= 'f' {
+        return (b - 'a' + 10).to_i16()
+    }
+    if b >= 'A' && b <= 'F' {
+        return (b - 'A' + 10).to_i16()
+    }
+    -1
+}
+
+/// Decodes URL percent-encoding (`%XX`) and `+` as space. Malformed `%` escapes are preserved verbatim.
+pub fn url_decode(s: str) -> str {
+    let bs: [u8] = s
+    let n: u64 = bs.len()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        let c: u8 = bs[i]
+        if c == '+' {
+            out.push_byte(' ')
+            i += 1
+        } else if c == '%' && i + 2 < n {
+            let hi: i16 = hex_nibble(bs[i + 1])
+            let lo: i16 = hex_nibble(bs[i + 2])
+            if hi >= 0 && lo >= 0 {
+                let decoded: u8 = ((hi * 16) + lo).to_u8()
+                out.push_byte(decoded)
+                i += 3
+            } else {
+                out.push_byte(c)
+                i += 1
+            }
+        } else {
+            out.push_byte(c)
+            i += 1
+        }
+    }
+    slice_to_str_lossy(out.view_of())
+}
+
+pub fn Request.query_u64(r: Request, name: str) -> Option<u64> {
+    let .Some(raw) = Request.query_param(r, name) else {
+        return .None
+    }
+    let trimmed: str = url_decode(raw).trim()
+    let v: u64 = std.num.parse_u64(trimmed) catch {
+        std.Malformed { .. } => return .None,
+        std.Overflow { .. } => return .None,
+    }
+    .Some(v)
+}
+
+pub fn Request.query_bool(r: Request, name: str) -> Option<bool> {
+    let .Some(raw) = Request.query_param(r, name) else {
+        return .None
+    }
+    let t: str = url_decode(raw).trim()
+    if eq_str_ignore_ascii_case(t, "true") || t == "1" || eq_str_ignore_ascii_case(t, "yes") {
+        return .Some(true)
+    }
+    if eq_str_ignore_ascii_case(t, "false") || t == "0" || eq_str_ignore_ascii_case(t, "no") {
+        return .Some(false)
+    }
+    .None
+}
+
+pub fn Request.bearer_token(r: Request) -> Option<str> {
+    let .Some(raw) = Request.header(r, "Authorization") else {
+        return .None
+    }
+    let trimmed: str = raw.trim()
+    let tb: [u8] = trimmed
+    if tb.len() < 7 {
+        return .None
+    }
+    if !std.bytes.eq_ignore_ascii_case(tb, 0, 7, "bearer ") {
+        return .None
+    }
+    let tok: str = trimmed[7..tb.len()].trim()
+    if tok.is_empty() {
+        return .None
+    }
+    .Some(tok)
+}
+
+pub fn Request.json_body<T: std.Json>(r: Request) -> Result<T, str> {
+    if r.body.is_empty() {
+        return .Err("request body is empty")
+    }
+    let body_slice: [u8] = r.body.view_of()
+    let parsed: Result<T, std.json.Bad> = try {
+        std.json.decode_bytes<T>(body_slice)?
+    }
+    match parsed {
+        .Ok(val) => .Ok(val),
+        .Err(err) => .Err(err.format()),
+    }
+}
+
+pub struct Response {
+    pub status: u16,
+    pub content_type: str,
+    pub extra_headers: Vec<Header>,
+    pub body: Vec<u8>,
+    pub prebuilt_wire: Option<Vec<u8>>,
+    pub is_sse: bool,
+}
+
+pub fn Response.no_content() -> Response {
+    Response {
+        status: 204,
+        content_type: "",
+        extra_headers: Vec.new(),
+        body: Vec.new(),
+        prebuilt_wire: .None,
+        is_sse: false,
+    }
+}
+
+pub fn Response.created_json<T: std.Json>(val: T, location: str) -> Response {
+    let encoded: str = std.json.encode(val)
+    let extras: Vec<Header> = Vec.new()
+    extras.push(Header { name: "Location", value: location.clone() })
+    Response {
+        status: 201,
+        content_type: "application/json",
+        extra_headers: extras,
+        body: std.bytes.of_str(encoded),
+        prebuilt_wire: .None,
+        is_sse: false,
+    }
+}
+
+pub fn Response.text(status: u16, body: str) -> Response {
+    Response {
+        status: status,
+        content_type: "text/plain; charset=utf-8",
+        extra_headers: Vec.new(),
+        body: std.bytes.of_str(body),
+        prebuilt_wire: .None,
+        is_sse: false,
+    }
+}
+
+pub fn Response.html(status: u16, body: str) -> Response {
+    Response {
+        status: status,
+        content_type: "text/html; charset=utf-8",
+        extra_headers: Vec.new(),
+        body: std.bytes.of_str(body),
+        prebuilt_wire: .None,
+        is_sse: false,
+    }
+}
+
+pub fn Response.json_raw(status: u16, body: str) -> Response {
+    Response {
+        status: status,
+        content_type: "application/json",
+        extra_headers: Vec.new(),
+        body: std.bytes.of_str(body),
+        prebuilt_wire: .None,
+        is_sse: false,
+    }
+}
+
+pub fn Response.json<T: std.Json>(status: u16, val: T) -> Response {
+    let encoded: str = std.json.encode(val)
+    Response.json_raw(status, encoded)
+}
+
+pub fn Response.bytes(status: u16, content_type: str, body: Vec<u8>) -> Response {
+    Response {
+        status: status,
+        content_type: content_type.clone(),
+        extra_headers: Vec.new(),
+        body: body.clone(),
+        prebuilt_wire: .None,
+        is_sse: false,
+    }
+}
+
+pub fn Response.sse(body: str) -> Response {
+    let extras: Vec<Header> = Vec.new()
+    extras.push(Header { name: "Cache-Control", value: "no-cache" })
+    extras.push(Header { name: "X-Accel-Buffering", value: "no" })
+    Response {
+        status: 200,
+        content_type: "text/event-stream",
+        extra_headers: extras,
+        body: std.bytes.of_str(body),
+        prebuilt_wire: .None,
+        is_sse: true,
+    }
+}
+
+pub fn Response.not_found() -> Response {
+    Response.text(404, "Not Found")
+}
+
+pub fn Response.redirect(location: str) -> Response {
+    let extras: Vec<Header> = Vec.new()
+    extras.push(Header { name: "Location", value: location.clone() })
+    Response {
+        status: 302,
+        content_type: "text/plain; charset=utf-8",
+        extra_headers: extras,
+        body: Vec.new(),
+        prebuilt_wire: .None,
+        is_sse: false,
+    }
+}
+
+pub fn Response.with_header(move r: Response, name: str, value: str) -> Response {
+    r.extra_headers.push(Header { name: name.clone(), value: value.clone() })
+    r
+}
+
+pub fn Response.prebuilt(wire: Vec<u8>) -> Response {
+    Response {
+        status: 200,
+        content_type: "",
+        extra_headers: Vec.new(),
+        body: Vec.new(),
+        prebuilt_wire: .Some(wire.clone()),
+        is_sse: false,
+    }
+}
+
+/// Application service implemented by Forge hosts.
+/// `fast_static` receives BOTH `path` and `query` slices so ISG/immutable cache
+/// lookups run zero-alloc before `Request` allocation.
+pub shareable service App {
+    fn handle(req: Request) -> Response
+    fn fast_static(method: Method, path: [u8], query: [u8]) -> Option<Response>
+}
+
+priv fn split_target(target: str) -> (str, str) {
+    let tb: [u8] = target
+    let n: u64 = tb.len()
+    let q: u64 = 0
+    while q < n && tb[q] != '?' {
+        q += 1
+    }
+    if q < n {
+        (target[0..q].clone(), target[q + 1..n].clone())
+    } else {
+        (target.clone(), "")
+    }
+}
+
+pub fn test_call(raw_http: [u8]) -> std.bytes.Bytes needs { App } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256)
+    let empty_date: [u8] = []
+    match parse_request_head(raw_http) {
+        .Invalid(msg) => {
+            let resp: Response = Response.text(400, msg)
+            encode_response(resp, empty_date, false, mut out)
+            out
+        },
+        .Incomplete => {
+            let resp: Response = Response.text(400, "incomplete request")
+            encode_response(resp, empty_date, false, mut out)
+            out
+        },
+        .Complete(head) => {
+            let path_bytes: [u8] = raw_http[head.path_start..head.path_end]
+            let query_bytes: [u8] = raw_http[head.query_start..head.query_end]
+            if App.fast_static(head.method, path_bytes, query_bytes) is .Some(fast_resp) {
+                encode_response(fast_resp, empty_date, head.keep_alive, mut out)
+                return out
+            }
+            let body: Vec<u8> = if head.is_chunked {
+                match decode_chunked_body(raw_http, head.head_len) {
+                    .Complete { body: decoded, consumed: _ } => decoded,
+                    .Incomplete => {
+                        let resp: Response = Response.text(400, "incomplete chunked body")
+                        encode_response(resp, empty_date, false, mut out)
+                        return out
+                    },
+                    .Invalid(msg) => {
+                        let resp: Response = Response.text(400, msg)
+                        encode_response(resp, empty_date, false, mut out)
+                        return out
+                    },
+                }
+            } else {
+                let avail: u64 = if raw_http.len() > head.head_len {
+                    raw_http.len() - head.head_len
+                } else {
+                    0
+                }
+                let body_len: u64 = if head.content_length < avail {
+                    head.content_length
+                } else {
+                    avail
+                }
+                let b: Vec<u8> = Vec.with_capacity(body_len)
+                for i in 0..body_len {
+                    b.push(raw_http[head.head_len + i])
+                }
+                b
+            }
+            let final_body: Vec<u8> = if head.is_gzip && !body.is_empty() {
+                match decompress_gzip_body(body.view_of(), DEFAULT_MAX_BODY_BYTES) {
+                    .Ok(raw) => raw,
+                    .Err(msg) => {
+                        let resp: Response = Response.text(400, msg)
+                        encode_response(resp, empty_date, false, mut out)
+                        return out
+                    },
+                }
+            } else {
+                body
+            }
+            let req: Request = Request.from_parsed(raw_http, head, final_body)
+            if head.is_gzip {
+                req.is_gzip = false
+            }
+            let resp: Response = App.handle(req)
+            encode_response(resp, empty_date, head.keep_alive, mut out)
+            out
+        },
+    }
+}
+
+pub fn test_get(path: str) -> Response needs { App } {
+    let (p, q) = split_target(path)
+    let pb: [u8] = p
+    let qb: [u8] = q
+    if App.fast_static(.Get, pb, qb) is .Some(fast_resp) {
+        return fast_resp
+    }
+    let req: Request = Request {
+        method: .Get,
+        path: p,
+        query: q,
+        headers: Vec.new(),
+        params: Vec.new(),
+        body: Vec.new(),
+        keep_alive: true,
+        is_gzip: false,
+    }
+    App.handle(req)
+}
+
+pub fn test_post(path: str, content_type: str, body: Vec<u8>) -> Response needs { App } {
+    let (p, q) = split_target(path)
+    let headers: Vec<Header> = Vec.new()
+    if !content_type.is_empty() {
+        headers.push(Header { name: "Content-Type", value: content_type.clone() })
+    }
+    let req: Request = Request {
+        method: .Post,
+        path: p,
+        query: q,
+        headers: headers,
+        params: Vec.new(),
+        body: body.clone(),
+        keep_alive: true,
+        is_gzip: false,
+    }
+    App.handle(req)
+}
+
+pub fn test_post_json(path: str, json: str) -> Response needs { App } {
+    test_post(path, "application/json", std.bytes.of_str(json))
+}

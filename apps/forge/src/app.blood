@@ -1,0 +1,1245 @@
+namespace forge
+
+priv const ISG_CACHE_CONTROL: str = "public, max-age=0, s-maxage=60, stale-while-revalidate=600"
+priv const IMM_CACHE_CONTROL: str = "public, max-age=31536000, immutable"
+
+@derive(std.Json)
+priv struct CreateRepoReq {
+    owner: str,
+    name: str,
+    description: str,
+    default_branch: str,
+}
+
+@derive(std.Json)
+priv struct CreateIssueReq {
+    title: str,
+    body: str,
+    author: str,
+}
+
+@derive(std.Json)
+priv struct CreatePrReq {
+    title: str,
+    body: str,
+    author: str,
+    source_branch: str,
+    target_branch: str,
+}
+
+@derive(std.Json, Eq, Show)
+priv struct StarResp {
+    owner: str,
+    name: str,
+    stars: u64,
+}
+
+@derive(std.Json, Eq, Show, Copy)
+pub struct CombinedStats {
+    pub http: forge.http.StatsSnapshot,
+    pub cache: forge.cache.CacheStats,
+}
+
+priv fn bytes_eq_str(bs: [u8], s: str) -> bool {
+    if bs.len() != s.len() {
+        return false
+    }
+    for i in 0..s.len() {
+        if bs[i] != s.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn slice_has_bad_seg(bs: [u8]) -> bool {
+    let n = bs.len()
+    if n == 0 {
+        return true
+    }
+    if n == 1 && bs[0] == '.' {
+        return true
+    }
+    if n == 2 && bs[0] == '.' && bs[1] == '.' {
+        return true
+    }
+    for i in 0..n {
+        let b = bs[i]
+        if b == '\\' || b == 0u8 || b < 32u8 || b == 127u8 {
+            return true
+        }
+        if b == '.' && i + 1 < n && bs[i + 1] == '.' {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_hex40_bytes(bs: [u8]) -> bool {
+    if bs.len() != 40 {
+        return false
+    }
+    for i in 0..40 {
+        let b = bs[i]
+        let ok = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+priv fn ends_with_dot_git_bytes(bs: [u8]) -> bool {
+    let n = bs.len()
+    n > 4 && bs[n - 4] == '.' && bs[n - 3] == 'g' && bs[n - 2] == 'i' && bs[n - 1] == 't'
+}
+
+priv enum FastTarget {
+    Skip,
+    Explore,
+    IsgRepo { owner_start: u64, owner_end: u64, repo_start: u64, repo_end: u64 },
+    ImmCommit { oid_start: u64, oid_end: u64 },
+}
+
+priv fn classify_fast_path(path: [u8]) -> FastTarget {
+    let n = path.len()
+    if n == 0 || path[0] != '/' {
+        return .Skip
+    }
+    if n == 1 {
+        return .Explore
+    }
+
+    // Extract up to 4 segments zero-alloc.
+    let seg_starts: [u64; 4] = [0u64; 4]
+    let seg_ends: [u64; 4] = [0u64; 4]
+    let count: u64 = 0
+    let pos: u64 = 1
+    while pos < n {
+        let s = pos
+        while pos < n && path[pos] != '/' {
+            pos += 1
+        }
+        if pos == s {
+            if pos == n {
+                break
+            }
+            return .Skip
+        }
+        let seg = path[s..pos]
+        if slice_has_bad_seg(seg) {
+            return .Skip
+        }
+        if count < 4 {
+            seg_starts[count] = s
+            seg_ends[count] = pos
+        }
+        count += 1
+        if pos < n {
+            pos += 1
+        }
+    }
+    if count < 2 {
+        return .Skip
+    }
+    let s0 = path[seg_starts[0]..seg_ends[0]]
+    let s1 = path[seg_starts[1]..seg_ends[1]]
+    if bytes_eq_str(s0, "api") || ends_with_dot_git_bytes(s1) {
+        return .Skip
+    }
+    if count == 2 {
+        return .IsgRepo {
+            owner_start: seg_starts[0],
+            owner_end: seg_ends[0],
+            repo_start: seg_starts[1],
+            repo_end: seg_ends[1],
+        }
+    }
+    let s2 = path[seg_starts[2]..seg_ends[2]]
+    if bytes_eq_str(s2, "commit") && count == 4 {
+        let s3 = path[seg_starts[3]..seg_ends[3]]
+        if is_hex40_bytes(s3) {
+            return .ImmCommit {
+                oid_start: seg_starts[3],
+                oid_end: seg_ends[3],
+            }
+        }
+        return .Skip
+    }
+    if bytes_eq_str(s2, "tree") || bytes_eq_str(s2, "blob") || bytes_eq_str(s2, "commits") {
+        return .IsgRepo {
+            owner_start: seg_starts[0],
+            owner_end: seg_ends[0],
+            repo_start: seg_starts[1],
+            repo_end: seg_ends[1],
+        }
+    }
+    if count == 3 && (bytes_eq_str(s2, "issues") || bytes_eq_str(s2, "pulls")) {
+        return .IsgRepo {
+            owner_start: seg_starts[0],
+            owner_end: seg_ends[0],
+            repo_start: seg_starts[1],
+            repo_end: seg_ends[1],
+        }
+    }
+    .Skip
+}
+
+priv fn now_ms_from_clock() -> u64 needs { std.sys.Clock } {
+    let wall_ns = std.time.wall_ns()
+    if wall_ns > 0i64 {
+        (wall_ns / 1_000_000i64).to_u64()
+    } else {
+        std.sys.Clock.now() / 1_000_000u64
+    }
+}
+
+priv fn split_segments(path: str) -> Option<Vec<str>> {
+    if path.is_empty() || !path.starts_with("/") {
+        return .None
+    }
+    if path == "/" {
+        let empty: Vec<str> = []
+        return .Some(empty)
+    }
+    let raw = path[1..path.len()].clone().split("/")
+    let out: Vec<str> = []
+    for i in 0..raw.len() {
+        let seg = raw[i]
+        if seg.is_empty() && i + 1 == raw.len() {
+            continue
+        }
+        if !is_safe_segment(seg) {
+            return .None
+        }
+        out.push(seg.clone())
+    }
+    .Some(out)
+}
+
+priv fn join_segments(segs: [str], start: u64) -> str {
+    let out = ""
+    for i in start..segs.len() {
+        if out.len() > 0 {
+            out.push("/")
+        }
+        out.push(segs[i])
+    }
+    out
+}
+
+priv fn not_found_html(path: str) -> forge.http.Response {
+    let html = forge.ssr.render_not_found(path).into_str()
+    forge.http.Response.html(404u16, html)
+}
+
+priv fn build_repo_card(
+    r: git.odb.Repo,
+    rec: forge.db.RepoRecord,
+) -> (forge.ssr.RepoCard, str) needs { std.sys.Fs } {
+    let head_oid_opt = r.resolve_ref("refs/heads/${rec.default_branch}")
+    let resolved_opt: Option<git.core.Oid> = match head_oid_opt {
+        .Some(o) => .Some(o),
+        .None => r.resolve_ref("HEAD"),
+    }
+    let head_oid_hex = ""
+    let head_short = ""
+    let commit_count: u64 = 0
+    if resolved_opt is .Some(head_oid) {
+        head_oid_hex = head_oid.to_hex()
+        head_short = head_oid.short_hex()
+        let commits = r.walk_commits(head_oid, 100) catch {
+            std.sys.IoError { .. } => [],
+            std.Malformed { .. } => [],
+        }
+        commit_count = commits.len()
+    }
+    let card = forge.ssr.RepoCard {
+        owner: rec.owner.clone(),
+        name: rec.name.clone(),
+        description: rec.description.clone(),
+        default_branch: rec.default_branch.clone(),
+        stars: rec.stars,
+        open_issues: rec.open_issues,
+        open_prs: rec.open_prs,
+        head_short_oid: head_short,
+        commit_count: commit_count,
+    }
+    (card, head_oid_hex)
+}
+
+priv fn load_repo_and_record(
+    data_dir: str,
+    store: std.sync.Shared<std.sync.Mutex<forge.db.ForgeStore>>,
+    owner: str,
+    repo_name: str,
+) -> Option<(git.odb.Repo, forge.db.RepoRecord)> needs { std.sys.Fs } {
+    let git_dir = repo_git_dir(data_dir, owner, repo_name)
+    let r = git.odb.Repo.open(git_dir) catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    let rec = match store_get_repo(store, owner, repo_name) {
+        .Some(found) => found,
+        .None => forge.db.RepoRecord {
+            owner: owner.clone(),
+            name: repo_name.clone(),
+            description: "",
+            default_branch: "main",
+            stars: 0u64,
+            open_issues: 0u64,
+            open_prs: 0u64,
+            created_at_ms: 0u64,
+        },
+    }
+    .Some((r, rec))
+}
+
+priv fn build_html_miss_and_cache_isg(
+    cache: std.sync.Shared<std.sync.Mutex<forge.cache.IsgCache>>,
+    repo_key: str,
+    route: str,
+    html_bytes: Vec<u8>,
+    revalidate_ms: u64,
+    now_ms: u64,
+) -> forge.http.Response {
+    let gen = cache_repo_gen(cache, repo_key)
+    let etag = "\"$repo_key-g$gen\""
+    let cached_wire = forge.http.prebuild_response(
+        200u16,
+        "text/html; charset=utf-8",
+        ISG_CACHE_CONTROL,
+        etag,
+        "HIT-ISG",
+        html_bytes.view_of(),
+    )
+    cache_put_isg(cache, repo_key, route, cached_wire, revalidate_ms, now_ms)
+    forge.http.Response.bytes(200u16, "text/html; charset=utf-8", html_bytes)
+        .with_header("Cache-Control", ISG_CACHE_CONTROL)
+        .with_header("ETag", etag)
+        .with_header("X-Cache", "MISS")
+}
+
+priv fn build_html_miss_and_cache_imm(
+    cache: std.sync.Shared<std.sync.Mutex<forge.cache.IsgCache>>,
+    kind: str,
+    oid_hex: str,
+    route: str,
+    html_bytes: Vec<u8>,
+    now_ms: u64,
+) -> forge.http.Response {
+    let etag = "\"$oid_hex\""
+    let cached_wire = forge.http.prebuild_response(
+        200u16,
+        "text/html; charset=utf-8",
+        IMM_CACHE_CONTROL,
+        etag,
+        "HIT-IMMUTABLE",
+        html_bytes.view_of(),
+    )
+    cache_put_immutable(cache, kind, oid_hex, route, cached_wire, now_ms)
+    forge.http.Response.bytes(200u16, "text/html; charset=utf-8", html_bytes)
+        .with_header("Cache-Control", IMM_CACHE_CONTROL)
+        .with_header("ETag", etag)
+        .with_header("X-Cache", "MISS")
+}
+
+priv fn elapsed_us(start_ns: u64, end_ns: u64) -> u64 {
+    if end_ns <= start_ns { 0u64 } else { (end_ns - start_ns) / 1_000u64 }
+}
+
+priv fn handle_explore(
+    cfg: ForgeConfig,
+    store: std.sync.Shared<std.sync.Mutex<forge.db.ForgeStore>>,
+    cache: std.sync.Shared<std.sync.Mutex<forge.cache.IsgCache>>,
+    bypass_cache: bool,
+    start_ns: u64,
+) -> forge.http.Response needs { std.sys.Fs, std.sys.Clock } {
+    let now_ms = start_ns / 1_000_000u64
+    if !bypass_cache {
+        match cache_get_isg(cache, "__explore__", "/", now_ms) {
+            .Fresh(wire) => return forge.http.Response.prebuilt(wire),
+            .Stale(wire) => return forge.http.Response.prebuilt(wire),
+            .Miss => {},
+        }
+    }
+    let recs = store_list_repos(store)
+    let cards: Vec<forge.ssr.RepoCard> = Vec.with_capacity(recs.len())
+    for i in 0..recs.len() {
+        let rec = recs[i]
+        let git_dir = repo_git_dir(cfg.data_dir, rec.owner, rec.name)
+        let repo_opt: Option<git.odb.Repo> = try {
+            .Some(git.odb.Repo.open(git_dir)?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        match repo_opt {
+            .Some(r) => {
+                let (card, _) = build_repo_card(r, rec)
+                cards.push(card)
+            },
+            .None => {
+                cards.push(forge.ssr.RepoCard {
+                    owner: rec.owner.clone(),
+                    name: rec.name.clone(),
+                    description: rec.description.clone(),
+                    default_branch: rec.default_branch.clone(),
+                    stars: rec.stars,
+                    open_issues: rec.open_issues,
+                    open_prs: rec.open_prs,
+                    head_short_oid: "",
+                    commit_count: 0u64,
+                })
+            },
+        }
+    }
+    let end_ns = std.sys.Clock.now()
+    let meta = forge.ssr.RenderMeta {
+        cache_tier: "HIT-ISG",
+        repo_gen: cache_repo_gen(cache, "__explore__"),
+        render_us: elapsed_us(start_ns, end_ns),
+        cache_stats: cache_stats(cache),
+    }
+    let html_bytes = forge.ssr.render_explore(cards.view_of(), meta).into_bytes()
+    build_html_miss_and_cache_isg(cache, "__explore__", "/", html_bytes, cfg.isg_revalidate_ms, now_ms)
+}
+
+priv fn find_readme(r: git.odb.Repo, entries: [git.core.TreeEntry]) -> Option<str> needs { std.sys.Fs } {
+    for i in 0..entries.len() {
+        let e = entries[i]
+        if !e.is_dir() && (e.name == "README.md" || e.name == "readme.md" || e.name == "README") {
+            let obj = r.read_object(e.oid) catch {
+                std.sys.IoError { .. } => return .None,
+                std.Malformed { .. } => return .None,
+            }
+            if obj.kind == .Blob {
+                let txt = std.text.from_utf8_slice(obj.payload.view_of()) catch {
+                    std.Malformed { .. } => return .None,
+                }
+                return .Some(txt)
+            }
+        }
+    }
+    .None
+}
+
+priv fn handle_tree_page(
+    cfg: ForgeConfig,
+    store: std.sync.Shared<std.sync.Mutex<forge.db.ForgeStore>>,
+    cache: std.sync.Shared<std.sync.Mutex<forge.cache.IsgCache>>,
+    owner: str,
+    repo_name: str,
+    ref_name: str,
+    subpath: str,
+    route_path: str,
+    bypass_cache: bool,
+    start_ns: u64,
+) -> forge.http.Response needs { std.sys.Fs, std.sys.Clock } {
+    let now_ms = start_ns / 1_000_000u64
+    let rk = forge.db.make_repo_key(owner, repo_name)
+    if !bypass_cache {
+        match cache_get_isg(cache, rk, route_path, now_ms) {
+            .Fresh(wire) => return forge.http.Response.prebuilt(wire),
+            .Stale(_) => {},
+            .Miss => {},
+        }
+    }
+    let .Some((r, rec)) = load_repo_and_record(cfg.data_dir, store, owner, repo_name) else {
+        return not_found_html(route_path)
+    }
+    let use_ref = if ref_name.is_empty() { rec.default_branch.clone() } else { ref_name.clone() }
+    let (card, _) = build_repo_card(r, rec)
+    let commit_oid_opt: Option<git.core.Oid> = match r.resolve_ref(use_ref) {
+        .Some(o) => .Some(o),
+        .None => if ref_name.is_empty() { r.resolve_ref("HEAD") } else { .None },
+    }
+    let rows: Vec<forge.ssr.TreeRow> = []
+    let head_oid_hex = ""
+    let readme_md: Option<str> = .None
+    if commit_oid_opt is .Some(commit_oid) {
+        head_oid_hex = commit_oid.to_hex()
+        let obj = r.read_object(commit_oid) catch {
+            std.sys.IoError { .. } => return not_found_html(route_path),
+            std.Malformed { .. } => return not_found_html(route_path),
+        }
+        if obj.kind != .Commit {
+            return not_found_html(route_path)
+        }
+        let commit = git.core.parse_commit(obj.payload.view_of()) catch {
+            std.Malformed { .. } => return not_found_html(route_path),
+        }
+        let target_tree_oid = if subpath.is_empty() {
+            commit.tree
+        } else {
+            let .Some(entry) = r.resolve_tree_path(commit.tree, subpath) else {
+                return not_found_html(route_path)
+            }
+            if !entry.is_dir() {
+                return not_found_html(route_path)
+            }
+            entry.oid
+        }
+        let entries = r.list_tree(target_tree_oid) catch {
+            std.sys.IoError { .. } => return not_found_html(route_path),
+            std.Malformed { .. } => return not_found_html(route_path),
+        }
+        for i in 0..entries.len() {
+            let e = entries[i]
+            let entry_path = if subpath.is_empty() { e.name.clone() } else { "$subpath/${e.name}" }
+            rows.push(forge.ssr.TreeRow {
+                name: e.name.clone(),
+                path: entry_path,
+                is_dir: e.is_dir(),
+                mode_str: e.mode_str(),
+                short_oid: e.oid.short_hex(),
+            })
+        }
+        readme_md = find_readme(r, entries.view_of())
+    } else if !subpath.is_empty() {
+        return not_found_html(route_path)
+    }
+
+    let clone_url = "${cfg.public_base_url}/${owner}/${repo_name}.git"
+    let end_ns = std.sys.Clock.now()
+    let meta = forge.ssr.RenderMeta {
+        cache_tier: "HIT-ISG",
+        repo_gen: cache_repo_gen(cache, rk),
+        render_us: elapsed_us(start_ns, end_ns),
+        cache_stats: cache_stats(cache),
+    }
+    let html_bytes = forge.ssr.render_repo_tree(
+        card,
+        use_ref,
+        subpath,
+        head_oid_hex,
+        rows.view_of(),
+        readme_md,
+        clone_url,
+        meta,
+    ).into_bytes()
+    build_html_miss_and_cache_isg(cache, rk, route_path, html_bytes, cfg.isg_revalidate_ms, now_ms)
+}
+
+priv fn handle_blob_page(
+    cfg: ForgeConfig,
+    store: std.sync.Shared<std.sync.Mutex<forge.db.ForgeStore>>,
+    cache: std.sync.Shared<std.sync.Mutex<forge.cache.IsgCache>>,
+    owner: str,
+    repo_name: str,
+    ref_name: str,
+    filepath: str,
+    route_path: str,
+    bypass_cache: bool,
+    start_ns: u64,
+) -> forge.http.Response needs { std.sys.Fs, std.sys.Clock } {
+    let now_ms = start_ns / 1_000_000u64
+    let rk = forge.db.make_repo_key(owner, repo_name)
+    if !bypass_cache {
+        if cache_get_isg(cache, rk, route_path, now_ms) is .Fresh(wire) {
+            return forge.http.Response.prebuilt(wire)
+        }
+    }
+    let .Some((r, rec)) = load_repo_and_record(cfg.data_dir, store, owner, repo_name) else {
+        return not_found_html(route_path)
+    }
+    let .Some(commit_oid) = r.resolve_ref(ref_name) else {
+        return not_found_html(route_path)
+    }
+    let cobj = r.read_object(commit_oid) catch {
+        std.sys.IoError { .. } => return not_found_html(route_path),
+        std.Malformed { .. } => return not_found_html(route_path),
+    }
+    if cobj.kind != .Commit {
+        return not_found_html(route_path)
+    }
+    let commit = git.core.parse_commit(cobj.payload.view_of()) catch {
+        std.Malformed { .. } => return not_found_html(route_path),
+    }
+    let .Some(entry) = r.resolve_tree_path(commit.tree, filepath) else {
+        return not_found_html(route_path)
+    }
+    if entry.is_dir() {
+        return not_found_html(route_path)
+    }
+    let blob_oid_hex = entry.oid.to_hex()
+    if !bypass_cache {
+        if cache_get_immutable(cache, "blob", blob_oid_hex, route_path, now_ms) is .Fresh(wire) {
+            cache_put_isg(cache, rk, route_path, wire.clone(), cfg.isg_revalidate_ms, now_ms)
+            return forge.http.Response.prebuilt(wire)
+        }
+    }
+    let bobj = r.read_object(entry.oid) catch {
+        std.sys.IoError { .. } => return not_found_html(route_path),
+        std.Malformed { .. } => return not_found_html(route_path),
+    }
+    if bobj.kind != .Blob {
+        return not_found_html(route_path)
+    }
+    let size_bytes = bobj.payload.len()
+    let content = std.text.from_utf8_slice(bobj.payload.view_of()) catch {
+        std.Malformed { .. } => std.text.from_utf8_lossy(bobj.payload.view_of()),
+    }
+    let (card, _) = build_repo_card(r, rec)
+    let end_ns = std.sys.Clock.now()
+    let meta = forge.ssr.RenderMeta {
+        cache_tier: "HIT-ISG",
+        repo_gen: cache_repo_gen(cache, rk),
+        render_us: elapsed_us(start_ns, end_ns),
+        cache_stats: cache_stats(cache),
+    }
+    let html_bytes = forge.ssr.render_blob(
+        card,
+        ref_name,
+        filepath,
+        blob_oid_hex,
+        content,
+        size_bytes,
+        meta,
+    ).into_bytes()
+    let etag = "\"$blob_oid_hex\""
+    let cached_wire = forge.http.prebuild_response(
+        200u16,
+        "text/html; charset=utf-8",
+        ISG_CACHE_CONTROL,
+        etag,
+        "HIT-ISG",
+        html_bytes.view_of(),
+    )
+    cache_put_immutable(cache, "blob", blob_oid_hex, route_path, cached_wire.clone(), now_ms)
+    cache_put_isg(cache, rk, route_path, cached_wire, cfg.isg_revalidate_ms, now_ms)
+    forge.http.Response.bytes(200u16, "text/html; charset=utf-8", html_bytes)
+        .with_header("Cache-Control", ISG_CACHE_CONTROL)
+        .with_header("ETag", etag)
+        .with_header("X-Cache", "MISS")
+}
+
+priv fn handle_raw_file(
+    cfg: ForgeConfig,
+    store: std.sync.Shared<std.sync.Mutex<forge.db.ForgeStore>>,
+    owner: str,
+    repo_name: str,
+    ref_name: str,
+    filepath: str,
+) -> forge.http.Response needs { std.sys.Fs } {
+    let .Some((r, _)) = load_repo_and_record(cfg.data_dir, store, owner, repo_name) else {
+        return forge.http.Response.not_found()
+    }
+    let .Some(commit_oid) = r.resolve_ref(ref_name) else {
+        return forge.http.Response.not_found()
+    }
+    let cobj = r.read_object(commit_oid) catch {
+        std.sys.IoError { .. } => return forge.http.Response.not_found(),
+        std.Malformed { .. } => return forge.http.Response.not_found(),
+    }
+    if cobj.kind != .Commit {
+        return forge.http.Response.not_found()
+    }
+    let commit = git.core.parse_commit(cobj.payload.view_of()) catch {
+        std.Malformed { .. } => return forge.http.Response.not_found(),
+    }
+    let .Some(entry) = r.resolve_tree_path(commit.tree, filepath) else {
+        return forge.http.Response.not_found()
+    }
+    if entry.is_dir() {
+        return forge.http.Response.not_found()
+    }
+    let bobj = r.read_object(entry.oid) catch {
+        std.sys.IoError { .. } => return forge.http.Response.not_found(),
+        std.Malformed { .. } => return forge.http.Response.not_found(),
+    }
+    forge.http.Response.bytes(200u16, "text/plain; charset=utf-8", bobj.payload)
+        .with_header("Cache-Control", "no-cache")
+}
+
+priv fn handle_commits_page(
+    cfg: ForgeConfig,
+    store: std.sync.Shared<std.sync.Mutex<forge.db.ForgeStore>>,
+    cache: std.sync.Shared<std.sync.Mutex<forge.cache.IsgCache>>,
+    owner: str,
+    repo_name: str,
+    ref_name: str,
+    route_path: str,
+    bypass_cache: bool,
+    start_ns: u64,
+) -> forge.http.Response needs { std.sys.Fs, std.sys.Clock } {
+    let now_ms = start_ns / 1_000_000u64
+    let rk = forge.db.make_repo_key(owner, repo_name)
+    if !bypass_cache {
+        if cache_get_isg(cache, rk, route_path, now_ms) is .Fresh(wire) {
+            return forge.http.Response.prebuilt(wire)
+        }
+    }
+    let .Some((r, rec)) = load_repo_and_record(cfg.data_dir, store, owner, repo_name) else {
+        return not_found_html(route_path)
+    }
+    let (card, _) = build_repo_card(r, rec)
+    let rows: Vec<forge.ssr.CommitRow> = []
+    if r.resolve_ref(ref_name) is .Some(start_oid) {
+        let summaries = r.walk_commits(start_oid, 100) catch {
+            std.sys.IoError { .. } => [],
+            std.Malformed { .. } => [],
+        }
+        for i in 0..summaries.len() {
+            let s = summaries[i]
+            rows.push(forge.ssr.CommitRow {
+                oid_hex: s.oid.to_hex(),
+                short_oid: s.oid.short_hex(),
+                subject: s.commit.subject(),
+                author_name: s.commit.author.name.clone(),
+                timestamp: s.commit.committer.timestamp,
+            })
+        }
+    }
+    let end_ns = std.sys.Clock.now()
+    let meta = forge.ssr.RenderMeta {
+        cache_tier: "HIT-ISG",
+        repo_gen: cache_repo_gen(cache, rk),
+        render_us: elapsed_us(start_ns, end_ns),
+        cache_stats: cache_stats(cache),
+    }
+    let html_bytes = forge.ssr.render_commits(card, ref_name, rows.view_of(), meta).into_bytes()
+    build_html_miss_and_cache_isg(cache, rk, route_path, html_bytes, cfg.isg_revalidate_ms, now_ms)
+}
+
+priv fn handle_commit_diff_page(
+    cfg: ForgeConfig,
+    store: std.sync.Shared<std.sync.Mutex<forge.db.ForgeStore>>,
+    cache: std.sync.Shared<std.sync.Mutex<forge.cache.IsgCache>>,
+    owner: str,
+    repo_name: str,
+    oid_hex: str,
+    route_path: str,
+    bypass_cache: bool,
+    start_ns: u64,
+) -> forge.http.Response needs { std.sys.Fs, std.sys.Clock } {
+    if !is_hex40(oid_hex) {
+        return not_found_html(route_path)
+    }
+    let now_ms = start_ns / 1_000_000u64
+    if !bypass_cache {
+        if cache_get_immutable(cache, "commit", oid_hex, route_path, now_ms) is .Fresh(wire) {
+            return forge.http.Response.prebuilt(wire)
+        }
+    }
+    let .Some((r, rec)) = load_repo_and_record(cfg.data_dir, store, owner, repo_name) else {
+        return not_found_html(route_path)
+    }
+    let oid = git.core.Oid.from_hex(oid_hex) catch {
+        std.Malformed { .. } => return not_found_html(route_path),
+    }
+    let obj = r.read_object(oid) catch {
+        std.sys.IoError { .. } => return not_found_html(route_path),
+        std.Malformed { .. } => return not_found_html(route_path),
+    }
+    if obj.kind != .Commit {
+        return not_found_html(route_path)
+    }
+    let commit = git.core.parse_commit(obj.payload.view_of()) catch {
+        std.Malformed { .. } => return not_found_html(route_path),
+    }
+    let changed = r.diff_commit(oid) catch {
+        std.sys.IoError { .. } => return not_found_html(route_path),
+        std.Malformed { .. } => return not_found_html(route_path),
+    }
+    let diff_views: Vec<forge.ssr.DiffFileView> = Vec.with_capacity(changed.len())
+    for i in 0..changed.len() {
+        let cf = changed[i]
+        diff_views.push(forge.ssr.DiffFileView {
+            path: cf.path.clone(),
+            status: cf.status.clone(),
+            diff: cf.diff,
+        })
+    }
+    let (card, _) = build_repo_card(r, rec)
+    let crow = forge.ssr.CommitRow {
+        oid_hex: oid.to_hex(),
+        short_oid: oid.short_hex(),
+        subject: commit.subject(),
+        author_name: commit.author.name.clone(),
+        timestamp: commit.committer.timestamp,
+    }
+    let rk = forge.db.make_repo_key(owner, repo_name)
+    let end_ns = std.sys.Clock.now()
+    let meta = forge.ssr.RenderMeta {
+        cache_tier: "HIT-IMMUTABLE",
+        repo_gen: cache_repo_gen(cache, rk),
+        render_us: elapsed_us(start_ns, end_ns),
+        cache_stats: cache_stats(cache),
+    }
+    let html_bytes = forge.ssr.render_commit_diff(card, crow, diff_views.view_of(), meta).into_bytes()
+    build_html_miss_and_cache_imm(cache, "commit", oid_hex, route_path, html_bytes, now_ms)
+}
+
+priv fn handle_issues_page(
+    cfg: ForgeConfig,
+    store: std.sync.Shared<std.sync.Mutex<forge.db.ForgeStore>>,
+    cache: std.sync.Shared<std.sync.Mutex<forge.cache.IsgCache>>,
+    owner: str,
+    repo_name: str,
+    route_path: str,
+    bypass_cache: bool,
+    start_ns: u64,
+) -> forge.http.Response needs { std.sys.Fs, std.sys.Clock } {
+    let now_ms = start_ns / 1_000_000u64
+    let rk = forge.db.make_repo_key(owner, repo_name)
+    if !bypass_cache {
+        if cache_get_isg(cache, rk, route_path, now_ms) is .Fresh(wire) {
+            return forge.http.Response.prebuilt(wire)
+        }
+    }
+    let .Some((r, rec)) = load_repo_and_record(cfg.data_dir, store, owner, repo_name) else {
+        return not_found_html(route_path)
+    }
+    let (card, _) = build_repo_card(r, rec)
+    let recs = store_list_issues(store, rk)
+    let views: Vec<forge.ssr.IssueView> = Vec.with_capacity(recs.len())
+    for i in 0..recs.len() {
+        let iss = recs[i]
+        views.push(forge.ssr.IssueView {
+            number: iss.number,
+            title: iss.title.clone(),
+            body: iss.body.clone(),
+            author: iss.author.clone(),
+            state: iss.state.clone(),
+        })
+    }
+    let end_ns = std.sys.Clock.now()
+    let meta = forge.ssr.RenderMeta {
+        cache_tier: "HIT-ISG",
+        repo_gen: cache_repo_gen(cache, rk),
+        render_us: elapsed_us(start_ns, end_ns),
+        cache_stats: cache_stats(cache),
+    }
+    let html_bytes = forge.ssr.render_issues(card, views.view_of(), meta).into_bytes()
+    build_html_miss_and_cache_isg(cache, rk, route_path, html_bytes, cfg.isg_revalidate_ms, now_ms)
+}
+
+priv fn handle_prs_page(
+    cfg: ForgeConfig,
+    store: std.sync.Shared<std.sync.Mutex<forge.db.ForgeStore>>,
+    cache: std.sync.Shared<std.sync.Mutex<forge.cache.IsgCache>>,
+    owner: str,
+    repo_name: str,
+    route_path: str,
+    bypass_cache: bool,
+    start_ns: u64,
+) -> forge.http.Response needs { std.sys.Fs, std.sys.Clock } {
+    let now_ms = start_ns / 1_000_000u64
+    let rk = forge.db.make_repo_key(owner, repo_name)
+    if !bypass_cache {
+        if cache_get_isg(cache, rk, route_path, now_ms) is .Fresh(wire) {
+            return forge.http.Response.prebuilt(wire)
+        }
+    }
+    let .Some((r, rec)) = load_repo_and_record(cfg.data_dir, store, owner, repo_name) else {
+        return not_found_html(route_path)
+    }
+    let (card, _) = build_repo_card(r, rec)
+    let recs = store_list_prs(store, rk)
+    let views: Vec<forge.ssr.PrView> = Vec.with_capacity(recs.len())
+    for i in 0..recs.len() {
+        let pr = recs[i]
+        views.push(forge.ssr.PrView {
+            number: pr.number,
+            title: pr.title.clone(),
+            body: pr.body.clone(),
+            author: pr.author.clone(),
+            source_branch: pr.source_branch.clone(),
+            target_branch: pr.target_branch.clone(),
+            state: pr.state.clone(),
+        })
+    }
+    let end_ns = std.sys.Clock.now()
+    let meta = forge.ssr.RenderMeta {
+        cache_tier: "HIT-ISG",
+        repo_gen: cache_repo_gen(cache, rk),
+        render_us: elapsed_us(start_ns, end_ns),
+        cache_stats: cache_stats(cache),
+    }
+    let html_bytes = forge.ssr.render_prs(card, views.view_of(), meta).into_bytes()
+    build_html_miss_and_cache_isg(cache, rk, route_path, html_bytes, cfg.isg_revalidate_ms, now_ms)
+}
+
+priv fn handle_api(
+    req: forge.http.Request,
+    segs: [str],
+    cfg: ForgeConfig,
+    store: std.sync.Shared<std.sync.Mutex<forge.db.ForgeStore>>,
+    cache: std.sync.Shared<std.sync.Mutex<forge.cache.IsgCache>>,
+    now_ns: u64,
+) -> forge.http.Response needs { std.sys.Fs, forge.http.Metrics } {
+    let now_ms = now_ns / 1_000_000u64
+    if req.method == .Get && segs.len() == 2 && segs[1] == "health" {
+        return forge.http.Response.prebuilt(cfg.health_wire.clone())
+    }
+    if segs.len() < 3 || segs[1] != "v1" {
+        return forge.http.Response.not_found()
+    }
+    if req.method == .Get && segs.len() == 3 && segs[2] == "stats" {
+        let uptime_ms = if now_ns > cfg.start_ns { (now_ns - cfg.start_ns) / 1_000_000u64 } else { 0u64 }
+        let snap = forge.http.Metrics.snapshot(uptime_ms)
+        let cstats = cache_stats(cache)
+        return forge.http.Response.json<CombinedStats>(200u16, CombinedStats { http: snap, cache: cstats })
+    }
+    if handle_github_api(req, segs, cfg, store, cache, now_ms) is .Some(gh_resp) {
+        return gh_resp
+    }
+    if segs[2] == "repos" {
+        if req.method == .Get && segs.len() == 3 {
+            let repos = store_list_repos(store)
+            return forge.http.Response.json<Vec<forge.db.RepoRecord>>(200u16, repos)
+        }
+        if req.method == .Post && segs.len() == 3 {
+            let parsed = forge.http.Request.json_body<CreateRepoReq>(req)
+            match parsed {
+                .Err(msg) => return forge.http.Response.text(400u16, msg),
+                .Ok(body) => {
+                    if !is_safe_segment(body.owner) || !is_safe_segment(body.name) {
+                        return forge.http.Response.text(400u16, "invalid owner or repo name")
+                    }
+                    let branch = if body.default_branch.is_empty() { "main" } else { body.default_branch.clone() }
+                    let git_dir = repo_git_dir(cfg.data_dir, body.owner, body.name)
+                    let ok: bool = try {
+                        let _ = git.odb.Repo.init_bare(git_dir)?
+                        true
+                    } catch {
+                        std.sys.IoError { .. } => false,
+                    }
+                    if !ok {
+                        return forge.http.Response.text(500u16, "failed to initialize bare repository")
+                    }
+                    let rec_res: Result<forge.db.RepoRecord, std.sys.IoError> = try {
+                        .Ok(store_create_repo(store, body.owner, body.name, body.description, branch, now_ms)?)
+                    } catch {
+                        e => .Err(e),
+                    }
+                    match rec_res {
+                        .Ok(rec) => {
+                            let _ = cache_invalidate_repo(cache, "__explore__")
+                            return forge.http.Response.created_json<forge.db.RepoRecord>(
+                                rec,
+                                "/${body.owner}/${body.name}",
+                            )
+                        },
+                        .Err(_) => return forge.http.Response.text(500u16, "failed to persist repository"),
+                    }
+                },
+            }
+        }
+        if segs.len() == 6 {
+            let owner = segs[3]
+            let repo_name = strip_dot_git(segs[4])
+            let action = segs[5]
+            let rk = forge.db.make_repo_key(owner, repo_name)
+            if req.method == .Post && action == "star" {
+                let res: Result<Option<u64>, std.sys.IoError> = try {
+                    .Ok(store_star_repo(store, owner, repo_name)?)
+                } catch {
+                    e => .Err(e),
+                }
+                match res {
+                    .Ok(.Some(stars)) => {
+                        let _ = cache_invalidate_repo(cache, rk)
+                        let _ = cache_invalidate_repo(cache, "__explore__")
+                        return forge.http.Response.json<StarResp>(
+                            200u16,
+                            StarResp { owner: owner.clone(), name: repo_name, stars: stars },
+                        )
+                    },
+                    .Ok(.None) => return forge.http.Response.not_found(),
+                    .Err(_) => return forge.http.Response.text(500u16, "storage error"),
+                }
+            }
+            if action == "issues" {
+                if req.method == .Get {
+                    let issues = store_list_issues(store, rk)
+                    return forge.http.Response.json<Vec<forge.db.IssueRecord>>(200u16, issues)
+                }
+                if req.method == .Post {
+                    match forge.http.Request.json_body<CreateIssueReq>(req) {
+                        .Err(msg) => return forge.http.Response.text(400u16, msg),
+                        .Ok(body) => {
+                            let author = if body.author.is_empty() { "anon" } else { body.author.clone() }
+                            let res: Result<forge.db.IssueRecord, std.sys.IoError> = try {
+                                .Ok(store_create_issue(store, rk, body.title, body.body, author, now_ms)?)
+                            } catch {
+                                e => .Err(e),
+                            }
+                            match res {
+                                .Ok(iss) => {
+                                    let _ = cache_invalidate_repo(cache, rk)
+                                    let _ = cache_invalidate_repo(cache, "__explore__")
+                                    return forge.http.Response.created_json<forge.db.IssueRecord>(
+                                        iss,
+                                        "/$owner/$repo_name/issues",
+                                    )
+                                },
+                                .Err(_) => return forge.http.Response.text(500u16, "storage error"),
+                            }
+                        },
+                    }
+                }
+            }
+            if action == "pulls" {
+                if req.method == .Get {
+                    let prs = store_list_prs(store, rk)
+                    return forge.http.Response.json<Vec<forge.db.PrRecord>>(200u16, prs)
+                }
+                if req.method == .Post {
+                    match forge.http.Request.json_body<CreatePrReq>(req) {
+                        .Err(msg) => return forge.http.Response.text(400u16, msg),
+                        .Ok(body) => {
+                            let author = if body.author.is_empty() { "anon" } else { body.author.clone() }
+                            let src = if body.source_branch.is_empty() { "patch" } else { body.source_branch.clone() }
+                            let dst = if body.target_branch.is_empty() { "main" } else { body.target_branch.clone() }
+                            let res: Result<forge.db.PrRecord, std.sys.IoError> = try {
+                                .Ok(store_create_pr(store, rk, body.title, body.body, author, src, dst, now_ms)?)
+                            } catch {
+                                e => .Err(e),
+                            }
+                            match res {
+                                .Ok(pr) => {
+                                    let _ = cache_invalidate_repo(cache, rk)
+                                    let _ = cache_invalidate_repo(cache, "__explore__")
+                                    return forge.http.Response.created_json<forge.db.PrRecord>(
+                                        pr,
+                                        "/$owner/$repo_name/pulls",
+                                    )
+                                },
+                                .Err(_) => return forge.http.Response.text(500u16, "storage error"),
+                            }
+                        },
+                    }
+                }
+            }
+        }
+    }
+    forge.http.Response.not_found()
+}
+
+pub layer ForgeApp(
+    cfg_shared: std.sync.Shared<ForgeConfig>,
+    store: std.sync.Shared<std.sync.Mutex<forge.db.ForgeStore>>,
+    cache: std.sync.Shared<std.sync.Mutex<forge.cache.IsgCache>>,
+): forge.http.App needs { std.sys.Fs, std.sys.Clock, forge.http.Metrics } {
+    fn fast_static(method: forge.http.Method, path: [u8], query: [u8]) -> Option<forge.http.Response> {
+        if method != .Get || query.len() > 0 {
+            return .None
+        }
+        if bytes_eq_str(path, "/style.css") {
+            let wire = std.sync.Shared.with(cfg_shared) { c => c.css_wire.clone() }
+            return .Some(forge.http.Response.prebuilt(wire))
+        }
+        if bytes_eq_str(path, "/api/health") {
+            let wire = std.sync.Shared.with(cfg_shared) { c => c.health_wire.clone() }
+            return .Some(forge.http.Response.prebuilt(wire))
+        }
+        let target = classify_fast_path(path)
+        let now_ms = now_ms_from_clock()
+        match target {
+            .Skip => .None,
+            .Explore => {
+                match cache_get_isg(cache, "__explore__", "/", now_ms) {
+                    .Fresh(wire) => .Some(forge.http.Response.prebuilt(wire)),
+                    .Stale(wire) => .Some(forge.http.Response.prebuilt(wire)),
+                    .Miss => .None,
+                }
+            },
+            .ImmCommit { oid_start, oid_end } => {
+                let oid_hex = std.text.from_utf8_slice(path[oid_start..oid_end]) catch {
+                    std.Malformed { .. } => return .None,
+                }
+                let route_str = std.text.from_utf8_slice(path) catch {
+                    std.Malformed { .. } => return .None,
+                }
+                match cache_get_immutable(cache, "commit", oid_hex, route_str, now_ms) {
+                    .Fresh(wire) => .Some(forge.http.Response.prebuilt(wire)),
+                    .Stale(wire) => .Some(forge.http.Response.prebuilt(wire)),
+                    .Miss => .None,
+                }
+            },
+            .IsgRepo { owner_start, owner_end, repo_start, repo_end } => {
+                let owner = std.text.from_utf8_slice(path[owner_start..owner_end]) catch {
+                    std.Malformed { .. } => return .None,
+                }
+                let repo = std.text.from_utf8_slice(path[repo_start..repo_end]) catch {
+                    std.Malformed { .. } => return .None,
+                }
+                let route_str = std.text.from_utf8_slice(path) catch {
+                    std.Malformed { .. } => return .None,
+                }
+                let rk = forge.db.make_repo_key(owner, repo)
+                match cache_get_isg(cache, rk, route_str, now_ms) {
+                    .Fresh(wire) => .Some(forge.http.Response.prebuilt(wire)),
+                    .Stale(_) => .None,
+                    .Miss => .None,
+                }
+            },
+        }
+    }
+
+    fn handle(req: forge.http.Request) -> forge.http.Response {
+        let start_ns = std.sys.Clock.now()
+        let now_ms = now_ms_from_clock()
+        let cfg = std.sync.Shared.with(cfg_shared) { c => ForgeConfig {
+            data_dir: c.data_dir.clone(),
+            public_base_url: c.public_base_url.clone(),
+            css_wire: c.css_wire.clone(),
+            health_wire: c.health_wire.clone(),
+            start_ns: c.start_ns,
+            isg_revalidate_ms: c.isg_revalidate_ms,
+        } }
+
+        if req.method == .Get && req.path == "/style.css" {
+            return forge.http.Response.prebuilt(cfg.css_wire)
+        }
+
+        if parse_git_route(req.method, req.path) is .Some(groute) {
+            return handle_git_http(req, groute, cfg.data_dir, store, cache, now_ms)
+        }
+
+        let .Some(segs) = build_safe_segments_for_compare(req.path) else {
+            return not_found_html(req.path)
+        }
+
+        if segs.len() > 0 && segs[0] == "api" {
+            return handle_api(req, segs.view_of(), cfg, store, cache, start_ns)
+        }
+
+        if req.method == .Post {
+            return handle_github_post(req, segs.view_of(), cfg, store, cache, now_ms)
+        }
+
+        if req.method != .Get {
+            return forge.http.Response.text(405u16, "Method Not Allowed")
+        }
+
+        let bypass_cache = req.query_bool("nocache") ?? false
+        let route_key = cache_key_for_req(req)
+
+        if segs.len() == 0 {
+            return handle_explore(cfg, store, cache, bypass_cache, start_ns)
+        }
+        if segs.len() == 1 {
+            let top = segs[0]
+            if top == "orgs" {
+                return handle_orgs_directory(cfg, store, cache, route_key, bypass_cache, start_ns)
+            }
+            if top == "activity" || top == "notifications" {
+                return handle_activity_page(cfg, store, cache, route_key, bypass_cache, start_ns)
+            }
+            if top == "search" {
+                let q = forge.http.url_decode(req.query_param("q") ?? "")
+                let kind = forge.http.url_decode(req.query_param("type") ?? "repos")
+                return handle_search_page(cfg, store, cache, q, kind, start_ns)
+            }
+            if top == "new" {
+                return handle_new_repo_page()
+            }
+            let tab = forge.http.url_decode(req.query_param("tab") ?? "repos")
+            return handle_owner_route(cfg, store, cache, top, tab, route_key, bypass_cache, start_ns)
+        }
+        if segs.len() == 2 && segs[0] == "orgs" {
+            let tab = forge.http.url_decode(req.query_param("tab") ?? "repos")
+            return handle_org_profile(cfg, store, cache, segs[1], tab, route_key, bypass_cache, start_ns)
+        }
+        if segs.len() == 2 && segs[0] == "users" {
+            return handle_user_profile(cfg, store, cache, segs[1], route_key, bypass_cache, start_ns)
+        }
+
+        let owner = segs[0]
+        let repo_name = strip_dot_git(segs[1])
+        if segs.len() == 2 {
+            return handle_tree_page(cfg, store, cache, owner, repo_name, "", "", req.path, bypass_cache, start_ns)
+        }
+        let section = segs[2]
+        if section == "tree" && segs.len() >= 4 {
+            let (ref_name, subpath) = match load_repo_and_record(cfg.data_dir, store, owner, repo_name) {
+                .Some((r, _)) => split_ref_and_path(r, segs.view_of(), 3),
+                .None => (segs[3].clone(), if segs.len() > 4 { join_segments(segs.view_of(), 4) } else { "" }),
+            }
+            return handle_tree_page(cfg, store, cache, owner, repo_name, ref_name, subpath, req.path, bypass_cache, start_ns)
+        }
+        if section == "blob" && segs.len() >= 5 {
+            let (ref_name, filepath) = match load_repo_and_record(cfg.data_dir, store, owner, repo_name) {
+                .Some((r, _)) => split_ref_and_path(r, segs.view_of(), 3),
+                .None => (segs[3].clone(), join_segments(segs.view_of(), 4)),
+            }
+            if filepath.is_empty() {
+                return not_found_html(req.path)
+            }
+            return handle_blob_page(cfg, store, cache, owner, repo_name, ref_name, filepath, req.path, bypass_cache, start_ns)
+        }
+        if section == "raw" && segs.len() >= 5 {
+            let (ref_name, filepath) = match load_repo_and_record(cfg.data_dir, store, owner, repo_name) {
+                .Some((r, _)) => split_ref_and_path(r, segs.view_of(), 3),
+                .None => (segs[3].clone(), join_segments(segs.view_of(), 4)),
+            }
+            if filepath.is_empty() {
+                return forge.http.Response.not_found()
+            }
+            return handle_raw_file(cfg, store, owner, repo_name, ref_name, filepath)
+        }
+        if section == "blame" && segs.len() >= 5 {
+            let (ref_name, filepath) = match load_repo_and_record(cfg.data_dir, store, owner, repo_name) {
+                .Some((r, _)) => split_ref_and_path(r, segs.view_of(), 3),
+                .None => (segs[3].clone(), join_segments(segs.view_of(), 4)),
+            }
+            if filepath.is_empty() {
+                return not_found_html(req.path)
+            }
+            return handle_blame_page(cfg, store, cache, owner, repo_name, ref_name, filepath, route_key, bypass_cache, start_ns)
+        }
+        if section == "commits" && segs.len() >= 4 {
+            let ref_name = join_segments(segs.view_of(), 3)
+            return handle_commits_page(cfg, store, cache, owner, repo_name, ref_name, req.path, bypass_cache, start_ns)
+        }
+        if section == "commit" && segs.len() == 4 {
+            return handle_commit_diff_page(cfg, store, cache, owner, repo_name, segs[3], req.path, bypass_cache, start_ns)
+        }
+        if section == "issues" && segs.len() == 3 {
+            return handle_issues_page(cfg, store, cache, owner, repo_name, req.path, bypass_cache, start_ns)
+        }
+        if section == "issues" && segs.len() == 4 {
+            let .Some(num) = parse_u64_opt(segs[3]) else {
+                return not_found_html(req.path)
+            }
+            return handle_issue_detail_page(cfg, store, cache, owner, repo_name, num, route_key, bypass_cache, start_ns)
+        }
+        if section == "pulls" && segs.len() == 3 {
+            return handle_prs_page(cfg, store, cache, owner, repo_name, req.path, bypass_cache, start_ns)
+        }
+        if section == "pull" && segs.len() == 4 {
+            let .Some(num) = parse_u64_opt(segs[3]) else {
+                return not_found_html(req.path)
+            }
+            let tab = forge.http.url_decode(req.query_param("tab") ?? "conversation")
+            let diff_mode = forge.http.url_decode(req.query_param("diff") ?? "unified")
+            return handle_pr_detail_page(cfg, store, cache, owner, repo_name, num, tab, diff_mode, route_key, bypass_cache, start_ns)
+        }
+        if section == "branches" && segs.len() == 3 {
+            return handle_branches_page(cfg, store, cache, owner, repo_name, route_key, bypass_cache, start_ns)
+        }
+        if section == "releases" && segs.len() == 3 {
+            return handle_releases_page(cfg, store, cache, owner, repo_name, route_key, bypass_cache, start_ns)
+        }
+        if section == "compare" && segs.len() >= 4 {
+            let spec = join_segments(segs.view_of(), 3)
+            let diff_mode = forge.http.url_decode(req.query_param("diff") ?? "unified")
+            return handle_compare_page(cfg, store, cache, owner, repo_name, spec, diff_mode, route_key, bypass_cache, start_ns)
+        }
+        if (section == "labels" || section == "milestones") && segs.len() == 3 {
+            return handle_labels_milestones_page(cfg, store, cache, owner, repo_name, route_key, bypass_cache, start_ns)
+        }
+        if section == "wiki" && segs.len() == 3 {
+            return handle_wiki_page(cfg, store, cache, owner, repo_name, .None, route_key, bypass_cache, start_ns)
+        }
+        if section == "wiki" && segs.len() == 4 {
+            return handle_wiki_page(cfg, store, cache, owner, repo_name, .Some(segs[3].clone()), route_key, bypass_cache, start_ns)
+        }
+        if section == "settings" && segs.len() == 3 {
+            return handle_repo_settings_page(cfg, store, cache, owner, repo_name, route_key, bypass_cache, start_ns)
+        }
+
+        not_found_html(req.path)
+    }
+}

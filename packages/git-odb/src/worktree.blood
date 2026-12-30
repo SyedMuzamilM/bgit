@@ -1,0 +1,768 @@
+/// Pure-Blood Git Working-Tree, `.git/index`, `.gitignore`, `.git/config`,
+/// Stat-Cached Status, Checkout, Merge, Reflog, and Stash engine.
+namespace git.odb
+
+@derive(Eq, Show)
+pub struct StatusItem {
+    pub path: str,
+    pub code: u8, // 'A' added, 'M' modified, 'D' deleted, 'U' unmerged
+}
+
+pub struct StatusReport {
+    pub branch: Option<str>,
+    pub head_oid: Option<git.core.Oid>,
+    pub staged: Vec<StatusItem>,
+    pub unstaged: Vec<StatusItem>,
+    pub untracked: Vec<str>,
+    pub conflicts: Vec<str>,
+}
+
+@derive(Eq, Show)
+pub struct ReflogEntry {
+    pub old_oid: git.core.Oid,
+    pub new_oid: git.core.Oid,
+    pub author: str,
+    pub email: str,
+    pub timestamp: i64,
+    pub tz: str,
+    pub message: str,
+}
+
+priv fn git_mode_from_stat(st: std.sys.Stat) -> u32 {
+    match st.kind {
+        .Symlink => 40960u32, // 0o120000
+        .File => {
+            if (st.mode & 0o111u16) != 0u16 {
+                33261u32 // 0o100755
+            } else {
+                33188u32 // 0o100644
+            }
+        },
+        _ => 33188u32,
+    }
+}
+
+priv fn ts_to_sec_nsec(ts: std.time.Timestamp) -> (u32, u32) {
+    if ts.ns <= 0 {
+        return (0u32, 0u32)
+    }
+    let ns_u = ts.ns.to_u64()
+    let sec = (ns_u / 1_000_000_000u64) & 0xffff_ffffu64
+    let nsec = ns_u % 1_000_000_000u64
+    (sec.to_u32(), nsec.to_u32())
+}
+
+/// Reads `.git/index` using zero-copy OS `mmap`, or returns an empty index if missing.
+pub fn Repo.read_index(r: Repo) -> git.core.GitIndex needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let idx_path = std.path.join(r.git_dir, "index")
+    let map_opt: Option<std.ReadMap> = try {
+        .Some(std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(idx_path))?)
+    } catch {
+        std.sys.IoError { kind, .. } if kind == .NotFound => .None,
+        e => fail e,
+    }
+    let .Some(m) = map_opt else {
+        return git.core.GitIndex.empty()
+    }
+    defer { let _ = (try std.ReadMap.close(move m)).ok() }
+    if m.len() == 0 {
+        return git.core.GitIndex.empty()
+    }
+    git.core.parse_index(m.view_of())?
+}
+
+/// Atomically writes `.git/index` in canonical Git v2 binary format.
+pub fn Repo.write_index(r: Repo, idx: git.core.GitIndex) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let idx_path = std.path.join(r.git_dir, "index")
+    let bytes = git.core.encode_index(idx)
+    std.sys.Fs.write_atomic(idx_path, bytes.view_of())?
+}
+
+/// Reads `.git/config` from `r`.
+pub fn Repo.read_config(r: Repo) -> git.core.GitConfig needs { std.sys.Fs } {
+    let cfg_path = std.path.join(r.git_dir, "config")
+    let text = std.sys.Fs.read_text(cfg_path) catch {
+        std.sys.IoError { .. } => return git.core.GitConfig.empty(),
+        std.Malformed { .. } => return git.core.GitConfig.empty(),
+    }
+    git.core.parse_config(text)
+}
+
+/// Atomically writes `.git/config`.
+pub fn Repo.write_config(r: Repo, cfg: git.core.GitConfig) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let cfg_path = std.path.join(r.git_dir, "config")
+    let bytes = std.bytes.of_str(cfg.to_text())
+    std.sys.Fs.write_atomic(cfg_path, bytes.view_of())?
+}
+
+/// Loads effective config: global (`$HOME/.gitconfig`) merged with local (`.git/config`).
+pub fn Repo.load_effective_config(r: Repo, home_dir: Option<str>) -> git.core.GitConfig needs { std.sys.Fs } {
+    let cfg = git.core.GitConfig.empty()
+    if home_dir is .Some(home) {
+        let gpath = std.path.join(home, ".gitconfig")
+        let gtext = std.sys.Fs.read_text(gpath) catch {
+            std.sys.IoError { .. } => "",
+            std.Malformed { .. } => "",
+        }
+        if !gtext.is_empty() {
+            cfg.merge(git.core.parse_config(gtext))
+        }
+    }
+    cfg.merge(r.read_config())
+    cfg
+}
+
+/// Builds an `IgnoreMatcher` from global excludes, `.git/info/exclude`, and root `.gitignore`.
+pub fn Repo.load_root_ignores(r: Repo, home_dir: Option<str>) -> git.core.IgnoreMatcher needs { std.sys.Fs } {
+    let m = git.core.IgnoreMatcher.new()
+    if home_dir is .Some(home) {
+        let global_ig = std.path.join(home, ".config/git/ignore")
+        if (try std.sys.Fs.read_text(global_ig)).ok() is .Some(t) {
+            m.add_gitignore("", t)
+        }
+    }
+    let info_ex = std.path.join(r.git_dir, "info/exclude")
+    if (try std.sys.Fs.read_text(info_ex)).ok() is .Some(t) {
+        m.add_gitignore("", t)
+    }
+    if r.work_dir is .Some(wd) {
+        let root_ig = std.path.join(wd, ".gitignore")
+        if (try std.sys.Fs.read_text(root_ig)).ok() is .Some(t) {
+            m.add_gitignore("", t)
+        }
+    }
+    m
+}
+
+/// Hashes a working-tree file or symlink into its Git blob OID without writing to ODB.
+pub fn hash_worktree_path(abs_path: str, st: std.sys.Stat) -> git.core.Oid needs { std.sys.Fs } fails { std.sys.IoError } {
+    if st.kind == .Symlink {
+        let target = std.sys.Fs.read_link(abs_path)?
+        let tb = std.bytes.of_str(target)
+        return git.core.Oid.hash_object(.Blob, tb.view_of())
+    }
+    let data = std.sys.Fs.read(abs_path)?
+    git.core.Oid.hash_object(.Blob, data.view_of())
+}
+
+/// Reads a working-tree file/symlink and writes its blob into the ODB, returning `(Oid, IndexEntry)`.
+pub fn Repo.stage_file_to_entry(r: Repo, work_dir: str, rel_path: str) -> git.core.IndexEntry needs { std.sys.Fs } fails { std.sys.IoError } {
+    let abs_path = std.path.join(work_dir, rel_path)
+    let st = std.sys.Fs.stat(abs_path)?
+    let mode = git_mode_from_stat(st)
+    let oid = if st.kind == .Symlink {
+        let target = std.sys.Fs.read_link(abs_path)?
+        let tb = std.bytes.of_str(target)
+        r.write_object(.Blob, tb.view_of())?
+    } else {
+        let data = std.sys.Fs.read(abs_path)?
+        r.write_object(.Blob, data.view_of())?
+    }
+    let (mtime_s, mtime_ns) = ts_to_sec_nsec(st.modified)
+    let (ctime_s, ctime_ns) = ts_to_sec_nsec(st.changed)
+    git.core.IndexEntry {
+        ctime_s,
+        ctime_ns,
+        mtime_s,
+        mtime_ns,
+        dev: (st.dev & 0xffff_ffffu64).to_u32(),
+        ino: (st.inode & 0xffff_ffffu64).to_u32(),
+        mode,
+        uid: 0u32,
+        gid: 0u32,
+        file_size: (st.len & 0xffff_ffffu64).to_u32(),
+        oid,
+        stage: 0u8,
+        path: rel_path.clone(),
+    }
+}
+
+/// Checks whether a working tree file differs from its `.git/index` entry, using the stat cache
+/// to avoid opening/hashing unchanged files!
+pub fn worktree_file_modified(work_dir: str, entry: git.core.IndexEntry) -> Option<bool> needs { std.sys.Fs } {
+    let abs_path = std.path.join(work_dir, entry.path)
+    let st = std.sys.Fs.stat(abs_path) catch { std.sys.IoError { .. } => return .None }
+    if st.kind == .Dir {
+        return .None
+    }
+    let mode = git_mode_from_stat(st)
+    let (mtime_s, mtime_ns) = ts_to_sec_nsec(st.modified)
+    let (ctime_s, ctime_ns) = ts_to_sec_nsec(st.changed)
+    if entry.matches_stat(mtime_s, mtime_ns, ctime_s, ctime_ns, st.len, mode, st.inode, st.dev) {
+        return .Some(false)
+    }
+    if entry.mode != mode {
+        return .Some(true)
+    }
+    let actual_oid = hash_worktree_path(abs_path, st) catch { std.sys.IoError { .. } => return .Some(true) }
+    .Some(actual_oid != entry.oid)
+}
+
+priv fn walk_untracked_dir(
+    work_dir: str,
+    rel_dir: str,
+    tracked: Set<str>,
+    mut ignores: git.core.IgnoreMatcher,
+    mut untracked: Vec<str>,
+) needs { std.sys.Fs } {
+    let abs_dir = if rel_dir.is_empty() { work_dir.clone() } else { std.path.join(work_dir, rel_dir) }
+    let prev_rule_count = ignores.rules.len()
+
+    // Load nested `.gitignore` if present in subdirectory.
+    if !rel_dir.is_empty() {
+        let sub_ig = std.path.join(abs_dir, ".gitignore")
+        if (try std.sys.Fs.read_text(sub_ig)).ok() is .Some(text) {
+            ignores.add_gitignore(rel_dir, text)
+        }
+    }
+
+    let entries = std.sys.Fs.list(abs_dir) catch { std.sys.IoError { .. } => {
+        ignores.rules.truncate(prev_rule_count)
+        return
+    } }
+
+    for i in 0..entries.len() {
+        let de = entries[i]
+        if de.name == ".git" {
+            continue
+        }
+        let child_rel = if rel_dir.is_empty() { de.name.clone() } else { "${rel_dir}/${de.name}" }
+        if de.kind == .Dir {
+            // Skip entire ignored directories in O(1) — never descends into node_modules/target/.blood!
+            if ignores.is_ignored(child_rel, true) {
+                continue
+            }
+            walk_untracked_dir(work_dir, child_rel, tracked, mut ignores, mut untracked)
+        } else {
+            if !tracked.contains(child_rel) {
+                if !ignores.is_ignored(child_rel, false) {
+                    untracked.push(child_rel)
+                }
+            }
+        }
+    }
+    ignores.rules.truncate(prev_rule_count)
+}
+
+/// Flattens a tree into `Map<path, (mode, oid)>` using an open `OdbSession`.
+pub fn OdbSession.flatten_tree_modes(
+    mut s: OdbSession,
+    tree_oid: git.core.Oid,
+    prefix: str,
+    mut out: Map<str, (u32, git.core.Oid)>,
+) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let entries = s.list_tree(tree_oid)?
+    for i in 0..entries.len() {
+        let e = entries[i]
+        let full = if prefix.is_empty() { e.name.clone() } else { "${prefix}/${e.name}" }
+        if e.is_dir() {
+            s.flatten_tree_modes(e.oid, full, mut out)?
+        } else if e.mode != 57344u32 {
+            out.insert(full, (e.mode, e.oid))
+        }
+    }
+}
+
+/// Computes full Git `status` (HEAD vs `.git/index` vs working tree) with stat-cache fast path
+/// and `.gitignore` directory pruning.
+pub fn OdbSession.status(mut s: OdbSession, home_dir: Option<str>, include_untracked: bool) -> StatusReport needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let .Some(work_dir) = s.repo.work_dir else {
+        fail std.sys.IoError { kind: .Invalid, path: s.repo.git_dir.clone() }
+    }
+    let branch = s.repo.current_branch()
+    let head_oid = s.resolve_ref("HEAD")
+
+    // 1. Load HEAD tree map (empty on unborn branch).
+    let head_map: Map<str, (u32, git.core.Oid)> = Map.new()
+    if head_oid is .Some(hoid) {
+        let hc = sess_read_commit(mut s, hoid)?
+        s.flatten_tree_modes(hc.tree, "", mut head_map)?
+    }
+
+    // 2. Load `.git/index` and check HEAD vs index + index vs working tree in ONE pass!
+    let index = s.repo.read_index()?
+    let tracked: Set<str> = Set.new()
+    let conflicts_set: Set<str> = Set.new()
+    let staged: Vec<StatusItem> = []
+    let unstaged: Vec<StatusItem> = []
+
+    for i in 0..index.entries.len() {
+        let e = index.entries[i]
+        if e.stage != 0u8 {
+            tracked.insert(e.path.clone())
+            conflicts_set.insert(e.path.clone())
+            continue
+        }
+        tracked.insert(e.path.clone())
+
+        // Staged check against HEAD in O(1) without allocating a duplicate index_map!
+        match head_map.lookup(e.path) {
+            .None => staged.push(StatusItem { path: e.path.clone(), code: 'A' }),
+            .Some((hm, ho)) => {
+                if hm != e.mode || ho != e.oid {
+                    staged.push(StatusItem { path: e.path.clone(), code: 'M' })
+                }
+            },
+        }
+
+        // Stat-cached working-tree check!
+        match worktree_file_modified(work_dir, e) {
+            .None => unstaged.push(StatusItem { path: e.path.clone(), code: 'D' }),
+            .Some(true) => unstaged.push(StatusItem { path: e.path.clone(), code: 'M' }),
+            .Some(false) => {},
+        }
+    }
+
+    // Files in HEAD that were removed from index -> staged 'D'.
+    let head_keys = head_map.keys_view()
+    for i in 0..head_keys.len() {
+        let p = head_keys[i]
+        if !tracked.contains(p) {
+            staged.push(StatusItem { path: p.clone(), code: 'D' })
+        }
+    }
+
+    staged.sort_by { a, b => compare_paths(a.path, b.path) }
+    unstaged.sort_by { a, b => compare_paths(a.path, b.path) }
+
+    let conflicts: Vec<str> = []
+    let cview = conflicts_set.items_view()
+    for i in 0..cview.len() {
+        conflicts.push(cview[i].clone())
+    }
+    conflicts.sort_by { a, b => compare_paths(a, b) }
+
+    // 4. Walk working tree for untracked files (pruning ignored dirs immediately).
+    let untracked: Vec<str> = []
+    if include_untracked {
+        let ignores = s.repo.load_root_ignores(home_dir)
+        walk_untracked_dir(work_dir, "", tracked, mut ignores, mut untracked)
+        untracked.sort_by { a, b => compare_paths(a, b) }
+    }
+
+    StatusReport {
+        branch,
+        head_oid,
+        staged,
+        unstaged,
+        untracked,
+        conflicts,
+    }
+}
+
+/// Builds a Git tree object directly from stage-0 entries in `idx` (O(N), zero blob reads!).
+pub fn Repo.write_tree_from_index(r: Repo, idx: git.core.GitIndex) -> git.core.Oid needs { std.sys.Fs } fails { std.sys.IoError } {
+    let items: Vec<TreeBuildItem> = Vec.with_capacity(idx.entries.len())
+    for i in 0..idx.entries.len() {
+        let e = idx.entries[i]
+        if e.stage == 0u8 {
+            items.push(TreeBuildItem {
+                rel_path: e.path.clone(),
+                mode: e.mode,
+                blob_oid: e.oid,
+            })
+        }
+    }
+    build_tree_items(r, items.view_of())?
+}
+
+/// Writes a single file/symlink from ODB into `work_dir/rel_path` preserving executable bit & symlinks,
+/// and returns its fresh `IndexEntry` with updated stat metadata.
+pub fn OdbSession.materialize_file(
+    mut s: OdbSession,
+    work_dir: str,
+    rel_path: str,
+    mode: u32,
+    oid: git.core.Oid,
+) -> git.core.IndexEntry needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let abs_path = std.path.join(work_dir, rel_path)
+    if (try std.path.parent(abs_path)).ok() is .Some(parent_dir) {
+        std.sys.Fs.make_dir_all(parent_dir)?
+    }
+    let obj = s.read_object(oid)?
+    if mode == 40960u32 {
+        // Symlink
+        let target = std.text.from_utf8_slice(obj.payload.view_of())?
+        let _ = (try std.sys.Fs.remove(abs_path)).ok()
+        std.sys.Fs.symlink(target, abs_path)?
+    } else {
+        let perm: u32 = if mode == 33261u32 { 0o755u32 } else { 0o644u32 }
+        let _ = (try std.sys.Fs.remove(abs_path)).ok()
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(abs_path), .Truncate, perm)?
+        defer std.sys.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, obj.payload.view_of())?
+    }
+    let st = std.sys.Fs.stat(abs_path)?
+    let (mtime_s, mtime_ns) = ts_to_sec_nsec(st.modified)
+    let (ctime_s, ctime_ns) = ts_to_sec_nsec(st.changed)
+    git.core.IndexEntry {
+        ctime_s,
+        ctime_ns,
+        mtime_s,
+        mtime_ns,
+        dev: (st.dev & 0xffff_ffffu64).to_u32(),
+        ino: (st.inode & 0xffff_ffffu64).to_u32(),
+        mode,
+        uid: 0u32,
+        gid: 0u32,
+        file_size: (st.len & 0xffff_ffffu64).to_u32(),
+        oid,
+        stage: 0u8,
+        path: rel_path.clone(),
+    }
+}
+
+priv fn prune_empty_parent_dirs(work_dir: str, rel_path: str) needs { std.sys.Fs } {
+    let cur = std.path.join(work_dir, rel_path)
+    for _ in 0..32 {
+        let .Some(parent) = (try std.path.parent(cur)).ok() else { break }
+        if parent == work_dir || parent.len() <= work_dir.len() {
+            break
+        }
+        let entries = std.sys.Fs.list(parent) catch { std.sys.IoError { .. } => break }
+        if entries.len() > 0 {
+            break
+        }
+        let _ = (try std.sys.Fs.remove(parent)).ok()
+        cur = parent
+    }
+}
+
+/// Checks out `target_tree` into the working tree & `.git/index`, ONLY touching files whose
+/// `(mode, oid)` actually changed (O(changed files), not O(total files)!).
+pub fn OdbSession.checkout_tree(
+    mut s: OdbSession,
+    target_tree: git.core.Oid,
+    force: bool,
+) -> Result<(), Vec<str>> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let .Some(work_dir) = s.repo.work_dir else {
+        fail std.sys.IoError { kind: .Invalid, path: s.repo.git_dir.clone() }
+    }
+    let cur_index = s.repo.read_index()?
+    let cur_map: Map<str, git.core.IndexEntry> = Map.new()
+    for i in 0..cur_index.entries.len() {
+        let e = cur_index.entries[i]
+        if e.stage == 0u8 {
+            cur_map.insert(e.path.clone(), e.clone())
+        }
+    }
+
+    let target_map: Map<str, (u32, git.core.Oid)> = Map.new()
+    s.flatten_tree_modes(target_tree, "", mut target_map)?
+
+    // Safety check: refuse to overwrite dirty working tree files unless `force` is true.
+    if !force {
+        let dirty: Vec<str> = []
+        let cur_keys = cur_map.keys_view()
+        for i in 0..cur_keys.len() {
+            let p = cur_keys[i]
+            let .Some(ce) = cur_map.lookup(p) else { continue }
+            let differs = match target_map.lookup(p) {
+                .None => true,
+                .Some((tm, to)) => ce.mode != tm || ce.oid != to,
+            }
+            if differs {
+                if worktree_file_modified(work_dir, ce) == .Some(true) {
+                    dirty.push(p.clone())
+                }
+            }
+        }
+        if dirty.len() > 0 {
+            dirty.sort_by { a, b => compare_paths(a, b) }
+            return .Err(dirty)
+        }
+    }
+
+    // Remove tracked files that no longer exist in target_tree.
+    let cur_keys = cur_map.keys_view()
+    for i in 0..cur_keys.len() {
+        let p = cur_keys[i]
+        if !target_map.contains(p) {
+            let abs = std.path.join(work_dir, p)
+            let _ = (try std.sys.Fs.remove(abs)).ok()
+            prune_empty_parent_dirs(work_dir, p)
+        }
+    }
+
+    // Materialize new or changed files and rebuild index cleanly.
+    let new_entries: Vec<git.core.IndexEntry> = Vec.with_capacity(target_map.len())
+    let tkeys = target_map.keys_view()
+    for i in 0..tkeys.len() {
+        let p = tkeys[i]
+        let .Some((tm, to)) = target_map.lookup(p) else { continue }
+        if !force {
+            if cur_map.lookup(p) is .Some(ce) {
+                if ce.mode == tm && ce.oid == to {
+                    // Unchanged between branches — keep existing working file and index entry untouched!
+                    let abs = std.path.join(work_dir, p)
+                    let exists = std.sys.Fs.exists(abs) catch { std.sys.IoError { .. } => false }
+                    if exists {
+                        new_entries.push(ce)
+                        continue
+                    }
+                }
+            }
+        }
+        let fresh = s.materialize_file(work_dir, p, tm, to)?
+        new_entries.push(fresh)
+    }
+
+    let next_idx = git.core.GitIndex { version: 2u32, entries: new_entries }
+    next_idx.sort()
+    s.repo.write_index(next_idx)?
+    .Ok(())
+}
+
+/// Appends an entry to a Git reflog (`.git/logs/<refname>`), e.g. `"HEAD"` or `"refs/heads/main"`.
+pub fn Repo.append_reflog(
+    r: Repo,
+    refname: str,
+    old_oid: git.core.Oid,
+    new_oid: git.core.Oid,
+    sig: git.core.Signature,
+    message: str,
+) needs { std.sys.Fs } {
+    let log_path = std.path.join(std.path.join(r.git_dir, "logs"), refname)
+    if (try std.path.parent(log_path)).ok() is .Some(parent) {
+        let _ = (try std.sys.Fs.make_dir_all(parent)).ok()
+    }
+    let clean_msg = message.replace("\n", " ")
+    let line = "${old_oid.to_hex()} ${new_oid.to_hex()} ${sig.name} <${sig.email}> ${sig.timestamp} ${sig.tz}\t${clean_msg}\n"
+    let existing = std.sys.Fs.read(log_path) catch { std.sys.IoError { .. } => [] }
+    let out = std.bytes.Bytes.with_capacity(existing.len() + line.len())
+    out.push_bytes(existing.view_of())
+    out.push_str(line)
+    let _ = (try std.sys.Fs.write_atomic(log_path, out.view_of())).ok()
+}
+
+/// Reads a Git reflog (`.git/logs/<refname>`) in newest-first order.
+pub fn Repo.read_reflog(r: Repo, refname: str) -> Vec<ReflogEntry> needs { std.sys.Fs } {
+    let log_path = std.path.join(std.path.join(r.git_dir, "logs"), refname)
+    let text = std.sys.Fs.read_text(log_path) catch {
+        std.sys.IoError { .. } => return [],
+        std.Malformed { .. } => return [],
+    }
+    let parsed: Vec<ReflogEntry> = []
+    let lines = text.lines()
+    for i in 0..lines.len() {
+        let line = lines[i]
+        if line.len() < 83 {
+            continue
+        }
+        let old_oid = git.core.Oid.from_hex(line[0..40]) catch { std.Malformed { .. } => continue }
+        let new_oid = git.core.Oid.from_hex(line[41..81]) catch { std.Malformed { .. } => continue }
+        let rest = line[82..line.len()]
+        let tab_opt: Option<u64> = try { .Some(rest.find("\t")?) } catch { NotFound { .. } => .None }
+        let (sig_part, msg_part) = if tab_opt is .Some(tab) {
+            (rest[0..tab].clone(), rest[(tab + 1)..rest.len()].clone())
+        } else {
+            (rest.clone(), "".clone())
+        }
+        let lt_opt: Option<u64> = try { .Some(sig_part.find("<")?) } catch { NotFound { .. } => .None }
+        let gt_opt: Option<u64> = try { .Some(sig_part.find(">")?) } catch { NotFound { .. } => .None }
+        let (author, email, ts, tz) = match (lt_opt, gt_opt) {
+            (.Some(lt), .Some(gt)) if gt > lt => {
+                let a = sig_part[0..lt].trim()
+                let e = sig_part[(lt + 1)..gt].trim()
+                let tail = sig_part[(gt + 1)..sig_part.len()].trim()
+                let sp_opt: Option<u64> = try { .Some(tail.find(" ")?) } catch { NotFound { .. } => .None }
+                if sp_opt is .Some(sp) {
+                    let t = std.num.parse_i64(tail[0..sp].trim()) catch { _ => 0i64 }
+                    let z = tail[(sp + 1)..tail.len()].trim()
+                    (a, e, t, z)
+                } else {
+                    (a, e, 0i64, "+0000")
+                }
+            },
+            _ => ("", "", 0i64, "+0000"),
+        }
+        parsed.push(ReflogEntry {
+            old_oid,
+            new_oid,
+            author,
+            email,
+            timestamp: ts,
+            tz,
+            message: msg_part.clone(),
+        })
+    }
+    // Reverse to newest-first order.
+    let out: Vec<ReflogEntry> = Vec.with_capacity(parsed.len())
+    let k = parsed.len()
+    while k > 0 {
+        k -= 1
+        out.push(parsed[k].clone())
+    }
+    out
+}
+
+/// Real Git-compatible `stash push`: saves index and working-tree state as a 2-parent commit
+/// on `refs/stash` (plus `.git/logs/refs/stash`), then resets worktree + index to `HEAD`.
+pub fn OdbSession.stash_push(
+    mut s: OdbSession,
+    sig: git.core.Signature,
+    message: str,
+) -> Option<git.core.Oid> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let .Some(work_dir) = s.repo.work_dir else {
+        fail std.sys.IoError { kind: .Invalid, path: s.repo.git_dir.clone() }
+    }
+    let .Some(head_oid) = s.resolve_ref("HEAD") else {
+        return .None
+    }
+    let head_commit = sess_read_commit(mut s, head_oid)?
+    let index = s.repo.read_index()?
+    let idx_tree = s.repo.write_tree_from_index(index)?
+
+    // Build working-tree snapshot from all tracked files currently on disk.
+    let wt_items: Vec<TreeBuildItem> = []
+    let wt_changed = idx_tree != head_commit.tree
+    for i in 0..index.entries.len() {
+        let e = index.entries[i]
+        if e.stage != 0u8 {
+            continue
+        }
+        let abs = std.path.join(work_dir, e.path)
+        let st_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(abs)?) } catch { std.sys.IoError { .. } => .None }
+        if st_opt is .Some(st) {
+            if st.kind != .Dir {
+                let fresh = s.repo.stage_file_to_entry(work_dir, e.path)?
+                if fresh.oid != e.oid || fresh.mode != e.mode {
+                    wt_changed = true
+                }
+                wt_items.push(TreeBuildItem { rel_path: e.path.clone(), mode: fresh.mode, blob_oid: fresh.oid })
+            }
+        } else {
+            wt_changed = true
+        }
+    }
+    if !wt_changed {
+        return .None
+    }
+
+    let wt_tree = build_tree_items(s.repo, wt_items.view_of())?
+    let branch_label = s.repo.current_branch() ?? "(no branch)"
+    let idx_commit_oid = write_commit_obj(
+        s.repo,
+        idx_tree,
+        [head_oid],
+        sig.clone(),
+        "index on ${branch_label}: ${head_oid.short_hex()} ${head_commit.subject()}\n",
+    )?
+    let stash_msg = if message.is_empty() {
+        "WIP on ${branch_label}: ${head_oid.short_hex()} ${head_commit.subject()}\n"
+    } else {
+        "On ${branch_label}: ${message}\n"
+    }
+    let stash_oid = write_commit_obj(
+        s.repo,
+        wt_tree,
+        [head_oid, idx_commit_oid],
+        sig.clone(),
+        stash_msg.clone(),
+    )?
+
+    let prev_stash = s.resolve_ref("refs/stash") ?? git.core.Oid.zero()
+    s.repo.update_ref("refs/stash", stash_oid)?
+    s.repo.append_reflog("refs/stash", prev_stash, stash_oid, sig, stash_msg.trim())
+
+    let _ = s.checkout_tree(head_commit.tree, true)?
+    .Some(stash_oid)
+}
+
+/// Applies stash commit `stash_oid` to the working tree using line-level 3-way merge.
+/// Returns list of conflicting paths (empty = clean apply).
+pub fn OdbSession.stash_apply(
+    mut s: OdbSession,
+    stash_oid: git.core.Oid,
+) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let .Some(work_dir) = s.repo.work_dir else {
+        fail std.sys.IoError { kind: .Invalid, path: s.repo.git_dir.clone() }
+    }
+    let stash_c = sess_read_commit(mut s, stash_oid)?
+    let base_map: Map<str, (u32, git.core.Oid)> = Map.new()
+    if stash_c.parents.len() > 0 {
+        let bc = sess_read_commit(mut s, stash_c.parents[0])?
+        s.flatten_tree_modes(bc.tree, "", mut base_map)?
+    }
+    let stash_map: Map<str, (u32, git.core.Oid)> = Map.new()
+    s.flatten_tree_modes(stash_c.tree, "", mut stash_map)?
+
+    let conflicts: Vec<str> = []
+    let keys_set: Set<str> = Set.new()
+    let bkeys = base_map.keys_view()
+    for i in 0..bkeys.len() { keys_set.insert(bkeys[i].clone()) }
+    let skeys = stash_map.keys_view()
+    for i in 0..skeys.len() { keys_set.insert(skeys[i].clone()) }
+
+    let all_paths: Vec<str> = []
+    let kv = keys_set.items_view()
+    for i in 0..kv.len() { all_paths.push(kv[i].clone()) }
+    all_paths.sort_by { a, b => compare_paths(a, b) }
+
+    for i in 0..all_paths.len() {
+        let p = all_paths[i]
+        let b_opt = base_map.lookup(p)
+        let s_opt = stash_map.lookup(p)
+        if same_tree_entry(b_opt, s_opt) {
+            continue
+        }
+        let abs = std.path.join(work_dir, p)
+        match s_opt {
+            .None => {
+                // Stash deleted this file.
+                let _ = (try std.sys.Fs.remove(abs)).ok()
+                prune_empty_parent_dirs(work_dir, p)
+            },
+            .Some((sm, so)) => {
+                let exists = std.sys.Fs.exists(abs) catch { std.sys.IoError { .. } => false }
+                if !exists || b_opt.is_none() {
+                    let _ = s.materialize_file(work_dir, p, sm, so)?
+                } else {
+                    let .Some((_, bo)) = b_opt else { continue }
+                    let base_text = sess_read_blob_utf8(mut s, bo)?
+                    let stash_text = sess_read_blob_utf8(mut s, so)?
+                    let cur_text = std.sys.Fs.read_text(abs) catch {
+                        std.sys.IoError { .. } => "",
+                        std.Malformed { .. } => "",
+                    }
+                    let (merged, has_conf) = git.core.merge_3way_text(base_text, cur_text, stash_text, "Updated upstream", "Stashed changes")
+                    let mb = std.bytes.of_str(merged)
+                    std.sys.Fs.write_atomic(abs, mb.view_of())?
+                    if has_conf {
+                        conflicts.push(p.clone())
+                    }
+                }
+            },
+        }
+    }
+    conflicts
+}
+
+/// Drops the top stash entry (index 0) and updates `refs/stash` + `.git/logs/refs/stash`.
+pub fn Repo.stash_drop_top(r: Repo) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let entries = r.read_reflog("refs/stash")
+    if entries.is_empty() {
+        let _ = (try r.delete_ref("refs/stash")).ok()
+        return false
+    }
+    if entries.len() == 1 {
+        let _ = (try r.delete_ref("refs/stash")).ok()
+        let log_path = std.path.join(r.git_dir, "logs/refs/stash")
+        let _ = (try std.sys.Fs.remove(log_path)).ok()
+        return true
+    }
+    // Rewrite log without newest entry (entries[0]) and point refs/stash to entries[1].new_oid.
+    let log_path = std.path.join(r.git_dir, "logs/refs/stash")
+    let out = std.bytes.Bytes.new()
+    // entries is newest-first; write oldest-first excluding index 0.
+    let k = entries.len()
+    while k > 1 {
+        k -= 1
+        let e = entries[k]
+        let line = "${e.old_oid.to_hex()} ${e.new_oid.to_hex()} ${e.author} <${e.email}> ${e.timestamp} ${e.tz}\t${e.message}\n"
+        out.push_str(line)
+    }
+    std.sys.Fs.write_atomic(log_path, out.view_of())?
+    r.update_ref("refs/stash", entries[1].new_oid)?
+    true
+}

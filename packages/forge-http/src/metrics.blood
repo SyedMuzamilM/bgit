@@ -1,0 +1,142 @@
+namespace forge.http
+
+@derive(std.Json, Eq, Show, Copy)
+pub struct StatsSnapshot {
+    pub total_requests: u64,
+    pub active_conns: u64,
+    pub bytes_sent: u64,
+    pub bytes_recv: u64,
+    pub pipelined_batches: u64,
+    pub fast_path_hits: u64,
+    pub uptime_ms: u64,
+}
+
+pub shareable service Metrics {
+    fn on_request(fast_path: bool)
+    fn on_pipeline_batch()
+    fn on_bytes(recv: u64, sent: u64)
+    fn on_conn_open()
+    fn on_conn_close()
+    fn snapshot(uptime_ms: u64) -> StatsSnapshot
+}
+
+pub layer Metrics.None: Metrics {
+    fn on_request(_fast_path: bool) {}
+    fn on_pipeline_batch() {}
+    fn on_bytes(_recv: u64, _sent: u64) {}
+    fn on_conn_open() {}
+    fn on_conn_close() {}
+    fn snapshot(uptime_ms: u64) -> StatsSnapshot {
+        StatsSnapshot {
+            total_requests: 0u64,
+            active_conns: 0u64,
+            bytes_sent: 0u64,
+            bytes_recv: 0u64,
+            pipelined_batches: 0u64,
+            fast_path_hits: 0u64,
+            uptime_ms: uptime_ms,
+        }
+    }
+}
+
+pub struct LiveMetrics {
+    pub total_requests: std.sync.Atomic<u64>,
+    pub active_conns: std.sync.Atomic<u64>,
+    pub bytes_sent: std.sync.Atomic<u64>,
+    pub bytes_recv: std.sync.Atomic<u64>,
+    pub pipelined_batches: std.sync.Atomic<u64>,
+    pub fast_path_hits: std.sync.Atomic<u64>,
+    pub start_ns: u64,
+}
+
+pub fn LiveMetrics.new() -> LiveMetrics {
+    LiveMetrics {
+        total_requests: std.sync.Atomic.new<u64>(0u64),
+        active_conns: std.sync.Atomic.new<u64>(0u64),
+        bytes_sent: std.sync.Atomic.new<u64>(0u64),
+        bytes_recv: std.sync.Atomic.new<u64>(0u64),
+        pipelined_batches: std.sync.Atomic.new<u64>(0u64),
+        fast_path_hits: std.sync.Atomic.new<u64>(0u64),
+        start_ns: 0u64,
+    }
+}
+
+pub fn LiveMetrics.new_at(start_ns: u64) -> LiveMetrics {
+    LiveMetrics {
+        total_requests: std.sync.Atomic.new<u64>(0u64),
+        active_conns: std.sync.Atomic.new<u64>(0u64),
+        bytes_sent: std.sync.Atomic.new<u64>(0u64),
+        bytes_recv: std.sync.Atomic.new<u64>(0u64),
+        pipelined_batches: std.sync.Atomic.new<u64>(0u64),
+        fast_path_hits: std.sync.Atomic.new<u64>(0u64),
+        start_ns: start_ns,
+    }
+}
+
+pub fn LiveMetrics.elapsed_ms(m: LiveMetrics, now_ns: u64) -> u64 {
+    if now_ns <= m.start_ns { return 0u64 }
+    (now_ns - m.start_ns) / 1_000_000u64
+}
+
+pub fn LiveMetrics.snapshot(m: LiveMetrics, uptime_ms: u64) -> StatsSnapshot {
+    StatsSnapshot {
+        total_requests: m.total_requests.load(.Relaxed),
+        active_conns: m.active_conns.load(.Relaxed),
+        bytes_sent: m.bytes_sent.load(.Relaxed),
+        bytes_recv: m.bytes_recv.load(.Relaxed),
+        pipelined_batches: m.pipelined_batches.load(.Relaxed),
+        fast_path_hits: m.fast_path_hits.load(.Relaxed),
+        uptime_ms: uptime_ms,
+    }
+}
+
+pub fn LiveMetrics.new_shared(start_ns: u64) -> std.sync.Shared<LiveMetrics> {
+    std.sync.Shared.new<LiveMetrics>(LiveMetrics.new_at(start_ns))
+}
+
+pub fn LiveMetrics.release_shared(move m: std.sync.Shared<LiveMetrics>) {
+    std.sync.Shared.release<LiveMetrics>(move m)
+}
+
+pub fn LiveMetrics.snapshot_shared(m: std.sync.Shared<LiveMetrics>, uptime_ms: u64) -> StatsSnapshot {
+    std.sync.Shared.with(m) { lm => LiveMetrics.snapshot(lm, uptime_ms) }
+}
+
+pub layer Metrics.Live(m: std.sync.Shared<LiveMetrics>): Metrics {
+    fn on_request(fast_path: bool) {
+        std.sync.Shared.with(m) { lm => {
+            let _ = lm.total_requests.fetch_add(1u64, .Relaxed)
+            if fast_path {
+                let _ = lm.fast_path_hits.fetch_add(1u64, .Relaxed)
+            }
+        } }
+    }
+    fn on_pipeline_batch() {
+        std.sync.Shared.with(m) { lm => {
+            let _ = lm.pipelined_batches.fetch_add(1u64, .Relaxed)
+        } }
+    }
+    fn on_bytes(recv: u64, sent: u64) {
+        std.sync.Shared.with(m) { lm => {
+            if recv > 0u64 {
+                let _ = lm.bytes_recv.fetch_add(recv, .Relaxed)
+            }
+            if sent > 0u64 {
+                let _ = lm.bytes_sent.fetch_add(sent, .Relaxed)
+            }
+        } }
+    }
+    fn on_conn_open() {
+        std.sync.Shared.with(m) { lm => {
+            let _ = lm.active_conns.fetch_add(1u64, .Relaxed)
+        } }
+    }
+    fn on_conn_close() {
+        std.sync.Shared.with(m) { lm => {
+            let _ = lm.active_conns.fetch_sub(1u64, .Relaxed)
+        } }
+    }
+    fn snapshot(uptime_ms: u64) -> StatsSnapshot {
+        LiveMetrics.snapshot_shared(m, uptime_ms)
+    }
+}

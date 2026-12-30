@@ -1,0 +1,6 @@
+/// Pure zero-capability ISG (Incremental Static Generation) & immutable OID pre-encoded wire cache.
+Package {
+    name: "forge.cache"
+    src: "src"
+    caps: []
+}

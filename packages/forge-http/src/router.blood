@@ -1,0 +1,382 @@
+namespace forge.http
+
+pub struct RouteMatch {
+    pub route_id: u32,
+    pub params: Vec<Param>,
+}
+
+priv struct StaticEntry {
+    occupied: bool,
+    hash: u64,
+    method: Method,
+    path_len: u64,
+    first_byte: u8,
+    last_byte: u8,
+    pattern: str,
+    route_id: u32,
+}
+
+priv enum Segment {
+    Literal(str),
+    Param(str),
+    Wildcard(str),
+}
+
+priv struct DynamicRoute {
+    method: Method,
+    segments: Vec<Segment>,
+    route_id: u32,
+}
+
+pub struct Router {
+    priv static_slots: Vec<StaticEntry>,
+    priv static_count: u64,
+    priv dynamic_routes: Vec<DynamicRoute>,
+}
+
+priv fn empty_static_entry() -> StaticEntry {
+    StaticEntry {
+        occupied: false,
+        hash: 0,
+        method: .Get,
+        path_len: 0,
+        first_byte: 0,
+        last_byte: 0,
+        pattern: "",
+        route_id: 0,
+    }
+}
+
+@overflow(wrap)
+priv fn static_hash(method: Method, path: [u8]) -> u64 {
+    let h: u64 = std.hash.fnv1a(path)
+    h ^ (method_ord(method) * 0x9e3779b97f4a7c15u64)
+}
+
+priv fn is_dynamic_pattern(pattern: str) -> bool {
+    let pb: [u8] = pattern
+    let n: u64 = pb.len()
+    for i in 0..n {
+        if pb[i] == ':' || pb[i] == '*' {
+            return true
+        }
+    }
+    false
+}
+
+priv fn parse_segments(pattern: str) -> Vec<Segment> {
+    let segs: Vec<Segment> = Vec.new()
+    let pb: [u8] = pattern
+    let n: u64 = pb.len()
+    let pos: u64 = 0
+    if pos < n && pb[pos] == '/' {
+        pos = 1
+    }
+    while pos < n {
+        let end: u64 = pos
+        while end < n && pb[end] != '/' {
+            end += 1
+        }
+        if end > pos {
+            let first: u8 = pb[pos]
+            if first == '*' {
+                let name: str = pattern[pos + 1..end].clone()
+                segs.push(.Wildcard(name))
+                return segs
+            } else if first == ':' {
+                let name: str = pattern[pos + 1..end].clone()
+                segs.push(.Param(name))
+            } else {
+                let lit: str = pattern[pos..end].clone()
+                segs.push(.Literal(lit))
+            }
+        }
+        pos = end + 1
+    }
+    segs
+}
+
+priv fn insert_static_slot(mut slots: Vec<StaticEntry>, move entry: StaticEntry) {
+    let cap: u64 = slots.len()
+    let mask: u64 = cap - 1
+    let idx: u64 = entry.hash & mask
+    for _step in 0..cap {
+        let cur: StaticEntry = slots[idx]
+        if !cur.occupied {
+            slots[idx] = entry
+            return
+        }
+        if cur.hash == entry.hash && cur.method == entry.method && cur.path_len == entry.path_len &&
+            cur.first_byte == entry.first_byte && cur.last_byte == entry.last_byte &&
+            cur.pattern == entry.pattern {
+            slots[idx] = entry
+            return
+        }
+        idx = (idx + 1) & mask
+    }
+}
+
+priv fn grow_static_table(mut r: Router) {
+    let new_cap: u64 = if r.static_slots.len() == 0 { 32 } else { r.static_slots.len() * 2 }
+    let new_slots: Vec<StaticEntry> = Vec.with_capacity(new_cap)
+    for _i in 0..new_cap {
+        new_slots.push(empty_static_entry())
+    }
+    let old_n: u64 = r.static_slots.len()
+    for i in 0..old_n {
+        let e: StaticEntry = r.static_slots[i]
+        if e.occupied {
+            let ec: StaticEntry = StaticEntry {
+                occupied: e.occupied,
+                hash: e.hash,
+                method: e.method,
+                path_len: e.path_len,
+                first_byte: e.first_byte,
+                last_byte: e.last_byte,
+                pattern: e.pattern.clone(),
+                route_id: e.route_id,
+            }
+            insert_static_slot(mut new_slots, move ec)
+        }
+    }
+    r.static_slots = new_slots
+}
+
+pub fn Router.new() -> Router {
+    Router {
+        static_slots: Vec.new(),
+        static_count: 0,
+        dynamic_routes: Vec.new(),
+    }
+}
+
+pub fn Router.add(mut r: Router, method: Method, pattern: str, id: u32) {
+    if is_dynamic_pattern(pattern) {
+        r.dynamic_routes.push(DynamicRoute {
+            method: method,
+            segments: parse_segments(pattern),
+            route_id: id,
+        })
+        return
+    }
+    let cap: u64 = r.static_slots.len()
+    if cap == 0 || (r.static_count + 1) * 2 > cap {
+        grow_static_table(mut r)
+    }
+    let pb: [u8] = pattern
+    let len: u64 = pb.len()
+    let first: u8 = if len > 0 { pb[0] } else { 0 }
+    let last: u8 = if len > 0 { pb[len - 1] } else { 0 }
+    let h: u64 = static_hash(method, pb)
+    let entry: StaticEntry = StaticEntry {
+        occupied: true,
+        hash: h,
+        method: method,
+        path_len: len,
+        first_byte: first,
+        last_byte: last,
+        pattern: pattern.clone(),
+        route_id: id,
+    }
+    // Check if replacing existing route so static_count stays accurate.
+    let mask: u64 = r.static_slots.len() - 1
+    let idx: u64 = h & mask
+    let found_empty: bool = for _step in 0..r.static_slots.len() {
+        let cur: StaticEntry = r.static_slots[idx]
+        if !cur.occupied {
+            break true
+        }
+        if cur.hash == h && cur.method == method && cur.path_len == len &&
+            cur.first_byte == first && cur.last_byte == last &&
+            cur.pattern == pattern {
+            r.static_slots[idx] = entry
+            return
+        }
+        idx = (idx + 1) & mask
+    } else {
+        false
+    }
+    if found_empty {
+        r.static_slots[idx] = entry
+        r.static_count += 1
+    }
+}
+
+priv fn bytes_eq_str(bs: [u8], s: str) -> bool {
+    let sb: [u8] = s
+    let n: u64 = bs.len()
+    if n != sb.len() { return false }
+    for i in 0..n {
+        if bs[i] != sb[i] { return false }
+    }
+    true
+}
+
+/// Zero-allocation static route lookup using FNV-1a + `(method, len, first_byte, last_byte)` prefilter.
+pub fn Router.match_static(r: Router, method: Method, path: [u8]) -> Option<u32> {
+    if r.static_count == 0 { return .None }
+    let cap: u64 = r.static_slots.len()
+    let mask: u64 = cap - 1
+    let len: u64 = path.len()
+    let first: u8 = if len > 0 { path[0] } else { 0 }
+    let last: u8 = if len > 0 { path[len - 1] } else { 0 }
+    let h: u64 = static_hash(method, path)
+    let idx: u64 = h & mask
+    for _step in 0..cap {
+        let entry: StaticEntry = r.static_slots[idx]
+        if !entry.occupied { return .None }
+        if entry.hash == h && entry.method == method && entry.path_len == len &&
+            entry.first_byte == first && entry.last_byte == last {
+            if bytes_eq_str(path, entry.pattern) {
+                return .Some(entry.route_id)
+            }
+        }
+        idx = (idx + 1) & mask
+    }
+    .None
+}
+
+priv fn match_dynamic_check(route: DynamicRoute, path: [u8]) -> bool {
+    let seg_count: u64 = route.segments.len()
+    let n: u64 = path.len()
+    let pos: u64 = 0
+    if pos < n && path[pos] == '/' {
+        pos = 1
+    }
+    for s_idx in 0..seg_count {
+        match route.segments[s_idx] {
+            .Wildcard(_name) => {
+                return true
+            },
+            .Literal(lit) => {
+                if pos >= n { return false }
+                let end: u64 = pos
+                while end < n && path[end] != '/' {
+                    end += 1
+                }
+                if end == pos { return false }
+                if !bytes_eq_str(path[pos..end], lit) { return false }
+                pos = end + 1
+            },
+            .Param(_name) => {
+                if pos >= n { return false }
+                let end: u64 = pos
+                while end < n && path[end] != '/' {
+                    end += 1
+                }
+                if end == pos { return false }
+                pos = end + 1
+            },
+        }
+    }
+    pos >= n
+}
+
+priv fn extract_dynamic_params(route: DynamicRoute, path: str) -> Vec<Param> {
+    let params: Vec<Param> = Vec.new()
+    let pb: [u8] = path
+    let n: u64 = pb.len()
+    let seg_count: u64 = route.segments.len()
+    let pos: u64 = 0
+    if pos < n && pb[pos] == '/' {
+        pos = 1
+    }
+    for s_idx in 0..seg_count {
+        match route.segments[s_idx] {
+            .Wildcard(name) => {
+                let val: str = if pos < n { path[pos..n].clone() } else { "" }
+                params.push(Param { name: name.clone(), value: val })
+                return params
+            },
+            .Literal(_lit) => {
+                let end: u64 = pos
+                while end < n && pb[end] != '/' {
+                    end += 1
+                }
+                pos = end + 1
+            },
+            .Param(name) => {
+                let end: u64 = pos
+                while end < n && pb[end] != '/' {
+                    end += 1
+                }
+                let val: str = path[pos..end].clone()
+                params.push(Param { name: name.clone(), value: val })
+                pos = end + 1
+            },
+        }
+    }
+    params
+}
+
+pub fn Router.match_route(r: Router, method: Method, path: str) -> Option<RouteMatch> {
+    let pb: [u8] = path
+    if Router.match_static(r, method, pb) is .Some(id) {
+        return .Some(RouteMatch { route_id: id, params: Vec.new() })
+    }
+    let dyn_n: u64 = r.dynamic_routes.len()
+    for i in 0..dyn_n {
+        let route: DynamicRoute = r.dynamic_routes[i]
+        if route.method == method && match_dynamic_check(route, pb) {
+            let params: Vec<Param> = extract_dynamic_params(route, path)
+            return .Some(RouteMatch { route_id: route.route_id, params: params })
+        }
+    }
+    .None
+}
+
+priv fn join_route_path(prefix: str, sub: str) -> str {
+    let pb: [u8] = prefix
+    let p_end: u64 = pb.len()
+    while p_end > 0 && pb[p_end - 1] == '/' {
+        p_end -= 1
+    }
+    let sb: [u8] = sub
+    let s_start: u64 = 0
+    while s_start < sb.len() && sb[s_start] == '/' {
+        s_start += 1
+    }
+    let out: str = ""
+    if p_end > 0 {
+        if pb[0] != '/' {
+            out.push("/")
+        }
+        out.push(prefix[0..p_end])
+    }
+    if s_start < sb.len() {
+        out.push("/")
+        out.push(sub[s_start..sb.len()])
+    } else if out.is_empty() {
+        out.push("/")
+    }
+    out
+}
+
+pub fn Router.group_add(mut r: Router, prefix: str, method: Method, sub: str, id: u32) {
+    let full: str = join_route_path(prefix, sub)
+    Router.add(mut r, method, full, id)
+}
+
+pub fn Router.allowed_methods(r: Router, path: str) -> Vec<Method> {
+    let candidates: [Method; 7] = [.Get, .Post, .Put, .Patch, .Delete, .Head, .Options]
+    let out: Vec<Method> = Vec.new()
+    for i in 0..7 {
+        let m: Method = candidates[i]
+        if Router.match_route(r, m, path) is .Some(_) {
+            out.push(m)
+        }
+    }
+    out
+}
+
+pub fn format_allow_header(methods: [Method]) -> str {
+    let n: u64 = methods.len()
+    let out: str = ""
+    for i in 0..n {
+        if i > 0 {
+            out.push(", ")
+        }
+        out.push(Method.as_str(methods[i]))
+    }
+    out
+}
