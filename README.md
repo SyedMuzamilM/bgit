@@ -1,6 +1,6 @@
 # BloodGit (`bgit`) — Pure-Blood Git Engine & CLI
 
-**Release:** `v2.1.0` (`bgit version 2.1.0`)
+**Release:** `v0.2.0` (`bgit version 0.2.0`)
 **Toolchain:** Pure Blood `std` only (`blood 0.0.19`) — zero `unsafe`, zero C files, zero external dependencies.
 
 > [!WARNING]
@@ -23,7 +23,7 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for package contracts and engineering law
 
 ## Release Notes
 
-### `v2.1.0` — Native Network Commands (`ls-remote`, `clone`, `fetch`, `pull`, `push`)
+### `v0.2.0` — Native Network Commands (`ls-remote`, `clone`, `fetch`, `pull`, `push`)
 - **Native Git Wire Client (`packages/git-wire`)**: Added pure-Blood client-side ref advertisement parser (Smart HTTP & raw SSH streams), `git-upload-pack` request/response codec with `side-band-64k` demultiplexing and `--depth` shallow negotiation, `git-receive-pack` request/report-status parser, and multi-scheme remote URL parser.
 - **Four Native Transports (`apps/bgit/src/transport.blood`)**:
   - **Local / `file://`**: Direct local ODB pack exchange with zero network overhead.
@@ -32,7 +32,7 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for package contracts and engineering law
   - **SSH (`git@host:path` & `ssh://...`)**: Pure-Blood `git.wire` pkt-line protocol directly over `/usr/bin/ssh` bidirectional pipes (verified live against GitHub).
 - **Five New Native CLI Commands**: `ls-remote`, `clone` (`--bare`, `--depth N`, `-b`), `fetch` (`--tags`, `--prune`, `--depth N`), `pull` (`--ff-only`, `--no-ff`, `--squash`), and `push` (`-u`/`--set-upstream`, `-f`/`--force`, `--tags`, `--delete`/`-d`, fast-forward enforcement).
 
-### `v2.0.0` — Full `.git` Engine & 10x–1,000x Performance Overhaul
+### `v0.1.0` — Full `.git` Engine & 10x–1,000x Performance Overhaul
 - **Real `.git` Compatibility**: Added native binary `.git/index` (v2/v3/v4 read, canonical v2 write), `.gitignore` (wildcards, negation `!`, dir-only `/`, anchored `/`, `**/`), `.git/config` + `~/.gitconfig` INI parsing/writing, parent-directory repo discovery, `gitdir:` pointer files, shallow clone (`.git/shallow`) support, reflogs (`.git/logs/*`), and standard `refs/stash`.
 - **Full Daily Porcelain CLI**: Added `status`, `add`, `rm`, `mv`, `commit`, `diff` (working tree, `--staged`, `A..B`, `--stat`, `--name-only`, `--name-status`), `show`, `branch`, `checkout`, `switch`, `restore`, `reset`, `merge` (fast-forward + line-level 3-way merge with conflict markers), `tag` (lightweight + annotated), `stash`, `blame`, `grep`, `config`, `remote`, `clean`, `reflog`, `repack`, `ls-files`, and full revision parsing (`HEAD~N`, `HEAD^`, `rev:path`, short SHAs).
 - **10x–1,000x Architecture Speedups**:
@@ -50,7 +50,7 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for package contracts and engineering law
 
 Measured with `BGIT_NO_FALLBACK=1` (release build `--release --opt=3 --lto=thin`, median of 7 runs on Apple Silicon macOS) on a real **6,994-file repository with 64 MB of packfiles** and a **50-commit / 400-file packed repository**:
 
-| Benchmark | Old `bgit` | `bgit v2.0.0` | `/usr/bin/git` | `bgit` vs C `git` |
+| Benchmark | Old `bgit` | `bgit v0.2.0` | `/usr/bin/git` | `bgit` vs C `git` |
 |---|---:|---:|---:|---:|
 | `cat-file -t HEAD` (64 MB packs) | 8.68 ms | **2.44 ms** | 7.88 ms | **3.2x faster** |
 | `ls-tree HEAD` (64 MB packs) | 13.79 ms | **2.33 ms** | 7.52 ms | **3.2x faster** |

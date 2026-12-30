@@ -165,7 +165,7 @@ priv fn http_plain_request(
     } else {
         req.push_str("Host: ${host}:${port}\r\n")
     }
-    req.push_str("User-Agent: git/bloodgit-2.0\r\n")
+    req.push_str("User-Agent: git/bloodgit-0.2\r\n")
     req.push_str("Accept: */*\r\n")
     req.push_str("Connection: close\r\n")
     if content_type is .Some(ct) {
@@ -231,7 +231,7 @@ priv fn https_request(
     std.sys.arg(mut cmd, "-sSL")
     std.sys.arg(mut cmd, "--http1.1")
     std.sys.arg(mut cmd, "-A")
-    std.sys.arg(mut cmd, "git/bloodgit-2.0")
+    std.sys.arg(mut cmd, "git/bloodgit-0.2")
     std.sys.arg(mut cmd, "-X")
     std.sys.arg(mut cmd, method)
     if content_type is .Some(ct) {

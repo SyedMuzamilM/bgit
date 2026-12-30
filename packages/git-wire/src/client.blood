@@ -164,8 +164,8 @@ pub fn encode_upload_pack_req(
     if use_ofs_delta {
         caps.push_str("ofs-delta ")
     }
-    caps.push_str("agent=bloodgit/2.0")
-    let caps_str = caps.to_str() catch { std.Malformed { .. } => "agent=bloodgit/2.0" }
+    caps.push_str("agent=bloodgit/0.2")
+    let caps_str = caps.to_str() catch { std.Malformed { .. } => "agent=bloodgit/0.2" }
 
     for i in 0..wants.len() {
         let hex = wants[i].to_hex()
@@ -288,7 +288,7 @@ pub fn encode_receive_pack_req(
     if use_sideband_64k {
         caps.push_str("side-band-64k ")
     }
-    caps.push_str("ofs-delta agent=bloodgit/2.0")
+    caps.push_str("ofs-delta agent=bloodgit/0.2")
     let caps_str = caps.to_str() catch { std.Malformed { .. } => "report-status" }
 
     for i in 0..commands.len() {
