@@ -1,6 +1,10 @@
 # BloodGit (`bgit`) — Pure-Blood Git Engine & CLI
 
-**Release:** `v0.2.0` (`bgit version 0.2.0`)
+[![License: MIT](https://img.shields.io/badge/License-MIT-crimson.svg)](LICENSE)
+[![Release](https://img.shields.io/badge/Release-v0.2.0-red.svg)](https://github.com/SyedMuzamilM/bgit/releases/tag/v0.2.0)
+[![Built with Blood](https://img.shields.io/badge/Built%20with-Blood%200.0.19-darkred.svg)](ARCHITECTURE.md)
+
+**Release:** [`v0.2.0`](https://github.com/SyedMuzamilM/bgit/releases/tag/v0.2.0) (`bgit version 0.2.0`) · **License:** [MIT](LICENSE)
 **Toolchain:** Pure Blood `std` only (`blood 0.0.19`) — zero `unsafe`, zero C files, zero external dependencies.
 
 > [!WARNING]
@@ -117,3 +121,14 @@ alias realgit="/usr/bin/git"
 
 - Run with `BGIT_NO_FALLBACK=1 bgit <cmd>` to enforce strict pure-Blood native execution without ever invoking `/usr/bin/git`.
 - Run `realgit <cmd>` anytime to bypass the alias and call `/usr/bin/git` directly.
+
+---
+
+## Project Docs & Community
+- [ARCHITECTURE.md](ARCHITECTURE.md) — Monorepo package contracts and engineering laws
+- [CHANGELOG.md](CHANGELOG.md) — Version history
+- [CONTRIBUTING.md](CONTRIBUTING.md) — Development setup, testing, and PR guidelines
+- [SECURITY.md](SECURITY.md) — Security model and vulnerability reporting
+
+## License
+MIT License — Copyright (c) 2026 Syed Muzamil. See [LICENSE](LICENSE) for details.
